@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import CpuGpuOffloadingHandlers
+from vllm.v1.kv_offload.cpu.xpu_worker import XPUCpuOffloadingHandlers
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.reuse_manager import FilterReusedOffloadingManager
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
@@ -50,7 +51,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         self._manager: OffloadingManager | None = None
 
         # worker-side
-        self._handlers: CpuGpuOffloadingHandlers | None = None
+        self._handlers: CpuGpuOffloadingHandlers | XPUCpuOffloadingHandlers | None = None
 
         self.eviction_policy: str = self.extra_config.get("eviction_policy", "lru")
 
@@ -86,16 +87,23 @@ class CPUOffloadingSpec(OffloadingSpec):
         self, kv_caches: CanonicalKVCaches
     ) -> Iterator[tuple[type[LoadStoreSpec], type[LoadStoreSpec], OffloadingHandler]]:
         if not self._handlers:
-            if not current_platform.is_cuda_alike():
-                raise Exception(
-                    "CPU Offloading is currently only supported on CUDA-alike GPUs"
+            if current_platform.is_xpu():
+                self._handlers = XPUCpuOffloadingHandlers(
+                    kv_caches=kv_caches,
+                    block_size_factor=self.block_size_factor,
+                    num_cpu_blocks=self.num_blocks,
                 )
-
-            self._handlers = CpuGpuOffloadingHandlers(
-                kv_caches=kv_caches,
-                block_size_factor=self.block_size_factor,
-                num_cpu_blocks=self.num_blocks,
-            )
+            elif current_platform.is_cuda_alike():
+                self._handlers = CpuGpuOffloadingHandlers(
+                    kv_caches=kv_caches,
+                    block_size_factor=self.block_size_factor,
+                    num_cpu_blocks=self.num_blocks,
+                )
+            else:
+                raise Exception(
+                    "CPU Offloading is currently only supported on CUDA-alike "
+                    "GPUs and experimental XPU"
+                )
 
         assert self._handlers is not None
         yield GPULoadStoreSpec, CPULoadStoreSpec, self._handlers.gpu_to_cpu_handler

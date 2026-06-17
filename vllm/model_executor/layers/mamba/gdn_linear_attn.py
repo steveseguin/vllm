@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
+import json
+import os
+import time
+
 import torch
 from einops import rearrange
 from torch import nn
@@ -62,9 +66,247 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
+from vllm.utils.xpu_decode_timing import timed_region
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 logger = init_logger(__name__)
+
+
+_XPU_GDN_ROW_TRACE_LINES = 0
+
+
+def _gdn_row_trace_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)) or str(default))
+    except ValueError:
+        return default
+
+
+def _gdn_row_trace_enabled(layer_name: str, layer_idx: int | None) -> bool:
+    trace_file = os.environ.get("VLLM_XPU_GDN_ROW_TRACE_FILE")
+    if not trace_file:
+        return False
+
+    max_lines = _gdn_row_trace_int_env("VLLM_XPU_GDN_ROW_TRACE_MAX_LINES", 0)
+    if max_lines > 0 and _XPU_GDN_ROW_TRACE_LINES >= max_lines:
+        return False
+
+    rank_filter = os.environ.get("VLLM_XPU_GDN_ROW_TRACE_RANK", "")
+    if rank_filter:
+        try:
+            tp_rank = get_tensor_model_parallel_rank()
+        except Exception:
+            tp_rank = int(os.environ.get("RANK", "0") or "0")
+        if str(tp_rank) != rank_filter:
+            return False
+
+    layer_filter = os.environ.get("VLLM_XPU_GDN_ROW_TRACE_LAYERS", "")
+    if layer_filter:
+        wanted = {item.strip() for item in layer_filter.split(",") if item.strip()}
+        if layer_name not in wanted and (
+            layer_idx is None or str(layer_idx) not in wanted
+        ):
+            return False
+
+    return True
+
+
+def _gdn_row_tensor_digest(tensor: torch.Tensor, row: int) -> dict[str, object]:
+    if tensor.dim() >= 4 and tensor.shape[0] == 1:
+        row_tensor = tensor[0, row].reshape(-1)
+    else:
+        row_tensor = tensor[row].reshape(-1)
+    row_cpu = row_tensor.detach().to(torch.float32).cpu()
+    head_limit = max(0, _gdn_row_trace_int_env(
+        "VLLM_XPU_GDN_ROW_TRACE_HEAD", 8))
+    return {
+        "row": row,
+        "shape": list(row_tensor.shape),
+        "min": float(row_cpu.min().item()),
+        "max": float(row_cpu.max().item()),
+        "mean": float(row_cpu.mean().item()),
+        "sum": float(row_cpu.sum().item()),
+        "l2": float(torch.linalg.vector_norm(row_cpu).item()),
+        "head": [float(x) for x in row_cpu[:head_limit].tolist()],
+    }
+
+
+def _gdn_row_trace_tensor_rows(tensor: torch.Tensor) -> list[dict[str, object]]:
+    if tensor is None:
+        return []
+    if tensor.dim() == 0:
+        return []
+    if tensor.dim() >= 4 and tensor.shape[0] == 1:
+        row_count = tensor.shape[1]
+    else:
+        row_count = tensor.shape[0]
+    row_limit = max(1, _gdn_row_trace_int_env(
+        "VLLM_XPU_GDN_ROW_TRACE_ROW_LIMIT", 4))
+    rows = []
+    for row in range(min(row_count, row_limit)):
+        rows.append(_gdn_row_tensor_digest(tensor, row))
+    return rows
+
+
+def _gdn_row_trace_index_list(tensor: torch.Tensor | None,
+                              limit: int = 16) -> object:
+    if tensor is None:
+        return None
+    try:
+        return tensor.detach().to(torch.int64).cpu().flatten()[:limit].tolist()
+    except Exception:
+        return None
+
+
+def _gdn_row_trace_write(
+    *,
+    stage: str,
+    layer_name: str,
+    layer_idx: int | None,
+    attn_metadata: GDNAttentionMetadata,
+    tensors: dict[str, torch.Tensor | None],
+) -> None:
+    if not _gdn_row_trace_enabled(layer_name, layer_idx):
+        return
+
+    global _XPU_GDN_ROW_TRACE_LINES
+    try:
+        try:
+            tp_rank = get_tensor_model_parallel_rank()
+        except Exception:
+            tp_rank = int(os.environ.get("RANK", "0") or "0")
+
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "tp_rank": tp_rank,
+            "stage": stage,
+            "layer": layer_name,
+            "layer_idx": layer_idx,
+            "metadata": {
+                "num_prefills": int(getattr(attn_metadata, "num_prefills", 0)),
+                "num_decodes": int(getattr(attn_metadata, "num_decodes", 0)),
+                "num_spec_decodes": int(
+                    getattr(attn_metadata, "num_spec_decodes", 0)),
+                "num_actual_tokens": int(
+                    getattr(attn_metadata, "num_actual_tokens", 0)),
+                "num_accepted_tokens": None
+                if getattr(attn_metadata, "num_accepted_tokens", None) is None
+                else _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "num_accepted_tokens")),
+                "spec_token_indx": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "spec_token_indx", None)),
+                "non_spec_token_indx": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "non_spec_token_indx", None)),
+                "spec_state_indices_tensor": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "spec_state_indices_tensor", None)),
+                "non_spec_state_indices_tensor": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "non_spec_state_indices_tensor", None)),
+                "spec_query_start_loc": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "spec_query_start_loc", None)),
+                "non_spec_query_start_loc": _gdn_row_trace_index_list(
+                    getattr(attn_metadata, "non_spec_query_start_loc", None)),
+            },
+            "tensors": {
+                name: {
+                    "shape": None if tensor is None else list(tensor.shape),
+                    "rows": [] if tensor is None else _gdn_row_trace_tensor_rows(
+                        tensor),
+                }
+                for name, tensor in tensors.items()
+            },
+        }
+        trace_file = os.environ["VLLM_XPU_GDN_ROW_TRACE_FILE"]
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        _XPU_GDN_ROW_TRACE_LINES += 1
+    except Exception:
+        logger.exception("Failed to write XPU GDN row trace")
+
+
+def _xpu_gdn_prefill_fallback_trace_write(
+    *,
+    stage,
+    trace_enabled,
+    trace_context,
+    layer_name,
+    attn_metadata,
+    tensors,
+    conv_state,
+    ssm_state,
+    non_spec_state_indices_tensor,
+):
+    if not trace_enabled:
+        return
+    try:
+        from vllm._xpu_ops import (
+            _xpu_gdn_selected_state_digest,
+            _xpu_gdn_tensor_digest,
+            _xpu_gdn_trace_int_env,
+        )
+
+        head_limit = max(
+            0, _xpu_gdn_trace_int_env("VLLM_XPU_GDN_TRACE_TENSOR_LIMIT", 8)
+        )
+        state_limit = max(
+            1, _xpu_gdn_trace_int_env("VLLM_XPU_GDN_TRACE_STATE_LIMIT", 2)
+        )
+        has_initial_state = getattr(attn_metadata, "has_initial_state", None)
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "stage": stage,
+            "tp_rank": trace_context.get("tp_rank"),
+            "layer": layer_name,
+            "req_ids": trace_context.get("req_ids", []),
+            "matched_req_ids": trace_context.get("matched_req_ids", []),
+            "forward_context_extra": trace_context.get("forward_context_extra", {}),
+            "metadata": {
+                "num_prefills": int(getattr(attn_metadata, "num_prefills", 0)),
+                "num_decodes": int(getattr(attn_metadata, "num_decodes", 0)),
+                "num_actual_tokens": int(
+                    getattr(attn_metadata, "num_actual_tokens", 0)
+                ),
+                "has_initial_state": None
+                if has_initial_state is None
+                else [
+                    bool(v)
+                    for v in has_initial_state.detach()
+                    .reshape(-1)[:head_limit]
+                    .to("cpu")
+                    .tolist()
+                ],
+            },
+            "tensors": {
+                name: _xpu_gdn_tensor_digest(
+                    tensor, head_limit=head_limit, include_head=True
+                )
+                for name, tensor in tensors.items()
+            },
+            "conv_state": _xpu_gdn_selected_state_digest(
+                conv_state,
+                non_spec_state_indices_tensor,
+                head_limit=head_limit,
+                state_limit=state_limit,
+            ),
+            "ssm_state": _xpu_gdn_selected_state_digest(
+                ssm_state,
+                non_spec_state_indices_tensor,
+                head_limit=head_limit,
+                state_limit=state_limit,
+            ),
+        }
+        trace_file = str(trace_context["trace_file"])
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except Exception:
+        logger.exception("Failed to write XPU GDN prefill fallback trace")
 
 
 def fi_chunk_gated_delta_rule(
@@ -384,6 +626,14 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
+        xpu_gdn_reuse_qkvz_ba_quant_mode = (
+            envs.VLLM_XPU_GDN_REUSE_QKVZ_BA_QUANT
+        )
+        self.xpu_reuse_qkvz_ba_quant_mode = xpu_gdn_reuse_qkvz_ba_quant_mode
+        self.xpu_reuse_qkvz_ba_quant = current_platform.is_xpu() and (
+            xpu_gdn_reuse_qkvz_ba_quant_mode
+            in ("1", "true", "clone", "clone-ba", "clone-qkvz")
+        )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -612,8 +862,102 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-        projected_states_ba, _ = self.in_proj_ba(hidden_states)
+        if self.xpu_reuse_qkvz_ba_quant and (
+            getattr(self.in_proj_qkvz, "xpu_native_int8_activation_quant", False)
+            and getattr(self.in_proj_ba, "xpu_native_int8_activation_quant", False)
+            and self.in_proj_qkvz.bias is None
+            and self.in_proj_ba.bias is None
+            and not self.in_proj_qkvz.gather_output
+            and not self.in_proj_ba.gather_output
+        ):
+            x_2d = hidden_states.view(-1, hidden_states.shape[-1]).contiguous()
+            with timed_region("qwen3_next.gdn.input_quant"):
+                x_q, x_s = torch.ops._xpu_C.per_token_quant_int8_xpu(x_2d)
+            if self.xpu_reuse_qkvz_ba_quant_mode == "clone":
+                x_q_qkvz = x_q.clone()
+                x_s_qkvz = x_s.clone()
+                x_q_ba = x_q.clone()
+                x_s_ba = x_s.clone()
+            elif self.xpu_reuse_qkvz_ba_quant_mode == "clone-ba":
+                x_q_qkvz = x_q
+                x_s_qkvz = x_s
+                x_q_ba = x_q.clone()
+                x_s_ba = x_s.clone()
+            elif self.xpu_reuse_qkvz_ba_quant_mode == "clone-qkvz":
+                x_q_qkvz = x_q.clone()
+                x_s_qkvz = x_s.clone()
+                x_q_ba = x_q
+                x_s_ba = x_s
+            else:
+                x_q_qkvz = x_q
+                x_s_qkvz = x_s
+                x_q_ba = x_q
+                x_s_ba = x_s
+
+            with timed_region("qwen3_next.gdn.qkvz_gemm_w8a8"):
+                projected_states_qkvz = torch.ops._xpu_C.int8_gemm_w8a8(
+                    x_q_qkvz,
+                    x_s_qkvz,
+                    self.in_proj_qkvz.weight,
+                    self.in_proj_qkvz.weight_scale,
+                    hidden_states.dtype,
+                    None,
+                ).view(*hidden_states.shape[:-1], self.in_proj_qkvz.weight.shape[1])
+            with timed_region("qwen3_next.gdn.ba_gemm_w8a8"):
+                projected_states_ba = torch.ops._xpu_C.int8_gemm_w8a8(
+                    x_q_ba,
+                    x_s_ba,
+                    self.in_proj_ba.weight,
+                    self.in_proj_ba.weight_scale,
+                    hidden_states.dtype,
+                    None,
+                ).view(*hidden_states.shape[:-1], self.in_proj_ba.weight.shape[1])
+        else:
+            with timed_region("qwen3_next.gdn.qkvz_proj"):
+                projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            with timed_region("qwen3_next.gdn.ba_proj"):
+                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+
+        trace_enabled = False
+        trace_context = {}
+        trace_attn_metadata = None
+        if os.environ.get("VLLM_XPU_GDN_TRACE_FILE") or os.environ.get(
+            "VLLM_XPU_GDN_ROW_TRACE_FILE"
+        ):
+            try:
+                forward_context = get_forward_context()
+                attn_metadata_raw = forward_context.attn_metadata
+                if isinstance(attn_metadata_raw, dict):
+                    trace_attn_metadata = attn_metadata_raw.get(self.prefix)
+                if (
+                    isinstance(trace_attn_metadata, GDNAttentionMetadata)
+                    and os.environ.get("VLLM_XPU_GDN_TRACE_FILE")
+                ):
+                    from vllm._xpu_ops import _xpu_gdn_trace_enabled
+
+                    trace_enabled, trace_context = _xpu_gdn_trace_enabled(
+                        forward_context, self.prefix, trace_attn_metadata
+                    )
+            except Exception:
+                logger.exception("Failed to initialize XPU GDN forward trace")
+        if isinstance(trace_attn_metadata, GDNAttentionMetadata):
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="forward_post_projection",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=trace_attn_metadata,
+                tensors={
+                    "hidden_states": hidden_states,
+                    "projected_states_qkvz": projected_states_qkvz,
+                    "projected_states_ba": projected_states_ba,
+                },
+                conv_state=self.kv_cache[0],
+                ssm_state=self.kv_cache[1],
+                non_spec_state_indices_tensor=(
+                    trace_attn_metadata.non_spec_state_indices_tensor
+                ),
+            )
 
         # ============================================================
         # Part 2: Core Attention
@@ -625,13 +969,44 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         )
         z = torch.empty_like(core_attn_out)
 
-        torch.ops.vllm.gdn_attention_core_xpu(
-            core_attn_out,
-            z,
-            projected_states_qkvz,
-            projected_states_ba,
-            self.prefix,
-        )
+        with timed_region("qwen3_next.gdn.core_op"):
+            torch.ops.vllm.gdn_attention_core_xpu(
+                core_attn_out,
+                z,
+                projected_states_qkvz,
+                projected_states_ba,
+                self.prefix,
+            )
+        if isinstance(trace_attn_metadata, GDNAttentionMetadata):
+            _gdn_row_trace_write(
+                stage="forward_post_core",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=trace_attn_metadata,
+                tensors={
+                    "core_attn_out": core_attn_out,
+                    "z": z,
+                },
+            )
+        if isinstance(trace_attn_metadata, GDNAttentionMetadata):
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="forward_post_core",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=trace_attn_metadata,
+                tensors={
+                    "projected_states_qkvz": projected_states_qkvz,
+                    "projected_states_ba": projected_states_ba,
+                    "core_attn_out": core_attn_out,
+                    "z": z,
+                },
+                conv_state=self.kv_cache[0],
+                ssm_state=self.kv_cache[1],
+                non_spec_state_indices_tensor=(
+                    trace_attn_metadata.non_spec_state_indices_tensor
+                ),
+            )
 
         # ============================================================
         # Part 3: Output Projection
@@ -640,10 +1015,28 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        with timed_region("qwen3_next.gdn.output_norm"):
+            core_attn_out = self.norm(core_attn_out, z)
+        if isinstance(trace_attn_metadata, GDNAttentionMetadata):
+            _gdn_row_trace_write(
+                stage="forward_post_norm",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=trace_attn_metadata,
+                tensors={"core_attn_out": core_attn_out.reshape(z_shape_og)},
+            )
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        output[:num_tokens], _ = self.out_proj(core_attn_out)
+        with timed_region("qwen3_next.gdn.out_proj"):
+            output[:num_tokens], _ = self.out_proj(core_attn_out)
+        if isinstance(trace_attn_metadata, GDNAttentionMetadata):
+            _gdn_row_trace_write(
+                stage="forward_post_out_proj",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=trace_attn_metadata,
+                tensors={"output": output[:num_tokens]},
+            )
 
     def _warmup_prefill_kernels(self, mixed_qkv: torch.Tensor) -> None:
         """Warm up GDN prefill kernels during V1 profiling.
@@ -791,6 +1184,13 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         non_spec_token_indx = attn_metadata.non_spec_token_indx
         spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
+        prefill_recurrent_fallback = (
+            current_platform.is_xpu()
+            and os.environ.get(
+                "VLLM_XPU_GDN_PREFILL_RECURRENT_FALLBACK", "1"
+            ).strip().lower()
+            not in ("0", "false", "no", "off")
+        )
         self_kv_cache = self.kv_cache
         # conv_state must be (..., dim, width-1) for the conv kernels.
         # DS layout stores it that way directly; SD layout needs a transpose.
@@ -800,12 +1200,34 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             else self_kv_cache[0].transpose(-1, -2)
         )
         ssm_state = self_kv_cache[1]
+        trace_enabled = False
+        trace_context = {}
+        if current_platform.is_xpu() and os.environ.get("VLLM_XPU_GDN_TRACE_FILE"):
+            try:
+                from vllm._xpu_ops import _xpu_gdn_trace_enabled
+
+                trace_enabled, trace_context = _xpu_gdn_trace_enabled(
+                    forward_context, self.prefix, attn_metadata
+                )
+            except Exception:
+                logger.exception("Failed to initialize XPU GDN fallback trace")
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_accepted_tokens = attn_metadata.num_accepted_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
+        _gdn_row_trace_write(
+            stage="core_entry",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={
+                "mixed_qkv": mixed_qkv,
+                "b": b,
+                "a": a,
+            },
+        )
 
         # 1. Convolution sequence transformation
         conv_weights = self.conv1d.weight.view(
@@ -823,28 +1245,134 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
 
+        serial_spec_decode = (
+            current_platform.is_xpu()
+            and os.environ.get("VLLM_XPU_GDN_SERIAL_SPEC_DECODE", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and spec_sequence_masks is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_decodes == 0
+            and attn_metadata.num_spec_decodes > 0
+        )
+        serial_spec_skip_draft_state = (
+            serial_spec_decode
+            and os.environ.get("VLLM_XPU_GDN_SERIAL_SPEC_SKIP_DRAFT_STATE", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        serial_spec_conv = (
+            serial_spec_decode
+            and os.environ.get("VLLM_XPU_GDN_SERIAL_SPEC_CONV", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        serial_spec_packed_decode = (
+            serial_spec_decode
+            and os.environ.get("VLLM_XPU_GDN_SERIAL_SPEC_PACKED_DECODE", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        core_attn_out_spec_serial = None
+
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
-            mixed_qkv_spec = causal_conv1d_update(
-                mixed_qkv_spec,
-                conv_state,
-                conv_weights,
-                self.conv1d.bias,
-                self.activation,
-                conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
-                    : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
-                ],
-                num_accepted_tokens=num_accepted_tokens,
-                query_start_loc=spec_query_start_loc,
-                max_query_len=spec_state_indices_tensor.size(-1),
-                validate_data=False,
+            if serial_spec_conv:
+                assert mixed_qkv_spec is not None
+                assert spec_query_start_loc is not None
+                assert num_accepted_tokens is not None
+                num_spec_decodes = attn_metadata.num_spec_decodes
+                max_query_len = spec_state_indices_tensor.size(-1)
+                query_starts = spec_query_start_loc[:num_spec_decodes]
+                accepted_offsets = torch.clamp(
+                    num_accepted_tokens[:num_spec_decodes].to(torch.long) - 1,
+                    min=0,
+                    max=max_query_len - 1,
+                )
+                accepted_state_indices = spec_state_indices_tensor[
+                    :num_spec_decodes
+                ].gather(1, accepted_offsets.unsqueeze(1)).squeeze(1)
+                mixed_qkv_spec_conv = torch.empty_like(mixed_qkv_spec)
+                for spec_pos in range(max_query_len):
+                    token_indices = (query_starts + spec_pos).to(torch.long)
+                    state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, spec_pos
+                    ]
+                    if spec_pos == 0:
+                        conv_state[state_indices] = conv_state[
+                            accepted_state_indices].clone()
+                    else:
+                        prev_state_indices = spec_state_indices_tensor[
+                            :num_spec_decodes, spec_pos - 1
+                        ]
+                        conv_state[state_indices] = conv_state[
+                            prev_state_indices].clone()
+                    mixed_qkv_step = mixed_qkv_spec.index_select(
+                        0, token_indices)
+                    mixed_qkv_step = causal_conv1d_update(
+                        mixed_qkv_step,
+                        conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        self.activation,
+                        conv_state_indices=state_indices,
+                        validate_data=False,
+                    )
+                    mixed_qkv_spec_conv.index_copy_(
+                        0, token_indices, mixed_qkv_step)
+                mixed_qkv_spec = mixed_qkv_spec_conv
+            else:
+                mixed_qkv_spec = causal_conv1d_update(
+                    mixed_qkv_spec,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=spec_state_indices_tensor[:, 0][  # type: ignore[index]
+                        : attn_metadata.num_spec_decodes  # type: ignore[attr-defined]
+                    ],
+                    num_accepted_tokens=num_accepted_tokens,
+                    query_start_loc=spec_query_start_loc,
+                    max_query_len=spec_state_indices_tensor.size(-1),
+                    validate_data=False,
+                )
+            _gdn_row_trace_write(
+                stage="spec_post_conv",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=attn_metadata,
+                tensors={"mixed_qkv_spec": mixed_qkv_spec},
             )
 
         # 1.2: Process the remaining part
         if attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
+            if (
+                os.environ.get("VLLM_XPU_ZERO_FRESH_GDN_STATE", "0") == "1"
+                and has_initial_state is not None
+                and non_spec_state_indices_tensor is not None
+            ):
+                fresh_state_mask = ~has_initial_state
+                fresh_state_indices = non_spec_state_indices_tensor[fresh_state_mask]
+                conv_state[fresh_state_indices] = 0
+                ssm_state[fresh_state_indices] = 0
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="fallback_pre_conv",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                tensors={"mixed_qkv_non_spec": mixed_qkv_non_spec},
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            )
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
             #   pointed to by "state_indices_tensor"
@@ -859,6 +1387,17 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 query_start_loc=non_spec_query_start_loc,
                 metadata=attn_metadata,
             ).transpose(0, 1)
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="fallback_post_conv",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                tensors={"mixed_qkv_non_spec": mixed_qkv_non_spec},
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            )
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec = causal_conv1d_update(
@@ -875,7 +1414,164 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        if serial_spec_decode:
+            assert mixed_qkv_spec is not None
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            assert num_accepted_tokens is not None
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            max_query_len = spec_state_indices_tensor.size(-1)
+            query_starts = spec_query_start_loc[:num_spec_decodes]
+            accepted_offsets = torch.clamp(
+                num_accepted_tokens[:num_spec_decodes].to(torch.long) - 1,
+                min=0,
+                max=max_query_len - 1,
+            )
+            accepted_state_indices = spec_state_indices_tensor[
+                :num_spec_decodes
+            ].gather(1, accepted_offsets.unsqueeze(1)).squeeze(1)
+            single_query_start_loc = torch.arange(
+                num_spec_decodes + 1,
+                dtype=torch.int32,
+                device=mixed_qkv_spec.device,
+            )
+
+            for spec_pos in range(max_query_len):
+                token_indices = (query_starts + spec_pos).to(torch.long)
+                state_indices = spec_state_indices_tensor[
+                    :num_spec_decodes, spec_pos
+                ]
+                if serial_spec_skip_draft_state and spec_pos > 0:
+                    assert core_attn_out_spec_serial is not None
+                    core_attn_out_spec_serial.index_copy_(
+                        1,
+                        token_indices,
+                        torch.zeros_like(
+                            core_attn_out_spec_serial.index_select(
+                                1, token_indices
+                            )
+                        ),
+                    )
+                    continue
+                if spec_pos == 0:
+                    ssm_state[state_indices] = ssm_state[
+                        accepted_state_indices].clone()
+                else:
+                    prev_state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, spec_pos - 1
+                    ]
+                    ssm_state[state_indices] = ssm_state[
+                        prev_state_indices].clone()
+
+                mixed_qkv_step = mixed_qkv_spec.index_select(
+                    0, token_indices
+                )
+                query_step, key_step, value_step = self.rearrange_mixed_qkv(
+                    mixed_qkv_step
+                )
+                a_step = a.index_select(0, token_indices)
+                b_step = b.index_select(0, token_indices)
+                _gdn_row_trace_write(
+                    stage=(
+                        "spec_serial_packed_pre_recurrent"
+                        if serial_spec_packed_decode
+                        else "spec_serial_generic_pre_recurrent"
+                    ),
+                    layer_name=self.prefix,
+                    layer_idx=self.layer_idx,
+                    attn_metadata=attn_metadata,
+                    tensors={
+                        "mixed_qkv_step": mixed_qkv_step,
+                        "a_step": a_step,
+                        "b_step": b_step,
+                        "ssm_selected": ssm_state.index_select(
+                            0, state_indices.to(torch.long)),
+                    },
+                )
+                if serial_spec_packed_decode:
+                    core_attn_out_step_3d = torch.empty(
+                        (
+                            num_spec_decodes,
+                            self.num_v_heads // self.tp_size,
+                            self.head_v_dim,
+                        ),
+                        dtype=core_attn_out.dtype,
+                        device=core_attn_out.device,
+                    )
+                    fused_recurrent_gated_delta_rule_packed_decode(
+                        mixed_qkv=mixed_qkv_step,
+                        a=a_step,
+                        b=b_step,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        scale=self.head_k_dim**-0.5,
+                        initial_state=ssm_state,
+                        out=core_attn_out_step_3d.unsqueeze(1),
+                        ssm_state_indices=state_indices,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                    core_attn_out_step = core_attn_out_step_3d.unsqueeze(0)
+                else:
+                    core_attn_out_step, _ = fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a_step,
+                        b=b_step,
+                        dt_bias=self.dt_bias,
+                        q=query_step,
+                        k=key_step,
+                        v=value_step,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=single_query_start_loc,
+                        ssm_state_indices=state_indices,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                _gdn_row_trace_write(
+                    stage=(
+                        "spec_serial_packed_post_recurrent"
+                        if serial_spec_packed_decode
+                        else "spec_serial_generic_post_recurrent"
+                    ),
+                    layer_name=self.prefix,
+                    layer_idx=self.layer_idx,
+                    attn_metadata=attn_metadata,
+                    tensors={
+                        "core_attn_out_step": core_attn_out_step,
+                        "ssm_selected": ssm_state.index_select(
+                            0, state_indices.to(torch.long)),
+                    },
+                )
+                if core_attn_out_spec_serial is None:
+                    core_attn_out_spec_serial = torch.empty(
+                        (
+                            1,
+                            mixed_qkv_spec.size(0),
+                            *core_attn_out_step.shape[2:],
+                        ),
+                        dtype=core_attn_out_step.dtype,
+                        device=core_attn_out_step.device,
+                    )
+                core_attn_out_spec_serial.index_copy_(
+                    1, token_indices, core_attn_out_step
+                )
+
+        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
+            None if serial_spec_decode else mixed_qkv_spec
+        )
+        if spec_sequence_masks is not None and not serial_spec_decode:
+            _gdn_row_trace_write(
+                stage="spec_post_rearrange",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=attn_metadata,
+                tensors={
+                    "query_spec": query_spec,
+                    "key_spec": key_spec,
+                    "value_spec": value_spec,
+                    "a": a,
+                    "b": b,
+                },
+            )
         if attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None, (
                 "mixed_qkv_non_spec must be provided for prefill path"
@@ -887,29 +1583,36 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 a_non_spec = a
                 b_non_spec = b
 
-            (
-                query_non_spec,
-                key_non_spec,
-                value_non_spec,
-                g_non_spec,
-                beta_non_spec,
-            ) = fused_post_conv_prep(
-                conv_output=mixed_qkv_non_spec,
-                a=a_non_spec,
-                b=b_non_spec,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                num_k_heads=self.num_k_heads // self.tp_size,
-                head_k_dim=self.head_k_dim,
-                head_v_dim=self.head_v_dim,
-                apply_l2norm=True,
-                output_g_exp=False,
-            )
-            query_non_spec = query_non_spec.unsqueeze(0)
-            key_non_spec = key_non_spec.unsqueeze(0)
-            value_non_spec = value_non_spec.unsqueeze(0)
-            g_non_spec = g_non_spec.unsqueeze(0)
-            beta_non_spec = beta_non_spec.unsqueeze(0)
+            if prefill_recurrent_fallback:
+                query_non_spec, key_non_spec, value_non_spec = (
+                    self.rearrange_mixed_qkv(mixed_qkv_non_spec)
+                )
+                g_non_spec = None
+                beta_non_spec = None
+            else:
+                (
+                    query_non_spec,
+                    key_non_spec,
+                    value_non_spec,
+                    g_non_spec,
+                    beta_non_spec,
+                ) = fused_post_conv_prep(
+                    conv_output=mixed_qkv_non_spec,
+                    a=a_non_spec,
+                    b=b_non_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    apply_l2norm=True,
+                    output_g_exp=False,
+                )
+                query_non_spec = query_non_spec.unsqueeze(0)
+                key_non_spec = key_non_spec.unsqueeze(0)
+                value_non_spec = value_non_spec.unsqueeze(0)
+                g_non_spec = g_non_spec.unsqueeze(0)
+                beta_non_spec = beta_non_spec.unsqueeze(0)
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
                 mixed_qkv_non_spec
@@ -920,7 +1623,12 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if core_attn_out_spec_serial is not None:
+            core_attn_out_spec, last_recurrent_state = (
+                core_attn_out_spec_serial,
+                None,
+            )
+        elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -941,6 +1649,16 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     use_qk_l2norm_in_kernel=True,
                 )
             )
+            _gdn_row_trace_write(
+                stage="spec_post_recurrent",
+                layer_name=self.prefix,
+                layer_idx=self.layer_idx,
+                attn_metadata=attn_metadata,
+                tensors={
+                    "core_attn_out_spec": core_attn_out_spec,
+                    "last_recurrent_state": last_recurrent_state,
+                },
+            )
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
@@ -949,24 +1667,105 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             assert non_spec_state_indices_tensor is not None
             initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()  # type: ignore[index]
             assert has_initial_state is not None
-            initial_state[~has_initial_state, ...] = 0  # type: ignore[operator]
-            (
-                core_attn_out_non_spec,
-                last_recurrent_state,
-            ) = self.chunk_gated_delta_rule(
-                q=query_non_spec,
-                k=key_non_spec,
-                v=value_non_spec,
-                g=g_non_spec,
-                beta=beta_non_spec,
-                initial_state=initial_state,
-                output_final_state=True,
-                cu_seqlens=non_spec_query_start_loc,
-                chunk_indices=attn_metadata.chunk_indices,
-                chunk_offsets=attn_metadata.chunk_offsets,
-                use_qk_l2norm_in_kernel=False,
+            if current_platform.is_xpu():
+                state_mask = has_initial_state.reshape(-1, 1, 1, 1)
+                initial_state = torch.where(
+                    state_mask, initial_state, torch.zeros_like(initial_state))
+            else:
+                initial_state[~has_initial_state, ...] = 0  # type: ignore[operator]
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="fallback_pre_recurrent",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                tensors={
+                    "mixed_qkv_non_spec": mixed_qkv_non_spec,
+                    "query_non_spec": query_non_spec,
+                    "key_non_spec": key_non_spec,
+                    "value_non_spec": value_non_spec,
+                    "a_non_spec": a_non_spec,
+                    "b_non_spec": b_non_spec,
+                    "initial_state": initial_state,
+                },
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=non_spec_state_indices_tensor,
             )
+            if prefill_recurrent_fallback:
+                (
+                    core_attn_out_non_spec,
+                    last_recurrent_state,
+                ) = fused_sigmoid_gating_delta_rule_update(
+                    A_log=self.A_log,
+                    a=a_non_spec,
+                    b=b_non_spec,
+                    dt_bias=self.dt_bias,
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    initial_state=initial_state,
+                    inplace_final_state=False,
+                    cu_seqlens=non_spec_query_start_loc,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                seq_lens = (
+                    non_spec_query_start_loc[1:] - non_spec_query_start_loc[:-1]
+                )
+                non_empty_seq_mask = seq_lens > 0
+                if current_platform.is_xpu():
+                    end_indices = torch.clamp(
+                        non_spec_query_start_loc[1:] - 1, min=0)
+                    selected_final_state = last_recurrent_state.index_select(
+                        0, end_indices)
+                    state_mask = non_empty_seq_mask.reshape(-1, 1, 1, 1)
+                    last_recurrent_state = torch.where(
+                        state_mask, selected_final_state, initial_state)
+                elif non_empty_seq_mask.all():
+                    last_recurrent_state = last_recurrent_state.index_select(
+                        0, non_spec_query_start_loc[1:] - 1
+                    )
+                else:
+                    final_state_by_token = last_recurrent_state
+                    last_recurrent_state = initial_state.clone()
+                    last_recurrent_state[non_empty_seq_mask] = (
+                        final_state_by_token.index_select(
+                            0,
+                            non_spec_query_start_loc[1:][non_empty_seq_mask] - 1,
+                        )
+                    )
+            else:
+                (
+                    core_attn_out_non_spec,
+                    last_recurrent_state,
+                ) = self.chunk_gated_delta_rule(
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    initial_state=initial_state,
+                    output_final_state=True,
+                    cu_seqlens=non_spec_query_start_loc,
+                    chunk_indices=attn_metadata.chunk_indices,
+                    chunk_offsets=attn_metadata.chunk_offsets,
+                    use_qk_l2norm_in_kernel=False,
+                    )
             # Init cache
+            _xpu_gdn_prefill_fallback_trace_write(
+                stage="fallback_post_recurrent",
+                trace_enabled=trace_enabled,
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                tensors={
+                    "core_attn_out_non_spec": core_attn_out_non_spec,
+                    "last_recurrent_state": last_recurrent_state,
+                },
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            )
             ssm_state[non_spec_state_indices_tensor] = last_recurrent_state.to(
                 ssm_state.dtype
             )
@@ -1007,6 +1806,13 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        _gdn_row_trace_write(
+            stage="core_exit",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={"core_attn_out": core_attn_out[:num_actual_tokens]},
+        )
 
     def _forward_core_decode_non_spec(
         self,
@@ -1034,6 +1840,17 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
+        _gdn_row_trace_write(
+            stage="decode_non_spec_entry",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={
+                "mixed_qkv": mixed_qkv,
+                "b": b,
+                "a": a,
+            },
+        )
 
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
@@ -1047,6 +1864,29 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             conv_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],  # type: ignore[index]
             validate_data=False,
         )
+        _gdn_row_trace_write(
+            stage="decode_non_spec_post_conv",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={"mixed_qkv_non_spec": mixed_qkv_non_spec},
+        )
+        _gdn_row_trace_write(
+            stage="decode_non_spec_pre_recurrent",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={
+                "mixed_qkv_non_spec": mixed_qkv_non_spec,
+                "a": a,
+                "b": b,
+                "ssm_selected": ssm_state.index_select(
+                    0,
+                    non_spec_state_indices_tensor[:num_actual_tokens].to(
+                        torch.long),
+                ),
+            },
+        )
         out_buf = core_attn_out[:num_actual_tokens].unsqueeze(1)
         fused_recurrent_gated_delta_rule_packed_decode(
             mixed_qkv=mixed_qkv_non_spec,
@@ -1059,6 +1899,20 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             out=out_buf,
             ssm_state_indices=non_spec_state_indices_tensor[:num_actual_tokens],  # type: ignore[index]
             use_qk_l2norm_in_kernel=True,
+        )
+        _gdn_row_trace_write(
+            stage="decode_non_spec_post_recurrent",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            attn_metadata=attn_metadata,
+            tensors={
+                "core_attn_out": core_attn_out[:num_actual_tokens],
+                "ssm_selected": ssm_state.index_select(
+                    0,
+                    non_spec_state_indices_tensor[:num_actual_tokens].to(
+                        torch.long),
+                ),
+            },
         )
         return
 

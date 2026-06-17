@@ -27,6 +27,7 @@
 
 from collections.abc import Iterable
 from itertools import islice
+import os
 from typing import Any
 
 import torch
@@ -59,7 +60,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.xpu_decode_timing import timed_region
 
 from .interfaces import SupportsLoRA, SupportsPP
 from .utils import (
@@ -72,6 +75,19 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+XPU_SHARED_EXPERT_FUSED_ACT_QUANT_ENV = "VLLM_XPU_SHARED_EXPERT_FUSED_ACT_QUANT"
+XPU_SHARED_EXPERT_ACT_WORKSPACE_ENV = "VLLM_XPU_SHARED_EXPERT_ACT_WORKSPACE"
+
+
+def _xpu_shared_expert_fused_act_quant_enabled() -> bool:
+    value = os.environ.get(XPU_SHARED_EXPERT_FUSED_ACT_QUANT_ENV, "0")
+    return value.strip().upper() in ("1", "ON", "TRUE", "YES", "Y")
+
+
+def _xpu_shared_expert_act_workspace_enabled() -> bool:
+    value = os.environ.get(XPU_SHARED_EXPERT_ACT_WORKSPACE_ENV, "0")
+    return value.strip().upper() in ("1", "ON", "TRUE", "YES", "Y")
 
 
 class Qwen2MoeMLP(nn.Module):
@@ -110,14 +126,92 @@ class Qwen2MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        self._xpu_act_workspace: dict[tuple[Any, ...], torch.Tensor] = {}
+
+    def _can_use_xpu_fused_act_quant_down_proj(
+        self,
+        gate_up: torch.Tensor,
+    ) -> bool:
+        if not _xpu_shared_expert_fused_act_quant_enabled():
+            return False
+        if not current_platform.is_xpu() or gate_up.device.type != "xpu":
+            return False
+        if getattr(self.down_proj, "reduce_results", True):
+            return False
+        if not getattr(self.down_proj, "input_is_parallel", False):
+            return False
+        if getattr(self.down_proj, "xpu_int8_linear_bf16_fallback", False):
+            return False
+        weight = getattr(self.down_proj, "weight", None)
+        weight_scale = getattr(self.down_proj, "weight_scale", None)
+        if weight is None or weight_scale is None:
+            return False
+        return weight.dtype == torch.int8
+
+    def _xpu_fused_act_quant_down_proj(
+        self,
+        gate_up: torch.Tensor,
+    ) -> torch.Tensor:
+        with timed_region("qwen2_moe.shared.silu_quant_int8"):
+            act_q, act_scale = torch.ops._xpu_C.silu_and_mul_quant_int8_xpu(
+                gate_up)
+
+        with timed_region("qwen2_moe.shared.down_proj_int8_gemm"):
+            bias = None
+            if self.down_proj.tp_rank == 0 and not self.down_proj.skip_bias_add:
+                bias = self.down_proj.bias
+            output = torch.ops._xpu_C.int8_gemm_w8a8(
+                act_q.view(-1, act_q.shape[-1]).contiguous(),
+                act_scale.view(-1, 1),
+                self.down_proj.weight,
+                self.down_proj.weight_scale,
+                gate_up.dtype,
+                bias,
+            )
+            return output.view(*act_q.shape[:-1], self.down_proj.weight.shape[1])
+
+    def _can_use_xpu_act_workspace(self, gate_up: torch.Tensor) -> bool:
+        return (_xpu_shared_expert_act_workspace_enabled()
+                and current_platform.is_xpu()
+                and gate_up.device.type == "xpu"
+                and hasattr(torch.ops._C, "silu_and_mul"))
+
+    def _xpu_silu_and_mul_workspace(self, gate_up: torch.Tensor) -> torch.Tensor:
+        try:
+            from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+            ubatch_id = dbo_current_ubatch_id()
+        except Exception:
+            ubatch_id = 0
+
+        d = gate_up.shape[-1] // 2
+        output_shape = tuple(gate_up.shape[:-1]) + (d, )
+        key = (ubatch_id, output_shape, gate_up.dtype, gate_up.device.index)
+        out = self._xpu_act_workspace.get(key)
+        if out is None or out.shape != output_shape or out.dtype != gate_up.dtype:
+            out = torch.empty(output_shape, dtype=gate_up.dtype, device=gate_up.device)
+            self._xpu_act_workspace[key] = out
+        torch.ops._C.silu_and_mul(out, gate_up)
+        return out
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = self.act_fn(gate_up)
-        out, _ = self.down_proj(out)
+        with timed_region("qwen2_moe.shared.gate_up_proj"):
+            gate_up, _ = self.gate_up_proj(x)
+        if self._can_use_xpu_fused_act_quant_down_proj(gate_up):
+            out = self._xpu_fused_act_quant_down_proj(gate_up)
+        else:
+            with timed_region("qwen2_moe.shared.silu_and_mul"):
+                if self._can_use_xpu_act_workspace(gate_up):
+                    out = self._xpu_silu_and_mul_workspace(gate_up)
+                else:
+                    out = self.act_fn(gate_up)
+            with timed_region("qwen2_moe.shared.down_proj"):
+                out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            with timed_region("qwen2_moe.shared.expert_gate"):
+                gate = self.expert_gate(x)[0]
+            with timed_region("qwen2_moe.shared.gate_mul"):
+                out = F.sigmoid(gate) * out
 
         return out
 

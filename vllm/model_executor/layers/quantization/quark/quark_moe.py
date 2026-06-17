@@ -3,7 +3,9 @@
 
 from typing import Any
 
+import os
 import torch
+import torch.nn.functional as F
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
@@ -37,6 +39,11 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     mxfp4_round_up_hidden_size_and_intermediate_size,
     select_gpt_oss_mxfp4_moe_backend,
 )
+from vllm.model_executor.layers.fused_moe.oracle.int8 import (
+    Int8MoeBackend,
+    make_int8_moe_kernel,
+    select_int8_moe_backend,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
     prepare_fp8_moe_layer_for_marlin,
 )
@@ -47,7 +54,11 @@ from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
     OCP_MX_BLOCK_SIZE,
     OCP_MX_Scheme,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
+    kInt8DynamicTokenSym,
+    kInt8StaticChannelSym,
+)
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     all_close_1d,
     normalize_e4m3fn_to_e4m3fnuz,
@@ -58,6 +69,106 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
+
+
+def _xpu_moe_diagnostic_context_enabled() -> bool:
+    return bool(
+        os.environ.get("VLLM_XPU_MOE_LIVE_ABI_FILE")
+        or os.environ.get("VLLM_XPU_MOE_ONEDNN_SIDECAR_PROBE")
+        or os.environ.get("VLLM_XPU_MOE_REPLAY_DIGEST")
+        or os.environ.get("VLLM_XPU_INT8_MOE_FUSED_PROLOGUE_OFFSET_SKIP_LAYERS")
+        or os.environ.get("VLLM_XPU_INT8_MOE_FUSED_PROLOGUE_OFFSET_LAYER_REGEX")
+    )
+
+
+def _safe_layer_index(layer: FusedMoE) -> int:
+    try:
+        return int(layer.layer_id)
+    except Exception:
+        return -1
+
+
+def _xpu_int8_moe_bf16_fallback_mode() -> str:
+    mode = os.environ.get("VLLM_XPU_INT8_MOE_BF16_FALLBACK", "0")
+    return mode.strip().lower()
+
+
+def _xpu_int8_moe_bf16_fallback_enabled() -> bool:
+    return _xpu_int8_moe_bf16_fallback_mode() in (
+        "1",
+        "all",
+        "decode",
+        "decode_only",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _dequant_int8_moe_weight_bf16(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    scale_bf16 = scale.to(torch.bfloat16)
+    while scale_bf16.dim() < weight.dim():
+        scale_bf16 = scale_bf16.unsqueeze(-1)
+    return weight.to(torch.bfloat16) * scale_bf16
+
+
+def _apply_quark_int8_moe_bf16_fallback(
+    layer: FusedMoE,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    apply_router_weight_on_input: bool,
+) -> torch.Tensor:
+    w13 = layer.w13_weight_bf16
+    w2 = layer.w2_weight_bf16
+    topk = topk_ids.shape[-1]
+    flat_ids = topk_ids.reshape(-1)
+
+    if layer.expert_map is not None:
+        local_ids = layer.expert_map[flat_ids.to(torch.long)]
+    else:
+        local_ids = flat_ids
+    local_ids = local_ids.to(torch.long)
+    valid = (local_ids >= 0) & (local_ids < w13.shape[0])
+    safe_ids = torch.clamp(local_ids, min=0, max=w13.shape[0] - 1)
+
+    routed = x.to(torch.bfloat16).repeat_interleave(topk, dim=0)
+    route_weights = topk_weights.reshape(-1, 1).to(torch.bfloat16)
+    if apply_router_weight_on_input:
+        routed = routed * route_weights
+
+    hidden = torch.bmm(w13[safe_ids], routed.unsqueeze(-1)).squeeze(-1)
+    if getattr(layer, "w13_bias", None) is not None:
+        hidden = hidden + layer.w13_bias[safe_ids].to(torch.bfloat16)
+
+    if layer.activation == MoEActivation.SILU:
+        half = hidden.shape[-1] // 2
+        hidden = F.silu(hidden[..., :half]) * hidden[..., half:]
+    elif layer.activation == MoEActivation.GELU:
+        half = hidden.shape[-1] // 2
+        hidden = F.gelu(hidden[..., :half]) * hidden[..., half:]
+    elif layer.activation == MoEActivation.SILU_NO_MUL:
+        hidden = F.silu(hidden)
+    elif layer.activation == MoEActivation.GELU_NO_MUL:
+        hidden = F.gelu(hidden)
+    elif layer.activation == MoEActivation.RELU2_NO_MUL:
+        hidden = torch.square(F.relu(hidden))
+    else:
+        raise ValueError(
+            "VLLM_XPU_INT8_MOE_BF16_FALLBACK does not support "
+            f"activation {layer.activation.value!r}."
+        )
+
+    routed_out = torch.bmm(w2[safe_ids], hidden.unsqueeze(-1)).squeeze(-1)
+    if getattr(layer, "w2_bias", None) is not None:
+        routed_out = routed_out + layer.w2_bias[safe_ids].to(torch.bfloat16)
+    if not apply_router_weight_on_input:
+        routed_out = routed_out * route_weights
+    routed_out = routed_out * valid.reshape(-1, 1).to(torch.bfloat16)
+    return routed_out.reshape(x.shape[0], topk, -1).sum(dim=1).to(x.dtype)
 
 __all__ = [
     "QuarkMoEMethod",
@@ -526,6 +637,13 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         self.input_quant = input_config
         self.weight_qscheme = self.weight_quant.get("qscheme", "per_tensor")
         self.static_input_scales = not self.input_quant.get("is_dynamic", False)
+        activation_key = None if self.static_input_scales else kInt8DynamicTokenSym
+        self.int8_backend, self.experts_cls = select_int8_moe_backend(
+            config=self.moe,
+            weight_key=kInt8StaticChannelSym,
+            activation_key=activation_key,
+        )
+        self.moe_kernel: mk.FusedMoEKernel | None = None
 
     def create_weights(
         self,
@@ -745,6 +863,52 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
                 max_w13_scales, requires_grad=False
             )
 
+        if (
+            self.int8_backend == Int8MoeBackend.XPU
+            and _xpu_int8_moe_bf16_fallback_enabled()
+        ):
+            layer.xpu_int8_moe_bf16_fallback = True
+            layer.w13_weight_bf16 = torch.nn.Parameter(
+                _dequant_int8_moe_weight_bf16(
+                    layer.w13_weight.data,
+                    layer.w13_weight_scale.data,
+                ),
+                requires_grad=False,
+            )
+            layer.w2_weight_bf16 = torch.nn.Parameter(
+                _dequant_int8_moe_weight_bf16(
+                    layer.w2_weight.data,
+                    layer.w2_weight_scale.data,
+                ),
+                requires_grad=False,
+            )
+
+        if self.int8_backend == Int8MoeBackend.XPU:
+            from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+                prepare_int8_moe_layer_for_xpu,
+            )
+
+            w13, w2, w13_scale, w2_scale = prepare_int8_moe_layer_for_xpu(
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+            )
+            replace_parameter(layer, "w13_weight", w13)
+            replace_parameter(layer, "w2_weight", w2)
+            replace_parameter(layer, "w13_weight_scale", w13_scale)
+            replace_parameter(layer, "w2_weight_scale", w2_scale)
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        if self.int8_backend == Int8MoeBackend.XPU:
+            self.moe_kernel = make_int8_moe_kernel(
+                moe_quant_config=self.moe_quant_config,
+                moe_config=self.moe,
+                experts_cls=self.experts_cls,
+                routing_tables=layer._maybe_init_expert_routing_tables(),
+                shared_experts=layer.shared_experts,
+            )
+
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
@@ -771,6 +935,64 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         topk_ids: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if getattr(layer, "xpu_int8_moe_bf16_fallback", False):
+            mode = _xpu_int8_moe_bf16_fallback_mode()
+            use_fallback = mode not in ("decode", "decode_only") or x.shape[0] == 1
+            if use_fallback:
+                return _apply_quark_int8_moe_bf16_fallback(
+                    layer,
+                    x,
+                    topk_weights,
+                    topk_ids,
+                    layer.apply_router_weight_on_input,
+                )
+
+        if self.int8_backend == Int8MoeBackend.XPU:
+            assert self.moe_kernel is not None
+            route_capture = getattr(layer, "route_capture", None)
+            if route_capture is not None:
+                route_capture.capture(topk_ids, stage="quark_int8_apply")
+            fused_experts = getattr(self.moe_kernel, "fused_experts", None)
+            had_live_abi_context = False
+            old_live_abi_context = None
+            apply_router_weight_on_input = layer.apply_router_weight_on_input
+            if (fused_experts is not None
+                    and _xpu_moe_diagnostic_context_enabled()):
+                had_live_abi_context = hasattr(fused_experts,
+                                               "_live_abi_context")
+                old_live_abi_context = getattr(fused_experts,
+                                               "_live_abi_context", None)
+                layer_index = _safe_layer_index(layer)
+                fused_experts._live_abi_context = {
+                    "layer": getattr(layer, "layer_name", ""),
+                    "layer_index": layer_index,
+                    "global_num_experts": int(layer.global_num_experts),
+                    "local_num_experts": int(layer.local_num_experts),
+                    "activation": layer.activation.value,
+                    "apply_router_weight_on_input":
+                    bool(apply_router_weight_on_input),
+                    "int8_backend": self.int8_backend.value,
+                }
+            try:
+                return self.moe_kernel.apply(
+                    x,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=layer.activation,
+                    global_num_experts=layer.global_num_experts,
+                    expert_map=layer.expert_map,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    shared_experts_input=shared_experts_input,
+                )
+            finally:
+                if fused_experts is not None:
+                    if had_live_abi_context:
+                        fused_experts._live_abi_context = old_live_abi_context
+                    elif hasattr(fused_experts, "_live_abi_context"):
+                        delattr(fused_experts, "_live_abi_context")
+
         from vllm.model_executor.layers.fused_moe import fused_experts
 
         return fused_experts(

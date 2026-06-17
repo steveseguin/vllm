@@ -195,11 +195,19 @@ class XPUPlatform(Platform):
                 "XPU Graph is disabled by environment variable, "
                 "please set VLLM_XPU_ENABLE_XPU_GRAPH=1 to enable it."
             )
-        elif parallel_config.world_size_across_dp > 1:
+        elif (
+            parallel_config.world_size_across_dp > 1
+            and os.getenv("VLLM_XPU_FORCE_GRAPH_WITH_COMM", "0") != "1"
+        ):
             compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             logger.warning(
                 "XPU Graph doesn't support capture communication ops, "
                 "disabling cudagraph_mode."
+            )
+        elif parallel_config.world_size_across_dp > 1:
+            logger.warning(
+                "Forcing XPU Graph with communication ops because "
+                "VLLM_XPU_FORCE_GRAPH_WITH_COMM=1."
             )
         else:
             if (
@@ -225,6 +233,15 @@ class XPUPlatform(Platform):
             "fuse_act_padding": "Activation + padding fusion",
             "fuse_rope_kvcache": "RoPE + KV cache fusion",
         }
+        if os.getenv("VLLM_XPU_EXPERIMENTAL_ENABLE_SP", "0") == "1":
+            fusion_passes_to_disable.pop("enable_sp", None)
+        if os.getenv("VLLM_XPU_EXPERIMENTAL_FUSE_GEMM_COMMS", "0") == "1":
+            fusion_passes_to_disable.pop("enable_sp", None)
+            fusion_passes_to_disable.pop("fuse_gemm_comms", None)
+        if os.getenv("VLLM_XPU_EXPERIMENTAL_FUSE_ALLREDUCE_RMS", "0") == "1":
+            fusion_passes_to_disable.pop("fuse_allreduce_rms", None)
+        if os.getenv("VLLM_XPU_FUSE_RMS_INT8_QUANT", "0") == "1":
+            fusion_passes_to_disable.pop("fuse_norm_quant", None)
         for flag, feature_name in fusion_passes_to_disable.items():
             if getattr(pass_config, flag):
                 logger.warning(
@@ -342,6 +359,10 @@ class XPUPlatform(Platform):
                 " is not available."
             )
         return "vllm.distributed.device_communicators.xpu_communicator.XpuCommunicator"  # noqa
+
+    @classmethod
+    def use_custom_op_collectives(cls) -> bool:
+        return os.environ.get("VLLM_XPU_USE_CUSTOM_OP_COLLECTIVES", "0") == "1"
 
     @classmethod
     def supports_fp8(cls) -> bool:

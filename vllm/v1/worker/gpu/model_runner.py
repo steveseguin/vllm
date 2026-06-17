@@ -19,6 +19,8 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import json
+import os
 import time
 from copy import deepcopy
 from typing import Any, NamedTuple
@@ -33,6 +35,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tensor_model_parallel_rank,
     prepare_communication_buffer_for_model,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -244,6 +247,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
+
+        self.xpu_model_input_trace_file = os.environ.get(
+            "VLLM_XPU_MODEL_INPUT_TRACE_FILE"
+        )
+        self.xpu_model_input_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_MODEL_INPUT_TRACE_MAX_LINES", "0") or "0"
+        )
+        self.xpu_model_input_trace_lines = 0
+        self.xpu_model_input_trace_rank = os.environ.get(
+            "VLLM_XPU_MODEL_INPUT_TRACE_RANK", ""
+        ).strip()
+        try:
+            self.tp_rank = get_tensor_model_parallel_rank()
+        except Exception:
+            self.tp_rank = int(os.environ.get("LOCAL_RANK", "0") or "0")
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -991,6 +1009,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+        if (
+            os.environ.get("VLLM_XPU_SKIP_COMPILED_PREFILL", "0") == "1"
+            and num_toks > 1
+        ):
+            skip_compiled = True
 
         batch_desc, num_tokens_across_dp = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -1012,6 +1035,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Prepare all the inputs and copy to the input buffers.
             input_batch = self.prepare_inputs(scheduler_output, batch_desc)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            self._trace_xpu_model_inputs(
+                scheduler_output,
+                batch_desc,
+                input_batch,
+                block_tables,
+                slot_mappings,
+                dummy_run=dummy_run,
+                is_profile=is_profile,
+            )
 
             if self.lora_config:
                 # Activate LoRA adapters.
@@ -1038,6 +1070,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables = None
                 slot_mappings = None
             # FIXME(woosuk): Fix warmup for LoRA.
+            self._trace_xpu_model_inputs(
+                scheduler_output,
+                batch_desc,
+                input_batch,
+                block_tables,
+                slot_mappings,
+                dummy_run=dummy_run,
+                is_profile=is_profile,
+            )
 
         attn_metadata = None
         slot_mappings_by_layer = None
@@ -1152,6 +1193,159 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors.kv_connector_output = kv_connector_output
             return output_intermediate_tensors
         return None
+
+    def _trace_xpu_model_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_desc: BatchExecutionDescriptor,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...] | None,
+        slot_mappings: torch.Tensor | None,
+        *,
+        dummy_run: bool,
+        is_profile: bool,
+    ) -> None:
+        if not self.xpu_model_input_trace_file:
+            return
+        if (self.xpu_model_input_trace_max_lines > 0
+                and self.xpu_model_input_trace_lines >=
+                self.xpu_model_input_trace_max_lines):
+            return
+        if self.xpu_model_input_trace_rank not in ("", "*", "all"):
+            if str(self.tp_rank) != self.xpu_model_input_trace_rank:
+                return
+
+        def tensor_head(tensor: torch.Tensor | None,
+                        limit: int = 64) -> dict[str, Any] | None:
+            if tensor is None:
+                return None
+            try:
+                detached = tensor.detach()
+                flat = detached.reshape(-1)
+                head = flat[:limit].to("cpu").tolist()
+                return {
+                    "shape": list(detached.shape),
+                    "dtype": str(detached.dtype),
+                    "device": str(detached.device),
+                    "head": head,
+                }
+            except Exception as exc:
+                return {"error": repr(exc)}
+
+        def array_head(array: np.ndarray,
+                       limit: int = 64) -> dict[str, Any]:
+            flat = array.reshape(-1)
+            return {
+                "shape": list(array.shape),
+                "dtype": str(array.dtype),
+                "head": flat[:limit].tolist(),
+            }
+
+        def block_table_record(group_index: int,
+                               table: torch.Tensor) -> dict[str, Any]:
+            record: dict[str, Any] = {"group": group_index}
+            input_record = tensor_head(table, limit=64)
+            if input_record is not None:
+                record["input"] = input_record
+            try:
+                record["num_blocks"] = array_head(
+                    self.block_tables.num_blocks.np[
+                        group_index, :input_batch.num_reqs
+                    ],
+                    limit=64,
+                )
+            except Exception as exc:
+                record["num_blocks_error"] = repr(exc)
+            try:
+                record["input_persistent"] = tensor_head(
+                    self.block_tables.input_block_tables[group_index][
+                        :input_batch.num_reqs_after_padding
+                    ],
+                    limit=64,
+                )
+            except Exception as exc:
+                record["input_persistent_error"] = repr(exc)
+            try:
+                staged = self.block_tables.block_tables[group_index]
+                record["persistent_gpu"] = tensor_head(
+                    staged.gpu[:input_batch.num_reqs], limit=64
+                )
+            except Exception as exc:
+                record["persistent_gpu_error"] = repr(exc)
+            return record
+
+        spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+        block_table_records = []
+        if block_tables is not None:
+            for group_index, table in enumerate(block_tables):
+                block_table_records.append(
+                    block_table_record(group_index, table)
+                )
+
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "tp_rank": self.tp_rank,
+            "dp_rank": self.dp_rank,
+            "dcp_rank": self.dcp_rank,
+            "device": str(self.device),
+            "dummy_run": dummy_run,
+            "is_profile": is_profile,
+            "batch_desc": {
+                "cg_mode": str(batch_desc.cg_mode),
+                "num_reqs": batch_desc.num_reqs,
+                "num_tokens": batch_desc.num_tokens,
+            },
+            "scheduler": {
+                "total_num_scheduled_tokens":
+                scheduler_output.total_num_scheduled_tokens,
+                "num_scheduled_tokens": {
+                    req_id: int(count)
+                    for req_id, count in
+                    scheduler_output.num_scheduled_tokens.items()
+                },
+                "scheduled_spec_decode_tokens": {
+                    req_id: {
+                        "len": len(tokens),
+                        "head": list(tokens[:16]),
+                    }
+                    for req_id, tokens in spec_tokens.items()
+                },
+            },
+            "input_batch": {
+                "req_ids": list(input_batch.req_ids),
+                "num_reqs": input_batch.num_reqs,
+                "num_reqs_after_padding":
+                input_batch.num_reqs_after_padding,
+                "num_tokens": input_batch.num_tokens,
+                "num_tokens_after_padding":
+                input_batch.num_tokens_after_padding,
+                "num_draft_tokens": input_batch.num_draft_tokens,
+                "idx_mapping_np": array_head(input_batch.idx_mapping_np),
+                "num_scheduled_tokens":
+                array_head(input_batch.num_scheduled_tokens),
+                "query_start_loc_np":
+                array_head(input_batch.query_start_loc_np),
+                "seq_lens_cpu_upper_bound":
+                tensor_head(input_batch.seq_lens_cpu_upper_bound),
+                "cu_num_logits_np": array_head(input_batch.cu_num_logits_np),
+                "input_ids": tensor_head(input_batch.input_ids),
+                "positions": tensor_head(input_batch.positions),
+                "logits_indices": tensor_head(input_batch.logits_indices),
+                "expanded_local_pos":
+                tensor_head(input_batch.expanded_local_pos),
+            },
+            "attn": {
+                "block_tables": block_table_records,
+                "slot_mappings": tensor_head(slot_mappings),
+            },
+        }
+        try:
+            with open(self.xpu_model_input_trace_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self.xpu_model_input_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU model input trace")
 
     @torch.inference_mode()
     @step_eplb_after()

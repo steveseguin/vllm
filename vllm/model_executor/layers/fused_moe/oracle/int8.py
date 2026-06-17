@@ -25,12 +25,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
 
 class Int8MoeBackend(Enum):
     TRITON = "TRITON"
+    XPU = "XPU"
 
 
 def _get_priority_backends(
@@ -39,6 +41,8 @@ def _get_priority_backends(
     """
     Get available backends in priority order based on platform and config.
     """
+    if current_platform.is_xpu():
+        return [Int8MoeBackend.XPU, Int8MoeBackend.TRITON]
     return [Int8MoeBackend.TRITON]
 
 
@@ -51,6 +55,12 @@ def backend_to_kernel_cls(
         )
 
         return [TritonExperts]
+    elif backend == Int8MoeBackend.XPU:
+        from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+            XPUExpertsInt8,
+        )
+
+        return [XPUExpertsInt8]
 
     else:
         raise ValueError(f"Unknown Int8 MoE backend: {backend.value}")
@@ -60,6 +70,7 @@ def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
     """Map user's MoEBackend to Int8MoeBackend."""
     mapping = {
         "triton": Int8MoeBackend.TRITON,
+        "xpu": Int8MoeBackend.XPU,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -158,6 +169,15 @@ def make_int8_moe_quant_config(
     assert (a1_scale is None and a2_scale is None) or (
         a1_scale is not None and a2_scale is not None
     ), "a1_scale and a2_scale must both be provided or both be None"
+
+    if per_act_token_quant:
+        return int8_w8a8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            per_act_token_quant=True,
+        )
 
     if a1_scale is None or a2_scale is None:
         return int8_w8a16_moe_quant_config(

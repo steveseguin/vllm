@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 
 import torch
 import torch.distributed as dist
@@ -11,6 +12,17 @@ from vllm.logger import init_logger
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+
+def _collective_label(kind: str, input_: torch.Tensor, site: str | None) -> str:
+    label = f"{kind}:{tuple(input_.shape)}:{input_.dtype}"
+    if site:
+        label = f"{kind}:{site}:{tuple(input_.shape)}:{input_.dtype}"
+    try:
+        label = f"{label}:bytes={input_.numel() * input_.element_size()}"
+    except Exception:
+        pass
+    return label
 
 
 class XpuCommunicator(DeviceCommunicatorBase):
@@ -42,8 +54,43 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 logger.info("Using AgRs manager on XPU device.")
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        output = input_.clone() if torch.compiler.is_compiling() else input_
-        dist.all_reduce(output, group=self.device_group)
+        if (
+            torch.compiler.is_compiling()
+            and os.environ.get("VLLM_XPU_COMPILE_ALLREDUCE_CUSTOM_OP", "0") == "1"
+        ):
+            if (
+                os.environ.get(
+                    "VLLM_XPU_CUSTOM_ALLREDUCE_GRAPH_CLONE_INPUT", "0"
+                )
+                == "1"
+            ):
+                input_ = input_.clone()
+            return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
+
+        if torch.compiler.is_compiling():
+            if os.environ.get("VLLM_XPU_COMPILE_ALLREDUCE_NO_CLONE", "0") == "1":
+                output = input_
+            else:
+                output = input_.clone()
+        else:
+            output = input_
+        if torch.compiler.is_compiling():
+            dist.all_reduce(output, group=self.device_group)
+            return output
+
+        from vllm.utils.xpu_decode_timing import (
+            current_allreduce_label,
+            timed_region,
+        )
+
+        site = current_allreduce_label()
+        label = _collective_label("all_reduce", input_, site)
+        with timed_region(label):
+            if os.environ.get("VLLM_XPU_ALLREDUCE_ASYNC_WAIT", "0") == "1":
+                work = dist.all_reduce(output, group=self.device_group, async_op=True)
+                work.wait()
+            else:
+                dist.all_reduce(output, group=self.device_group)
         return output
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
@@ -65,7 +112,12 @@ class XpuCommunicator(DeviceCommunicatorBase):
             output_shape, dtype=input_tensor.dtype, device=input_tensor.device
         )
 
-        dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
+        from vllm.utils.xpu_decode_timing import current_allreduce_label, timed_region
+
+        site = current_allreduce_label()
+        label = _collective_label("reduce_scatter", input_tensor, site)
+        with timed_region(label):
+            dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
 
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
@@ -100,7 +152,17 @@ class XpuCommunicator(DeviceCommunicatorBase):
             input_splits = list(input_tensor.split(sizes, dim=0))
             dist.reduce_scatter(output, input_splits, group=self.device_group)
         else:
-            dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
+            from vllm.utils.xpu_decode_timing import (
+                current_allreduce_label,
+                timed_region,
+            )
+
+            site = current_allreduce_label()
+            label = _collective_label("reduce_scatterv", input_tensor, site)
+            with timed_region(label):
+                dist.reduce_scatter_tensor(
+                    output, input_tensor, group=self.device_group
+                )
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
 
@@ -126,6 +188,45 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 assert input_.shape[dim] == sizes[self.rank_in_group], (
                     f"{input_.shape[dim]} != {sizes[self.rank_in_group]}"
                 )
+                if os.environ.get("VLLM_XPU_PAD_UNEVEN_ALLGATHERV", "1") != "0":
+                    # XCCL can hang on variable-size all_gather(list, input)
+                    # for XPU. Pad to an equal first dimension, gather with
+                    # all_gather_into_tensor, then slice back to the requested
+                    # per-rank chunk sizes.
+                    max_size = max(sizes)
+                    if input_.shape[dim] == max_size:
+                        padded = input_.contiguous()
+                    else:
+                        padded = torch.empty(
+                            (max_size,) + input_size[1:],
+                            dtype=input_.dtype,
+                            device=input_.device,
+                        )
+                        padded[: input_.shape[dim]].copy_(input_)
+                        padded[input_.shape[dim] :].zero_()
+
+                    gathered = torch.empty(
+                        (max_size * world_size,) + input_size[1:],
+                        dtype=input_.dtype,
+                        device=input_.device,
+                    )
+                    from vllm.utils.xpu_decode_timing import (
+                        current_allreduce_label,
+                        timed_region,
+                    )
+
+                    site = current_allreduce_label()
+                    label = _collective_label("all_gatherv_padded", padded, site)
+                    with timed_region(label):
+                        dist.all_gather_into_tensor(
+                            gathered, padded, group=self.device_group
+                        )
+                    chunks = []
+                    for rank, size in enumerate(sizes):
+                        start = rank * max_size
+                        chunks.append(gathered[start : start + size])
+                    return torch.cat(chunks, dim=0)
+
                 output_size = (sum(sizes),) + input_size[1:]
             else:
                 output_size = (input_size[0] * world_size,) + input_size[1:]
@@ -147,7 +248,17 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 dist.all_gather(all_gather_list, input_, group=self.device_group)
                 output_tensor = torch.cat(all_gather_list, dim=0)
             else:
-                dist.all_gather([output_tensor], input_, group=self.device_group)
+                from vllm.utils.xpu_decode_timing import (
+                    current_allreduce_label,
+                    timed_region,
+                )
+
+                site = current_allreduce_label()
+                label = _collective_label("all_gather", input_, site)
+                with timed_region(label):
+                    dist.all_gather_into_tensor(
+                        output_tensor, input_.contiguous(), group=self.device_group
+                    )
             return output_tensor
 
         if isinstance(input_, torch.Tensor):

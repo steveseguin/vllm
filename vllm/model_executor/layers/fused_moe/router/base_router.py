@@ -280,10 +280,16 @@ class BaseRouter(FusedMoERouter):
         # Step 2: Get indices type.
         indices_type = self._get_indices_type()
 
-        # Step 3: Compute routing (delegated to subclass)
-        topk_weights, topk_ids = self._compute_routing(
-            hidden_states, router_logits, indices_type, input_ids=input_ids
-        )
+        # Step 3: Compute routing (delegated to subclass), unless a
+        # model-specific path has supplied exact top-k routing for this call.
+        precomputed_topk = getattr(self, "_precomputed_topk", None)
+        if precomputed_topk is not None:
+            self._precomputed_topk = None
+            topk_weights, topk_ids = precomputed_topk
+        else:
+            topk_weights, topk_ids = self._compute_routing(
+                hidden_states, router_logits, indices_type, input_ids=input_ids
+            )
 
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:

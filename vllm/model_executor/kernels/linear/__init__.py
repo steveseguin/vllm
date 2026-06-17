@@ -140,7 +140,10 @@ from vllm.model_executor.kernels.linear.scaled_mm.triton import (
     TritonInt8ScaledMMLinearKernel,
 )
 from vllm.model_executor.kernels.linear.scaled_mm.xpu import (
+    XPUBF16Fp8BlockScaledMMLinearKernel,
     XPUFP8ScaledMMLinearKernel,
+    XPUInt8ScaledMMLinearKernel,
+    XPURequantFp8BlockScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.platforms import PlatformEnum, current_platform
@@ -155,6 +158,7 @@ _POSSIBLE_INT8_KERNELS: dict[PlatformEnum, list[type[Int8ScaledMMLinearKernel]]]
         TritonInt8ScaledMMLinearKernel,
     ],
     PlatformEnum.ROCM: [AiterInt8ScaledMMLinearKernel, TritonInt8ScaledMMLinearKernel],
+    PlatformEnum.XPU: [XPUInt8ScaledMMLinearKernel],
 }
 
 # in priority/performance order (when available)
@@ -198,6 +202,10 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     PlatformEnum.ROCM: [
         AiterFp8BlockScaledMMKernel,
         TritonFp8BlockScaledMMKernel,
+    ],
+    PlatformEnum.XPU: [
+        XPURequantFp8BlockScaledMMLinearKernel,
+        XPUBF16Fp8BlockScaledMMLinearKernel,
     ],
 }
 

@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -32,6 +35,30 @@ GREEDY_TEMPERATURE: tl.constexpr = 0
 # Maximum number of speculative draft tokens allowed per request in a single
 # step. This value is chosen to be large enough to handle typical use cases.
 MAX_SPEC_LEN = 128
+
+
+def _xpu_float_env(name: str, default: float = 0.0) -> float:
+    try:
+        return float(os.environ.get(name, str(default)) or str(default))
+    except ValueError:
+        return default
+
+
+def _xpu_spec_margin_gate_enabled() -> bool:
+    return (
+        _xpu_float_env("VLLM_XPU_SPEC_DECODE_BONUS_MIN_MARGIN", 0.0) > 0.0
+        or _xpu_float_env(
+            "VLLM_XPU_SPEC_DECODE_REPLACEMENT_MIN_MARGIN", 0.0) > 0.0
+    )
+
+
+def _xpu_spec_suppress_replacement_enabled() -> bool:
+    return (
+        os.environ.get("VLLM_XPU_SPEC_DECODE_SUPPRESS_REPLACEMENT", "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
 
 
 class RejectionSampler(nn.Module):
@@ -83,6 +110,12 @@ class RejectionSampler(nn.Module):
                 device=device,
             )
         self.synthetic_mode = self.synthetic_conditional_rates is not None
+        self.xpu_bonus_logit_trace_file = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_BONUS_LOGIT_TRACE_FILE")
+        self.xpu_bonus_logit_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_SPEC_DECODE_BONUS_LOGIT_TRACE_MAX_LINES",
+                           "0") or "0")
+        self.xpu_bonus_logit_trace_lines = 0
 
     def forward(
         self,
@@ -140,6 +173,8 @@ class RejectionSampler(nn.Module):
             else "raw_logits",
         )
         bonus_token_ids = bonus_sampler_output.sampled_token_ids
+        xpu_suppressed_bonus_mask = None
+        xpu_suppressed_replacement_mask = None
 
         # Just like `bonus_logits`, `target_logits` is a new tensor with
         # separate storage from the original `logits` tensor. Therefore,
@@ -165,6 +200,16 @@ class RejectionSampler(nn.Module):
             sampling_metadata,
         )
 
+        if _xpu_spec_margin_gate_enabled():
+            (
+                xpu_suppressed_bonus_mask,
+                xpu_suppressed_replacement_mask,
+            ) = self._xpu_spec_decode_margin_masks(
+                metadata=metadata,
+                bonus_logits=bonus_logits,
+                target_logits=target_logits,
+            )
+
         output_token_ids = rejection_sample(
             metadata.draft_token_ids,
             metadata.num_draft_tokens,
@@ -177,6 +222,24 @@ class RejectionSampler(nn.Module):
             synthetic_mode=self.synthetic_mode,
             synthetic_conditional_rates=self.synthetic_conditional_rates,
         )
+        self._trace_xpu_bonus_logits(
+            metadata=metadata,
+            bonus_logits=bonus_logits,
+            bonus_token_ids=bonus_token_ids,
+            output_token_ids=output_token_ids,
+        )
+
+        if _xpu_spec_suppress_replacement_enabled():
+            replacement_mask = self._xpu_spec_decode_replacement_mask(
+                metadata=metadata,
+                output_token_ids=output_token_ids,
+            )
+            if replacement_mask is not None:
+                xpu_suppressed_replacement_mask = (
+                    replacement_mask
+                    if xpu_suppressed_replacement_mask is None
+                    else xpu_suppressed_replacement_mask | replacement_mask
+                )
 
         logprobs_tensors = None
         if sampling_metadata.max_num_logprobs is not None:
@@ -192,7 +255,176 @@ class RejectionSampler(nn.Module):
         return SamplerOutput(
             sampled_token_ids=output_token_ids,
             logprobs_tensors=logprobs_tensors,
+            xpu_suppressed_bonus_mask=xpu_suppressed_bonus_mask,
+            xpu_suppressed_replacement_mask=xpu_suppressed_replacement_mask,
         )
+
+    def _trace_xpu_bonus_logits(
+        self,
+        *,
+        metadata: SpecDecodeMetadata,
+        bonus_logits: torch.Tensor,
+        bonus_token_ids: torch.Tensor,
+        output_token_ids: torch.Tensor,
+    ) -> None:
+        if not self.xpu_bonus_logit_trace_file:
+            return
+        if (self.xpu_bonus_logit_trace_max_lines > 0
+                and self.xpu_bonus_logit_trace_lines >=
+                self.xpu_bonus_logit_trace_max_lines):
+            return
+        try:
+            max_rows = bonus_logits.shape[0]
+            if max_rows == 0:
+                return
+            top_k = min(
+                int(os.environ.get(
+                    "VLLM_XPU_SPEC_DECODE_BONUS_LOGIT_TRACE_TOPK", "5")
+                    or "5"),
+                bonus_logits.shape[-1],
+            )
+            top = torch.topk(
+                bonus_logits.to(torch.float32), k=max(1, top_k), dim=-1)
+            top_ids = top.indices.detach().cpu().tolist()
+            top_values = top.values.detach().cpu().tolist()
+            bonus_ids = bonus_token_ids.detach().cpu().reshape(-1).tolist()
+            outputs = output_token_ids.detach().cpu().tolist()
+            drafts = metadata.draft_token_ids.detach().cpu().tolist()
+            cu_drafts = metadata.cu_num_draft_tokens.detach().cpu().tolist()
+            start = 0
+            records = []
+            for row, num_draft_tokens in enumerate(metadata.num_draft_tokens):
+                end = cu_drafts[row] if row < len(cu_drafts) else start
+                row_drafts = drafts[start:end]
+                start = end
+                row_output = outputs[row] if row < len(outputs) else []
+                valid_output = [
+                    int(tok) for tok in row_output
+                    if int(tok) != int(PLACEHOLDER_TOKEN_ID)
+                ]
+                row_top_values = top_values[row] if row < len(top_values) else []
+                margin = None
+                if len(row_top_values) >= 2:
+                    margin = float(row_top_values[0] - row_top_values[1])
+                records.append({
+                    "row": row,
+                    "num_draft_tokens": int(num_draft_tokens),
+                    "draft_token_ids": [int(tok) for tok in row_drafts],
+                    "output_token_ids": valid_output,
+                    "bonus_token_id": (
+                        int(bonus_ids[row]) if row < len(bonus_ids) else None
+                    ),
+                    "bonus_top_token_ids": [
+                        int(tok) for tok in (
+                            top_ids[row] if row < len(top_ids) else [])
+                    ],
+                    "bonus_top_values": [
+                        float(value) for value in row_top_values
+                    ],
+                    "bonus_top1_top2_margin": margin,
+                })
+            with open(self.xpu_bonus_logit_trace_file, "a",
+                      encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "ts": time.time(),
+                    "records": records,
+                }, separators=(",", ":")) + "\n")
+            self.xpu_bonus_logit_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU bonus logit trace")
+
+    @staticmethod
+    def _xpu_spec_decode_replacement_mask(
+        *,
+        metadata: SpecDecodeMetadata,
+        output_token_ids: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Mark rows whose final valid token is a rejection replacement.
+
+        For a row with k drafts, the rejection sampler returns either k+1
+        valid tokens for full acceptance (accepted drafts plus target bonus) or
+        p+1 valid tokens for a rejection after p accepted drafts.  Therefore,
+        a valid count less than or equal to k identifies a target-owned
+        replacement token.  XPU packed k>1 replacement rows are currently not
+        exact, so this opt-in guard lets the scheduler emit only accepted
+        drafts and recompute the replacement normally.
+        """
+        if not metadata.num_draft_tokens:
+            return None
+        if output_token_ids.ndim != 2:
+            return None
+
+        masks: list[torch.Tensor] = []
+        for row, num_draft_tokens in enumerate(metadata.num_draft_tokens):
+            if num_draft_tokens <= 0 or row >= output_token_ids.shape[0]:
+                masks.append(torch.tensor(False, device=output_token_ids.device))
+                continue
+            valid_count = (
+                output_token_ids[row] != PLACEHOLDER_TOKEN_ID
+            ).sum()
+            masks.append((valid_count > 0) & (valid_count <= num_draft_tokens))
+        if not masks:
+            return None
+        return torch.stack(masks).to(dtype=torch.bool)
+
+    @staticmethod
+    def _xpu_spec_decode_margin_masks(
+        *,
+        metadata: SpecDecodeMetadata,
+        bonus_logits: torch.Tensor,
+        target_logits: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return opt-in low-confidence spec rows to recompute normally.
+
+        This is deliberately conservative.  Bonus rows can be gated for any
+        speculative length because bonus logits are one row per request.
+        Replacement-margin gating remains limited to k=1 because target logits
+        are flattened by draft token and need row-specific mapping for k>1.
+        The scheduler still receives the full sampler result for acceptance
+        accounting; these masks only tell it which target-owned token should
+        not become user-visible because the verifier row is too low-margin to
+        trust under the current XPU packed replay path.
+        """
+        bonus_min_margin = _xpu_float_env(
+            "VLLM_XPU_SPEC_DECODE_BONUS_MIN_MARGIN", 0.0)
+        replacement_min_margin = _xpu_float_env(
+            "VLLM_XPU_SPEC_DECODE_REPLACEMENT_MIN_MARGIN", 0.0)
+        if bonus_min_margin <= 0.0 and replacement_min_margin <= 0.0:
+            return None, None
+        if not metadata.num_draft_tokens:
+            return None, None
+
+        suppressed_bonus_mask = None
+        suppressed_replacement_mask = None
+        if bonus_min_margin > 0.0 and bonus_logits.shape[0]:
+            bonus_top2 = torch.topk(
+                bonus_logits.to(torch.float32), k=2, dim=-1).values
+            bonus_margin = bonus_top2[:, 0] - bonus_top2[:, 1]
+            suppressed_bonus_mask = bonus_margin < bonus_min_margin
+
+        can_gate_replacement = (
+            metadata.draft_token_ids.numel() == len(metadata.num_draft_tokens)
+            and all(num == 1 for num in metadata.num_draft_tokens)
+        )
+        if (
+            replacement_min_margin > 0.0
+            and target_logits.shape[0]
+            and can_gate_replacement
+        ):
+            target_top2 = torch.topk(
+                target_logits.to(torch.float32), k=2, dim=-1)
+            target_argmax = target_top2.indices[:, 0].to(
+                metadata.draft_token_ids.dtype)
+            target_margin = target_top2.values[:, 0] - target_top2.values[:, 1]
+            draft_ids = metadata.draft_token_ids.reshape(-1)
+            # If the verifier rejects the k=1 draft and the replacement row is
+            # low-margin, emit nothing and recompute the next token normally.
+            suppressed_replacement_mask = (
+                (target_argmax != draft_ids)
+                & (target_margin < replacement_min_margin)
+            )
+
+        return suppressed_bonus_mask, suppressed_replacement_mask
 
     def _get_logprobs_tensors(
         self,

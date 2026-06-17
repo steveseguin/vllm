@@ -25,6 +25,7 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import namedtuple
@@ -78,6 +79,22 @@ class Handle(Protocol):
     def wait(self) -> None: ...
 
 
+def _mapped_xpu_device_index(local_rank: int) -> int:
+    mapping = os.getenv("VLLM_XPU_LOCAL_RANK_DEVICE_MAP", "").strip()
+    if not mapping:
+        return local_rank
+    try:
+        values = [int(item.strip()) for item in mapping.split(",")]
+        if local_rank < 0 or local_rank >= len(values):
+            raise ValueError("local rank outside device map")
+        return values[local_rank]
+    except Exception as err:
+        raise RuntimeError(
+            "Invalid VLLM_XPU_LOCAL_RANK_DEVICE_MAP. Expected a comma-separated "
+            "list of XPU device indexes, for example '3,2,1,0'."
+        ) from err
+
+
 def _split_tensor_dict(
     tensor_dict: dict[str, torch.Tensor | Any],
 ) -> tuple[list[tuple[str, Any]], list[torch.Tensor]]:
@@ -121,10 +138,39 @@ def _get_unique_name(name: str) -> str:
 
 
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
+_all_reduce_shape_log_counts: dict[tuple[str, str, int, tuple[int, ...], str], int] = {}
 
 
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
+
+
+def _maybe_log_all_reduce_shape(
+    tensor: torch.Tensor, group_name: str, route: str
+) -> None:
+    if os.environ.get("VLLM_XPU_CUSTOM_ALLREDUCE_LOG_SHAPES", "0") != "1":
+        return
+    if torch.compiler.is_compiling() or torch._dynamo.is_compiling():
+        return
+    log_limit = int(
+        os.environ.get("VLLM_XPU_CUSTOM_ALLREDUCE_LOG_SHAPES_LIMIT", "8") or "8"
+    )
+    key = (group_name, str(tensor.dtype), tensor.numel(), tuple(tensor.shape), route)
+    count = _all_reduce_shape_log_counts.get(key, 0)
+    if count >= log_limit:
+        return
+    _all_reduce_shape_log_counts[key] = count + 1
+    logger.info(
+        "[VLLM_XPU_ALLREDUCE_SHAPE] route=%s group=%s dtype=%s numel=%s "
+        "shape=%s device=%s count=%s",
+        route,
+        group_name,
+        tensor.dtype,
+        tensor.numel(),
+        tuple(tensor.shape),
+        tensor.device,
+        count + 1,
+    )
 
 
 def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
@@ -132,11 +178,38 @@ def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
+    if os.environ.get("VLLM_XPU_CUSTOM_ALLREDUCE_CLONE_INPUT", "0") == "1":
+        skip_fp32_max_numel = int(
+            os.environ.get(
+                "VLLM_XPU_CUSTOM_ALLREDUCE_SKIP_CLONE_FP32_MAX_NUMEL",
+                "0",
+            )
+            or "0"
+        )
+        skip_clone = (
+            skip_fp32_max_numel > 0
+            and tensor.dtype == torch.float32
+            and tensor.numel() <= skip_fp32_max_numel
+        )
+        if not skip_clone:
+            tensor = tensor.clone()
     return group._all_reduce_out_place(tensor)
 
 
 def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return torch.empty_like(tensor)
+
+
+def all_reduce_inplace(tensor: torch.Tensor, group_name: str) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._all_reduce_out_place(tensor)
+
+
+def all_reduce_inplace_fake(tensor: torch.Tensor, group_name: str) -> None:
+    return None
 
 
 def reduce_scatter(
@@ -266,6 +339,13 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
+    op_name="all_reduce_inplace",
+    op_func=all_reduce_inplace,
+    fake_impl=all_reduce_inplace_fake,
+    mutates_args=["tensor"],
+)
+
+direct_register_custom_op(
     op_name="reduce_scatter",
     op_func=reduce_scatter,
     fake_impl=reduce_scatter_fake,
@@ -361,7 +441,9 @@ class GroupCoordinator:
         if current_platform.is_cuda_alike():
             self.device = torch.device(f"cuda:{local_rank}")
         elif current_platform.is_xpu():
-            self.device = torch.device(f"xpu:{local_rank}")
+            self.device = torch.device(
+                f"xpu:{_mapped_xpu_device_index(local_rank)}"
+            )
         elif current_platform.is_out_of_tree():
             self.device = torch.device(f"{current_platform.device_name}:{local_rank}")
         else:
@@ -478,14 +560,26 @@ class GroupCoordinator:
         )
 
         if self.device_communicator is not None:
-            assert isinstance(self.device_communicator, CudaCommunicator)
-            ca_comm = self.device_communicator.ca_comm
+            if not isinstance(self.device_communicator, CudaCommunicator):
+                if os.environ.get("VLLM_XPU_GRAPH_NOOP_COMM_CAPTURE", "0") != "1":
+                    assert isinstance(self.device_communicator, CudaCommunicator)
+                logger.warning_once(
+                    "Skipping communicator graph-capture context for %s under "
+                    "VLLM_XPU_GRAPH_NOOP_COMM_CAPTURE=1.",
+                    type(self.device_communicator).__name__,
+                )
+                ca_comm = None
+            else:
+                ca_comm = self.device_communicator.ca_comm
             if ca_comm is not None:
                 maybe_ca_context = ca_comm.capture()  # type: ignore
 
             from vllm._aiter_ops import rocm_aiter_ops
 
-            if rocm_aiter_ops.is_enabled():
+            if (
+                isinstance(self.device_communicator, CudaCommunicator)
+                and rocm_aiter_ops.is_enabled()
+            ):
                 aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
                 if aiter_ar is not None:
                     maybe_aiter_context = aiter_ar.capture()  # type: ignore
@@ -519,8 +613,46 @@ class GroupCoordinator:
             return input_
 
         if self.use_custom_op_call:
+            inplace_max_numel = int(
+                os.environ.get(
+                    "VLLM_XPU_CUSTOM_ALLREDUCE_INPLACE_MAX_NUMEL",
+                    "0",
+                )
+                or "0"
+            )
+            if inplace_max_numel > 0 and input_.numel() <= inplace_max_numel:
+                _maybe_log_all_reduce_shape(
+                    input_, self.unique_name, "custom_inplace_threshold"
+                )
+                torch.ops.vllm.all_reduce_inplace(
+                    input_, group_name=self.unique_name
+                )
+                return input_
+            tiny_fp32_inplace_max_numel = int(
+                os.environ.get(
+                    "VLLM_XPU_CUSTOM_ALLREDUCE_TINY_FP32_INPLACE_MAX_NUMEL",
+                    "0",
+                )
+                or "0"
+            )
+            if (
+                tiny_fp32_inplace_max_numel > 0
+                and input_.dtype == torch.float32
+                and input_.numel() <= tiny_fp32_inplace_max_numel
+            ):
+                _maybe_log_all_reduce_shape(
+                    input_, self.unique_name, "custom_inplace_tiny_fp32"
+                )
+                torch.ops.vllm.all_reduce_inplace(
+                    input_, group_name=self.unique_name
+                )
+                return input_
+            _maybe_log_all_reduce_shape(
+                input_, self.unique_name, "custom_outplace_op"
+            )
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
+            _maybe_log_all_reduce_shape(input_, self.unique_name, "direct_outplace")
             return self._all_reduce_out_place(input_)
 
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:

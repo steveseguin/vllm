@@ -361,10 +361,25 @@ class Worker(WorkerBase):
             You may limit the usage of GPU memory
             by adjusting the `gpu_memory_utilization` parameter.
         """
+        trace_worker = os.environ.get("VLLM_XPU_TRACE_WORKER_RPC", "0") == "1"
+        if trace_worker:
+            logger.warning(
+                "XPU worker rank=%s determine_available_memory start", self.rank
+            )
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
+            if trace_worker:
+                logger.warning(
+                    "XPU worker rank=%s profile_run start kv_cache_override",
+                    self.rank,
+                )
             self.model_runner.profile_run()
+            if trace_worker:
+                logger.warning(
+                    "XPU worker rank=%s profile_run done kv_cache_override",
+                    self.rank,
+                )
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -379,6 +394,13 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
+            if trace_worker:
+                logger.warning(
+                    "XPU worker rank=%s determine_available_memory done "
+                    "kv_cache_override bytes=%s",
+                    self.rank,
+                    kv_cache_memory_bytes,
+                )
             return kv_cache_memory_bytes
 
         # Execute a forward pass with dummy inputs to profile the memory usage
@@ -387,7 +409,11 @@ class Worker(WorkerBase):
             self.init_snapshot,
             weights_memory=int(self.model_runner.model_memory_usage),
         ) as profile_result:
+            if trace_worker:
+                logger.warning("XPU worker rank=%s profile_run start", self.rank)
             self.model_runner.profile_run()
+            if trace_worker:
+                logger.warning("XPU worker rank=%s profile_run done", self.rank)
 
             profile_torch_peak = torch.accelerator.memory_stats(self.device).get(
                 "allocated_bytes.all.peak", 0
@@ -399,6 +425,7 @@ class Worker(WorkerBase):
             cudagraph_memory_estimate = 0
             if (
                 not current_platform.is_rocm()
+                and not current_platform.is_xpu()
                 and self.vllm_config.compilation_config.cudagraph_mode
                 != CUDAGraphMode.NONE
             ):
@@ -461,6 +488,12 @@ class Worker(WorkerBase):
             "Available KV cache memory: %s GiB",
             format_gib(self.available_kv_cache_memory_bytes),
         )
+        if trace_worker:
+            logger.warning(
+                "XPU worker rank=%s determine_available_memory done bytes=%s",
+                self.rank,
+                self.available_kv_cache_memory_bytes,
+            )
 
         if cudagraph_memory_estimate > 0:
             total_mem = self.init_snapshot.total_memory
@@ -570,6 +603,11 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        trace_worker = os.environ.get("VLLM_XPU_TRACE_WORKER_RPC", "0") == "1"
+        if trace_worker:
+            logger.warning(
+                "XPU worker rank=%s compile_or_warm_up_model start", self.rank
+            )
         warmup_sizes: list[int] = []
 
         if self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE:
@@ -598,12 +636,28 @@ class Worker(WorkerBase):
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
+            if trace_worker:
+                logger.warning(
+                    "XPU worker rank=%s dummy warmup start size=%s",
+                    self.rank,
+                    size,
+                )
             self.model_runner._dummy_run(size, skip_eplb=True, remove_lora=False)
+            if trace_worker:
+                logger.warning(
+                    "XPU worker rank=%s dummy warmup done size=%s",
+                    self.rank,
+                    size,
+                )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
+        if trace_worker:
+            logger.warning("XPU worker rank=%s kernel_warmup start", self.rank)
         kernel_warmup(self)
+        if trace_worker:
+            logger.warning("XPU worker rank=%s kernel_warmup done", self.rank)
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -684,7 +738,11 @@ class Worker(WorkerBase):
 
         if self.use_v2_model_runner:
             # V2: Run full execute_model + sample_tokens to JIT compile triton kernels.
+            if trace_worker:
+                logger.warning("XPU worker rank=%s warmup_kernels start", self.rank)
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            if trace_worker:
+                logger.warning("XPU worker rank=%s warmup_kernels done", self.rank)
         elif get_pp_group().is_last_rank:
             # V1: Warm up sampler and preallocate memory buffer for logits and other
             # sampling related tensors of max possible shape to avoid memory
@@ -706,10 +764,16 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_pooler_run(hidden_states)
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+            if trace_worker:
+                logger.warning("XPU worker rank=%s sampler warmup done", self.rank)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        if trace_worker:
+            logger.warning(
+                "XPU worker rank=%s compile_or_warm_up_model done", self.rank
+            )
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,

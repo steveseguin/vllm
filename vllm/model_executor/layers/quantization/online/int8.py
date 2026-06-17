@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     )
 
 from vllm.model_executor.layers.fused_moe.oracle.int8 import (
+    Int8MoeBackend,
     make_int8_moe_kernel,
     make_int8_moe_quant_config,
     select_int8_moe_backend,
@@ -49,6 +50,8 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
             return
 
         self._quantize_weights(layer)
+        if self.int8_backend == Int8MoeBackend.XPU:
+            self._prepare_xpu_weights(layer)
         self._setup_kernel(layer)
 
         layer._already_called_process_weights_after_loading = True
@@ -91,6 +94,22 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
         replace_parameter(layer, "w13_scale", w13_scale)
         replace_parameter(layer, "w2_scale", w2_scale)
 
+    def _prepare_xpu_weights(self, layer: Module) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+            prepare_int8_moe_layer_for_xpu,
+        )
+
+        w13, w2, w13_scale, w2_scale = prepare_int8_moe_layer_for_xpu(
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_scale,
+            layer.w2_scale,
+        )
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
+        replace_parameter(layer, "w13_scale", w13_scale)
+        replace_parameter(layer, "w2_scale", w2_scale)
+
     def _setup_kernel(self, layer: "FusedMoE") -> None:
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         assert self.moe_quant_config is not None
@@ -109,6 +128,7 @@ class Int8OnlineMoEMethod(OnlineMoEMethodBase):
         quant_config = make_int8_moe_quant_config(
             w1_scale=layer.w13_scale,
             w2_scale=layer.w2_scale,
+            per_act_token_quant=self.int8_backend == Int8MoeBackend.XPU,
         )
         self._maybe_inject_biases(quant_config, layer)
         return quant_config

@@ -92,14 +92,13 @@ class RMSNorm(CustomOp):
                 self.variance_epsilon,
                 self.variance_size_override,
             )
-        else:
-            return ir.ops.fused_add_rms_norm.maybe_inplace(
-                x,
-                residual,
-                self.weight.data if self.pass_weight_add else None,
-                self.variance_epsilon,
-                self.variance_size_override,
-            )
+        return ir.ops.fused_add_rms_norm.maybe_inplace(
+            x,
+            residual,
+            self.weight.data if self.pass_weight_add else None,
+            self.variance_epsilon,
+            self.variance_size_override,
+        )
 
     def forward_cuda(
         self,

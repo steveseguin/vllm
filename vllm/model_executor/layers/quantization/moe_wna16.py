@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import Any
 
 import torch
 
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
@@ -32,6 +34,20 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
+logger = init_logger(__name__)
+
+_CACHE_MINIMAX_LOGITS_OP = (
+    os.environ.get("VLLM_XPU_LLM_SCALER_MOE_CACHE_MINIMAX_LOGITS_OP", "0") == "1"
+)
+_MINIMAX_LOGITS_SKIP_REDUNDANT_CONTIGUOUS = (
+    os.environ.get(
+        "VLLM_XPU_LLM_SCALER_MOE_MINIMAX_SKIP_REDUNDANT_CONTIGUOUS", "0"
+    )
+    == "1"
+)
+_MINIMAX_WS_LAYER_TOPK_SCRATCH = (
+    os.environ.get("VLLM_XPU_MINIMAX_WS_LAYER_TOPK_SCRATCH", "0") == "1"
+)
 
 
 class MoeWNA16Config(QuantizationConfig):
@@ -362,6 +378,166 @@ class MoeWNA16Method(FusedMoEMethodBase):
             block_shape=[0, layer.group_size],
         )
 
+    def _llm_scaler_moe_requested(self) -> bool:
+        return os.environ.get("VLLM_XPU_USE_LLM_SCALER_MOE", "0") == "1"
+
+    def _llm_scaler_moe_logits_requested(self) -> bool:
+        return os.environ.get("VLLM_XPU_USE_LLM_SCALER_MOE_LOGITS", "0") == "1"
+
+    def _llm_scaler_moe_minimax_logits_requested(self) -> bool:
+        return (
+            os.environ.get("VLLM_XPU_USE_LLM_SCALER_MOE_MINIMAX_LOGITS", "0")
+            == "1"
+        )
+
+    def _llm_scaler_moe_minimax_logits_ws_requested(self) -> bool:
+        return (
+            os.environ.get("VLLM_XPU_USE_LLM_SCALER_MOE_MINIMAX_LOGITS_WS", "0")
+            == "1"
+        )
+
+    def _llm_scaler_moe_ws_requested(self) -> bool:
+        return os.environ.get("VLLM_XPU_USE_LLM_SCALER_MOE_WS", "0") == "1"
+
+    @property
+    def is_monolithic(self) -> bool:
+        return False
+
+    def should_apply_decode_monolithic(
+        self, layer: torch.nn.Module, x: torch.Tensor
+    ) -> bool:
+        use_softmax_logits_path = (
+            self._llm_scaler_moe_logits_requested()
+            and getattr(layer, "top_k", None) == 2
+            and getattr(layer, "renormalize", None) is True
+        )
+        use_minimax_logits_path = (
+            (
+                self._llm_scaler_moe_minimax_logits_requested()
+                or self._llm_scaler_moe_minimax_logits_ws_requested()
+            )
+            and getattr(layer, "top_k", None) == 8
+            and getattr(layer, "renormalize", None) is True
+            and getattr(layer, "scoring_func", None) == "sigmoid"
+            and getattr(layer, "e_score_correction_bias", None) is not None
+        )
+        return (
+            (use_softmax_logits_path or use_minimax_logits_path)
+            and getattr(layer, "_llm_scaler_moe_u4_decode", False)
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.shape[0] <= 4
+            and getattr(layer, "expert_map", None) is None
+            and not getattr(layer, "use_grouped_topk", False)
+        )
+
+    def _can_use_llm_scaler_moe(self, layer: torch.nn.Module) -> bool:
+        expert_map = getattr(layer, "expert_map", None)
+        expert_layout_supported = (
+            (
+                expert_map is None
+                and getattr(layer, "global_num_experts", None)
+                == getattr(layer, "local_num_experts", None)
+            )
+            or (
+                expert_map is not None
+                and getattr(layer, "local_num_experts", 0) > 0
+                and getattr(layer, "global_num_experts", 0)
+                > getattr(layer, "local_num_experts", 0)
+            )
+        )
+        return (
+            self._llm_scaler_moe_requested()
+            and current_platform.is_xpu()
+            and self.quant_config.weight_bits == 4
+            and not self.quant_config.has_zp
+            and expert_layout_supported
+            and not getattr(layer, "apply_router_weight_on_input", False)
+            and getattr(layer, "group_size", None) == 128
+            and getattr(layer, "w13_qweight", None) is not None
+            and getattr(layer, "w2_qweight", None) is not None
+            and layer.w13_qweight.dtype == torch.uint8
+            and layer.w2_qweight.dtype == torch.uint8
+            and layer.w13_scales.dtype in (torch.float16, torch.bfloat16)
+            and layer.w2_scales.dtype in (torch.float16, torch.bfloat16)
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not self._can_use_llm_scaler_moe(layer):
+            return
+        if getattr(layer, "_llm_scaler_moe_u4_decode", False):
+            return
+
+        layer._llm_scaler_w13_scales = (
+            layer.w13_scales
+            if layer.w13_scales.dtype == torch.float16
+            else layer.w13_scales.to(torch.float16).contiguous()
+        )
+        layer._llm_scaler_w2_scales = (
+            layer.w2_scales
+            if layer.w2_scales.dtype == torch.float16
+            else layer.w2_scales.to(torch.float16).contiguous()
+        )
+        layer._llm_scaler_moe_u4_decode = True
+        if (
+            _MINIMAX_WS_LAYER_TOPK_SCRATCH
+            and self._llm_scaler_moe_minimax_logits_ws_requested()
+            and layer.w13_qweight.device.type == "xpu"
+        ):
+            hidden_size = int(layer.w2_qweight.shape[1])
+            intermediate_size = int(layer.w13_qweight.shape[1]) // 2
+            top_k = int(getattr(layer, "top_k", 8))
+            layer._llm_scaler_minimax_ws_layer_scratch = {
+                n_tokens: (
+                    torch.empty(
+                        (n_tokens, top_k),
+                        dtype=torch.float32,
+                        device=layer.w13_qweight.device,
+                    ),
+                    torch.empty(
+                        (n_tokens, top_k),
+                        dtype=torch.int32,
+                        device=layer.w13_qweight.device,
+                    ),
+                    torch.empty(
+                        (n_tokens * top_k, intermediate_size),
+                        dtype=torch.float16,
+                        device=layer.w13_qweight.device,
+                    ),
+                    torch.empty(
+                        (n_tokens, hidden_size),
+                        dtype=torch.float16,
+                        device=layer.w13_qweight.device,
+                    ),
+                )
+                for n_tokens in range(1, 5)
+            }
+        if _CACHE_MINIMAX_LOGITS_OP and (
+            self._llm_scaler_moe_minimax_logits_requested()
+            or self._llm_scaler_moe_minimax_logits_ws_requested()
+        ):
+            if self._llm_scaler_moe_minimax_logits_ws_requested():
+                from custom_esimd_kernels_vllm import (
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_minimax_ws,
+                )
+
+                layer._llm_scaler_minimax_logits_op = (
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_minimax_ws
+                )
+            else:
+                from custom_esimd_kernels_vllm import (
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_minimax,
+                )
+
+                layer._llm_scaler_minimax_logits_op = (
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_minimax
+                )
+        logger.info_once(
+            "Enabled llm-scaler XPU INT4 MoE decode path for %s "
+            "(scale_dtype=%s)",
+            layer.layer_name,
+            layer.w13_scales.dtype,
+        )
+
     def apply(
         self,
         layer: FusedMoE,
@@ -374,6 +550,238 @@ class MoeWNA16Method(FusedMoEMethodBase):
 
         assert layer.activation == MoEActivation.SILU, (
             f"Only SiLU activation is supported, not {layer.activation}."
+        )
+
+        if (
+            getattr(layer, "_llm_scaler_moe_u4_decode", False)
+            and shared_experts_input is None
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.shape[0] <= 4
+        ):
+            try:
+                if self._llm_scaler_moe_ws_requested():
+                    from custom_esimd_kernels_vllm import (
+                        moe_forward_tiny_cutlass_nmajor_int4_u4_ws as moe_forward_tiny_cutlass_nmajor_int4_u4,
+                    )
+                else:
+                    from custom_esimd_kernels_vllm import (
+                        moe_forward_tiny_cutlass_nmajor_int4_u4,
+                    )
+
+                expert_map = getattr(layer, "expert_map", None)
+                if expert_map is not None:
+                    mapped_topk_ids = expert_map[topk_ids.long()]
+                    local_mask = mapped_topk_ids >= 0
+                    mapped_topk_weights = topk_weights * local_mask.to(
+                        topk_weights.dtype
+                    )
+                    mapped_topk_ids = torch.where(
+                        local_mask, mapped_topk_ids, torch.zeros_like(mapped_topk_ids)
+                    )
+                else:
+                    mapped_topk_ids = topk_ids
+                    mapped_topk_weights = topk_weights
+                return moe_forward_tiny_cutlass_nmajor_int4_u4(
+                    x,
+                    layer.w13_qweight,
+                    layer._llm_scaler_w13_scales,
+                    layer.w2_qweight,
+                    layer._llm_scaler_w2_scales,
+                    mapped_topk_weights.contiguous(),
+                    mapped_topk_ids.contiguous(),
+                )
+            except Exception:
+                logger.exception("llm-scaler XPU INT4 MoE path failed")
+                raise
+
+        return fused_experts(
+            x,
+            layer.w13_qweight,
+            layer.w2_qweight,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            inplace=not self.moe.disable_inplace,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            quant_config=self.moe_quant_config,
+        )
+
+    def apply_monolithic(
+        self,
+        layer: FusedMoE,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (
+            (
+                self._llm_scaler_moe_minimax_logits_requested()
+                or self._llm_scaler_moe_minimax_logits_ws_requested()
+            )
+            and getattr(layer, "_llm_scaler_moe_u4_decode", False)
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.shape[0] <= 4
+            and getattr(layer, "top_k", None) == 8
+            and getattr(layer, "renormalize", None) is True
+            and getattr(layer, "scoring_func", None) == "sigmoid"
+            and getattr(layer, "e_score_correction_bias", None) is not None
+            and getattr(layer, "expert_map", None) is None
+            and not getattr(layer, "use_grouped_topk", False)
+        ):
+            try:
+                cached_minimax_op = getattr(
+                    layer, "_llm_scaler_minimax_logits_op", None
+                )
+                if cached_minimax_op is not None:
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_minimax = (
+                        cached_minimax_op
+                    )
+                    if self._llm_scaler_moe_minimax_logits_ws_requested():
+                        logger.info_once(
+                            "Using cached llm-scaler XPU INT4 MiniMax logits "
+                            "WS decode path"
+                        )
+                    else:
+                        logger.info_once(
+                            "Using cached llm-scaler XPU INT4 MiniMax logits "
+                            "decode path"
+                        )
+                elif self._llm_scaler_moe_minimax_logits_ws_requested():
+                    from custom_esimd_kernels_vllm import (
+                        moe_forward_tiny_cutlass_nmajor_int4_u4_minimax_ws as moe_forward_tiny_cutlass_nmajor_int4_u4_minimax,
+                    )
+                    logger.info_once(
+                        "Using llm-scaler XPU INT4 MiniMax logits WS decode path"
+                    )
+                else:
+                    from custom_esimd_kernels_vllm import (
+                        moe_forward_tiny_cutlass_nmajor_int4_u4_minimax,
+                    )
+                    logger.info_once(
+                        "Using llm-scaler XPU INT4 MiniMax logits decode path"
+                    )
+
+                x_for_moe = (
+                    x
+                    if _MINIMAX_LOGITS_SKIP_REDUNDANT_CONTIGUOUS
+                    and x.is_contiguous()
+                    else x.contiguous()
+                )
+                router_logits_for_moe = (
+                    router_logits
+                    if _MINIMAX_LOGITS_SKIP_REDUNDANT_CONTIGUOUS
+                    and router_logits.is_contiguous()
+                    else router_logits.contiguous()
+                )
+
+                if (
+                    _MINIMAX_WS_LAYER_TOPK_SCRATCH
+                    and self._llm_scaler_moe_minimax_logits_ws_requested()
+                ):
+                    from custom_esimd_kernels_vllm import (
+                        moe_forward_tiny_cutlass_nmajor_int4_u4_minimax_ws_scratch,
+                    )
+
+                    layer_scratch = getattr(
+                        layer, "_llm_scaler_minimax_ws_layer_scratch", None
+                    )
+                    if layer_scratch is None:
+                        raise RuntimeError(
+                            "MiniMax WS layer scratch requested but buffers "
+                            "were not initialized"
+                        )
+                    try:
+                        (
+                            topk_weight_scratch,
+                            topk_idx_scratch,
+                            intermediates_scratch,
+                            output_scratch,
+                        ) = layer_scratch[int(x_for_moe.shape[0])]
+                    except KeyError as exc:
+                        raise RuntimeError(
+                            "MiniMax WS layer scratch only supports decode "
+                            "batches with 1-4 tokens"
+                        ) from exc
+
+                    logger.info_once(
+                        "Using llm-scaler XPU INT4 MiniMax logits WS decode "
+                        "path with per-layer scratch"
+                    )
+                    return moe_forward_tiny_cutlass_nmajor_int4_u4_minimax_ws_scratch(
+                        x_for_moe,
+                        layer.w13_qweight,
+                        layer._llm_scaler_w13_scales,
+                        layer.w2_qweight,
+                        layer._llm_scaler_w2_scales,
+                        router_logits_for_moe,
+                        layer.e_score_correction_bias,
+                        topk_weight_scratch,
+                        topk_idx_scratch,
+                        intermediates_scratch,
+                        output_scratch,
+                        int(layer.top_k),
+                        bool(layer.renormalize),
+                    )
+
+                return moe_forward_tiny_cutlass_nmajor_int4_u4_minimax(
+                    x_for_moe,
+                    layer.w13_qweight,
+                    layer._llm_scaler_w13_scales,
+                    layer.w2_qweight,
+                    layer._llm_scaler_w2_scales,
+                    router_logits_for_moe,
+                    layer.e_score_correction_bias,
+                    int(layer.top_k),
+                    bool(layer.renormalize),
+                )
+            except Exception:
+                logger.exception("llm-scaler XPU INT4 MiniMax logits path failed")
+                raise
+
+        if (
+            self._llm_scaler_moe_logits_requested()
+            and getattr(layer, "_llm_scaler_moe_u4_decode", False)
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.shape[0] <= 4
+            and getattr(layer, "top_k", None) == 2
+            and getattr(layer, "renormalize", None) is True
+            and getattr(layer, "expert_map", None) is None
+            and not getattr(layer, "use_grouped_topk", False)
+        ):
+            try:
+                from custom_esimd_kernels_vllm import (
+                    moe_forward_tiny_cutlass_nmajor_int4_u4_logits,
+                )
+
+                logger.info_once(
+                    "Using llm-scaler XPU INT4 MoE logits decode path"
+                )
+                x = x.contiguous()
+                router_logits = router_logits.contiguous()
+                return moe_forward_tiny_cutlass_nmajor_int4_u4_logits(
+                    x,
+                    layer.w13_qweight,
+                    layer._llm_scaler_w13_scales,
+                    layer.w2_qweight,
+                    layer._llm_scaler_w2_scales,
+                    router_logits,
+                )
+            except Exception:
+                logger.exception("llm-scaler XPU INT4 MoE logits path failed")
+                raise
+
+        from vllm.model_executor.layers.fused_moe import fused_experts
+        from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+            fused_topk,
+        )
+
+        topk_weights, topk_ids, _ = fused_topk(
+            hidden_states=x,
+            gating_output=router_logits,
+            topk=layer.top_k,
+            renormalize=layer.renormalize,
+            indices_type=self.topk_indices_dtype,
         )
 
         return fused_experts(

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
 from dataclasses import replace
+import os
 
 import torch
 
@@ -298,10 +299,15 @@ class OffloadingConnectorWorker:
             assert success
         self._unsubmitted_store_jobs.clear()
 
+        load_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             self._load_jobs[job_id] = entry.req_id
             success = self.worker.transfer_async(job_id, entry.transfer_spec)
             assert success
+            load_job_ids.add(job_id)
+
+        if load_job_ids and os.environ.get("VLLM_KV_OFFLOAD_SYNC_LOADS") == "1":
+            self.worker.wait(load_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -339,7 +345,15 @@ class OffloadingConnectorWorker:
             self._connector_worker_meta.mark_completed(job_id)
             req_id = self._load_jobs.pop(job_id, None)
             if req_id is not None:
-                finished_recving.add(req_id)
+                logger.debug(
+                    "Offloading load job %s completed for request %s",
+                    job_id,
+                    req_id,
+                )
+                if os.environ.get("VLLM_KV_OFFLOAD_SYNC_LOADS") != "1":
+                    finished_recving.add(req_id)
+            else:
+                logger.debug("Offloading store job %s completed", job_id)
 
         return set(), finished_recving
 

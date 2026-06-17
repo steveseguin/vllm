@@ -2008,8 +2008,30 @@ def get_kv_cache_configs(
             vllm_config, projected_groups_per_worker, available_memory
         )
 
+    admission_memory = available_memory
+
+    # Experimental XPU CPU-KV-offload admission path: kv_offloading_size is
+    # configured as a total host-side KV budget across KV ranks. Include it only
+    # in the max-model-len preflight, not in available_memory itself, because
+    # available_memory is also used to size the on-device KV tensors.
+    if vllm_config.cache_config.kv_offloading_size is not None:
+        num_kv_workers = max(1, len(available_memory))
+        cpu_kv_bytes_per_worker = int(
+            vllm_config.cache_config.kv_offloading_size
+            * (1 << 30)
+            / num_kv_workers
+        )
+        logger.warning(
+            "Experimental KV-offload admission: adding %s GiB CPU KV budget "
+            "per worker to max-context preflight only.",
+            format_gib(cpu_kv_bytes_per_worker),
+        )
+        admission_memory = [
+            avail_mem + cpu_kv_bytes_per_worker for avail_mem in available_memory
+        ]
+
     # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+    for groups, avail_mem in zip(projected_groups_per_worker, admission_memory):
         if not groups:
             continue
         _check_enough_kv_cache_memory(

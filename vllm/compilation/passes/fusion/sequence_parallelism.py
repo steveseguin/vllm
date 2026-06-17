@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -117,8 +118,16 @@ class _SequenceParallelPatternHelper:
         self.device = device
         self.tp_group = get_tp_group()
         self.tp_size = get_tensor_model_parallel_world_size()
+        from vllm.platforms import current_platform
+
+        self.use_xpu_custom_allreduce_pattern = (
+            current_platform.is_xpu()
+            and os.environ.get("VLLM_XPU_COMPILE_ALLREDUCE_CUSTOM_OP", "0") == "1"
+        )
 
     def _all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_xpu_custom_allreduce_pattern:
+            return torch.ops.vllm.all_reduce(x, group_name=self.tp_group.unique_name)
         return tensor_model_parallel_all_reduce(x)
 
     def _reduce_scatter(self, x: torch.Tensor) -> torch.Tensor:
@@ -396,13 +405,16 @@ class SequenceParallelismPass(VllmPatternMatcherPass):
         )
 
         for epsilon in [1e-5, 1e-6]:
-            # RMSNorm + Static FP8 quantization patterns
-            FirstAllReduceRMSNormStaticFP8Pattern(
-                epsilon, self.model_dtype, self.device
-            ).register(self.patterns)
-            MiddleAllReduceRMSNormStaticFP8Pattern(
-                epsilon, self.model_dtype, self.device
-            ).register(self.patterns)
+            from vllm.platforms import current_platform
+
+            if not current_platform.is_xpu():
+                # RMSNorm + Static FP8 quantization patterns
+                FirstAllReduceRMSNormStaticFP8Pattern(
+                    epsilon, self.model_dtype, self.device
+                ).register(self.patterns)
+                MiddleAllReduceRMSNormStaticFP8Pattern(
+                    epsilon, self.model_dtype, self.device
+                ).register(self.patterns)
 
             # Normal RMSNorm patterns
             FirstAllReduceRMSNormPattern(

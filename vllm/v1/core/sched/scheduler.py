@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import json
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -84,6 +86,16 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
+        self.spec_decode_trace_file = os.environ.get("VLLM_SPEC_DECODE_TRACE_FILE")
+        self.spec_decode_trace_max_lines = int(
+            os.environ.get("VLLM_SPEC_DECODE_TRACE_MAX_LINES", "0") or "0")
+        self.spec_decode_trace_lines = 0
+        self.cow_verifier_trace_file = os.environ.get(
+            "VLLM_XPU_COW_VERIFIER_TRACE_FILE")
+        self.cow_verifier_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_COW_VERIFIER_TRACE_MAX_LINES", "0")
+            or "0")
+        self.cow_verifier_trace_lines = 0
         self.observability_config = vllm_config.observability_config
         self.kv_metrics_collector: KVCacheMetricsCollector | None = None
         if self.observability_config.kv_cache_metrics:
@@ -214,6 +226,71 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.use_eagle = False
         self.num_spec_tokens = self.num_lookahead_tokens = 0
+        self.xpu_disable_spec_decode_when_waiting = (
+            os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_WHEN_WAITING", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_hold_spec_decode_when_waiting = (
+            os.environ.get("VLLM_XPU_HOLD_SPEC_DECODE_WHEN_WAITING", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_disable_full_accept_bonus = (
+            os.environ.get("VLLM_XPU_SPEC_DECODE_DISABLE_FULL_ACCEPT_BONUS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_keep_computed_on_suppressed_bonus = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_KEEP_COMPUTED_ON_SUPPRESSED_BONUS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_recompute_suppressed_bonus = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RECOMPUTE_SUPPRESSED_BONUS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_preempt_suppressed_bonus = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_PREEMPT_SUPPRESSED_BONUS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_recompute_verifier_row = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RECOMPUTE_VERIFIER_ROW", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_recover_suppressed_replacement = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RECOVER_SUPPRESSED_REPLACEMENT", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_ignore_drafts = (
+            os.environ.get("VLLM_XPU_SPEC_DECODE_IGNORE_DRAFTS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self.xpu_spec_decode_placebo = (
+            os.environ.get("VLLM_XPU_SPEC_DECODE_PLACEBO", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
         if speculative_config:
             self.num_spec_tokens = speculative_config.num_speculative_tokens
             if speculative_config.use_eagle():
@@ -388,6 +465,18 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            force_single_steps_remaining = int(
+                getattr(request, "xpu_force_single_steps_remaining", 0) or 0)
+            if force_single_steps_remaining > 0 and request.spec_token_ids:
+                # Diagnostic recovery path for XPU speculative decode: after
+                # rolling back a packed verifier row, replay the row as normal
+                # one-token decode steps instead of immediately recreating the
+                # same packed verifier execution shape.
+                request.spec_token_ids = []
+            if self.xpu_spec_decode_placebo and request.spec_token_ids:
+                # Diagnostic mode: initialize speculative plumbing/proposer
+                # but make the scheduler behave as if no drafts were produced.
+                request.spec_token_ids = []
 
             if (
                 request.num_output_placeholders > 0
@@ -419,6 +508,41 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
             )
+            if num_new_tokens < 0:
+                expected_num_computed = max(
+                    0,
+                    request.num_tokens_with_spec
+                    + request.num_output_placeholders
+                    - 1,
+                )
+                if os.environ.get("VLLM_XPU_TRACE_NGRAM_PP"):
+                    logger.warning(
+                        "Recovering negative schedule delta req_id=%s "
+                        "num_new_tokens=%s num_computed_tokens=%s "
+                        "expected_num_computed=%s num_tokens_with_spec=%s "
+                        "num_output_placeholders=%s spec_len=%s",
+                        request.request_id,
+                        num_new_tokens,
+                        request.num_computed_tokens,
+                        expected_num_computed,
+                        request.num_tokens_with_spec,
+                        request.num_output_placeholders,
+                        len(request.spec_token_ids),
+                    )
+                request.num_computed_tokens = min(
+                    request.num_computed_tokens,
+                    expected_num_computed,
+                )
+                num_new_tokens = (
+                    request.num_tokens_with_spec
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+                num_new_tokens = min(num_new_tokens, token_budget)
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self.max_model_len - 1 - request.num_computed_tokens,
+                )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -442,6 +566,46 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+
+            if (
+                self.xpu_hold_spec_decode_when_waiting
+                and request.spec_token_ids
+                and (self.waiting or self.skipped_waiting)
+            ):
+                # XPU GDN chunk prefill can fail when a new prefill is batched
+                # with speculative decode tokens. Hold the speculative decode
+                # for a scheduler step instead of trimming token accounting.
+                num_new_tokens = 0
+
+            if (
+                self.xpu_disable_spec_decode_when_waiting
+                and request.spec_token_ids
+                and (self.waiting or self.skipped_waiting)
+            ):
+                # XPU GDN chunk prefill can fail when a new prefill is batched
+                # with speculative decode tokens. Keep the target token and
+                # regenerate speculative tokens after waiting work drains.
+                non_spec_new_tokens = (
+                    request.num_tokens
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+                num_new_tokens = min(num_new_tokens, max(0, non_spec_new_tokens))
+
+            if self.xpu_spec_decode_ignore_drafts and request.spec_token_ids:
+                # Diagnostic mode: keep speculative config/proposer plumbing
+                # active, but do not feed draft tokens to the verifier. This
+                # isolates scheduler/config side effects from actual
+                # speculative-token execution and commit/rollback behavior.
+                non_spec_new_tokens = (
+                    request.num_tokens
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+                num_new_tokens = min(num_new_tokens, max(0, non_spec_new_tokens))
+
+            if force_single_steps_remaining > 0:
+                num_new_tokens = min(num_new_tokens, 1)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -467,7 +631,9 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=(
+                            0 if self.xpu_spec_decode_placebo
+                            else self.num_lookahead_tokens),
                     )
 
                     if new_blocks is not None:
@@ -519,6 +685,9 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if force_single_steps_remaining > 0:
+                request.xpu_force_single_steps_remaining = max(  # type: ignore[attr-defined]
+                    0, force_single_steps_remaining - num_new_tokens)
             req_index += 1
 
             # Speculative decode related.
@@ -728,6 +897,8 @@ class Scheduler(SchedulerInterface):
                 effective_lookahead_tokens = (
                     0 if request.num_computed_tokens == 0 else self.num_lookahead_tokens
                 )
+                if self.xpu_spec_decode_placebo:
+                    effective_lookahead_tokens = 0
 
                 # Determine if we need to allocate cross-attention blocks.
                 num_encoder_tokens = 0
@@ -940,8 +1111,20 @@ class Scheduler(SchedulerInterface):
             )
             scheduler_output.ec_connector_metadata = ec_meta
 
+        if self.cow_verifier_trace_file:
+            self._trace_cow_parent_states(
+                stage="before_update_after_schedule",
+                scheduler_output=scheduler_output,
+            )
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+
+        if self.cow_verifier_trace_file:
+            self._trace_cow_parent_states(
+                stage="after_update_after_schedule",
+                scheduler_output=scheduler_output,
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1293,6 +1476,12 @@ class Scheduler(SchedulerInterface):
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         sampled_token_ids = model_runner_output.sampled_token_ids
+        xpu_suppressed_bonus_req_ids = set(
+            getattr(model_runner_output, "xpu_suppressed_bonus_req_ids", [])
+            or [])
+        xpu_suppressed_replacement_req_ids = set(
+            getattr(model_runner_output,
+                    "xpu_suppressed_replacement_req_ids", []) or [])
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
@@ -1350,6 +1539,10 @@ class Scheduler(SchedulerInterface):
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
+            emitted_token_ids = generated_token_ids
+            spec_trace_data: dict[str, Any] | None = None
+            needs_post_output_recovery_placeholder = False
+            needs_spec_recovery_preempt = False
 
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
@@ -1358,17 +1551,196 @@ class Scheduler(SchedulerInterface):
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1
                 num_rejected = num_draft_tokens - num_accepted
+                suppressed_bonus_token_id = None
+                suppressed_replacement_token_id = None
+                num_suppressed_bonus_tokens = 0
+                num_suppressed_replacement_tokens = 0
+                recompute_suppressed_bonus_row = False
+                recompute_suppressed_replacement_row = False
+                suppress_bonus_for_req = req_id in xpu_suppressed_bonus_req_ids
+                suppress_replacement_for_req = (
+                    req_id in xpu_suppressed_replacement_req_ids)
+                if (
+                    (self.xpu_spec_decode_disable_full_accept_bonus
+                     or suppress_bonus_for_req)
+                    and num_draft_tokens
+                    and num_accepted == num_draft_tokens
+                    and len(generated_token_ids) > num_accepted
+                ):
+                    suppressed_bonus_token_id = generated_token_ids[-1]
+                    num_suppressed_bonus_tokens = 1
+                    emitted_token_ids = generated_token_ids[:-1]
+                    if self.xpu_spec_decode_recompute_verifier_row:
+                        # If the packed verifier row can write stale
+                        # KV/recurrent state, do not keep even accepted drafts
+                        # from this execution. Preempt below and replay from
+                        # the canonical request token list.
+                        emitted_token_ids = []
+                        recompute_suppressed_bonus_row = True
+                elif (
+                    suppress_replacement_for_req
+                    and num_draft_tokens
+                    and num_rejected > 0
+                    and generated_token_ids
+                ):
+                    suppressed_replacement_token_id = generated_token_ids[-1]
+                    num_suppressed_replacement_tokens = 1
+                    emitted_token_ids = generated_token_ids[:-1]
+                    if self.xpu_spec_decode_recover_suppressed_replacement:
+                        # XPU k>1 replacement rows are not yet token-identical.
+                        # Discard the entire packed row and replay it as normal
+                        # single-token decode to preserve the no-spec output.
+                        emitted_token_ids = []
+                        recompute_suppressed_replacement_row = True
+                spec_trace_data = {
+                    "req_id": req_id,
+                    "scheduled_spec_token_ids": scheduled_spec_token_ids,
+                    "generated_token_ids": generated_token_ids,
+                    "emitted_token_ids": emitted_token_ids,
+                    "suppressed_bonus_token_id": suppressed_bonus_token_id,
+                    "suppressed_replacement_token_id":
+                    suppressed_replacement_token_id,
+                    "num_suppressed_bonus_tokens": num_suppressed_bonus_tokens,
+                    "num_suppressed_replacement_tokens":
+                    num_suppressed_replacement_tokens,
+                    "xpu_margin_gate_suppressed_bonus": suppress_bonus_for_req,
+                    "xpu_margin_gate_suppressed_replacement":
+                    suppress_replacement_for_req,
+                    "keep_computed_on_suppressed_bonus":
+                    self.xpu_spec_decode_keep_computed_on_suppressed_bonus,
+                    "recompute_suppressed_bonus":
+                    self.xpu_spec_decode_recompute_suppressed_bonus,
+                    "preempt_suppressed_bonus":
+                    self.xpu_spec_decode_preempt_suppressed_bonus,
+                    "recompute_verifier_row":
+                    self.xpu_spec_decode_recompute_verifier_row,
+                    "recompute_suppressed_bonus_row":
+                    recompute_suppressed_bonus_row,
+                    "recompute_suppressed_replacement_row":
+                    recompute_suppressed_replacement_row,
+                    "num_draft_tokens": num_draft_tokens,
+                    "num_accepted": num_accepted,
+                    "num_rejected": num_rejected,
+                    "num_tokens_scheduled": num_tokens_scheduled,
+                    "request_state_before_reject_adjust":
+                    self._spec_trace_request_state(request),
+                }
                 # num_computed_tokens represents the number of tokens
                 # processed in the current step, considering scheduled
                 # tokens and rejections. If some tokens are rejected,
                 # num_computed_tokens is decreased by the number of rejected
                 # tokens.
+                # If the opt-in XPU no-bonus diagnostic suppresses a fully
+                # accepted target bonus token, the default diagnostic path
+                # treats that bonus position as uncommitted. The
+                # keep-computed variant intentionally leaves scheduler
+                # accounting advanced so it can be paired with a worker-cache
+                # filter and tested for double-rollback behavior.
+                if (
+                    self.xpu_spec_decode_keep_computed_on_suppressed_bonus
+                    and num_suppressed_bonus_tokens
+                ):
+                    num_uncommitted_tokens = num_rejected
+                elif (
+                    self.xpu_spec_decode_recompute_verifier_row
+                    and num_suppressed_bonus_tokens
+                ):
+                    # Diagnostic: if the packed verifier row itself can poison
+                    # hybrid/KV state, roll back the entire scheduled row so
+                    # the next step replays the visible tokens normally.
+                    num_uncommitted_tokens = num_tokens_scheduled
+                elif recompute_suppressed_replacement_row:
+                    # Roll back accepted drafts too; the replacement row has
+                    # already shown the packed verifier result is not exact.
+                    num_uncommitted_tokens = num_tokens_scheduled
+                else:
+                    num_uncommitted_tokens = (
+                        num_rejected
+                        + num_suppressed_bonus_tokens
+                    )
+                if (
+                    (
+                        self.xpu_spec_decode_recompute_suppressed_bonus
+                        or suppress_bonus_for_req
+                        or suppress_replacement_for_req
+                    )
+                    and (num_suppressed_bonus_tokens
+                         or num_suppressed_replacement_tokens)
+                ):
+                    request.xpu_skip_next_spec_decode = True  # type: ignore[attr-defined]
+                if recompute_suppressed_replacement_row:
+                    request.xpu_force_single_steps_remaining = max(  # type: ignore[attr-defined]
+                        int(
+                            getattr(request,
+                                    "xpu_force_single_steps_remaining", 0)
+                            or 0),
+                        num_tokens_scheduled)
+                    needs_spec_recovery_preempt = True
+                if (
+                    self.xpu_spec_decode_recompute_verifier_row
+                    and num_suppressed_bonus_tokens
+                ):
+                    request.xpu_force_single_steps_remaining = max(  # type: ignore[attr-defined]
+                        int(
+                            getattr(request,
+                                    "xpu_force_single_steps_remaining", 0)
+                            or 0),
+                        num_uncommitted_tokens)
+                    if recompute_suppressed_bonus_row:
+                        needs_spec_recovery_preempt = True
+                if (
+                    self.xpu_spec_decode_preempt_suppressed_bonus
+                    and suppress_bonus_for_req
+                    and num_suppressed_bonus_tokens
+                ):
+                    # Keep accepted draft tokens visible, but drop the stale
+                    # packed verifier execution state before computing the
+                    # suppressed target-owned bonus position normally.
+                    needs_spec_recovery_preempt = True
                 if request.num_computed_tokens > 0:
-                    request.num_computed_tokens -= num_rejected
+                    request.num_computed_tokens -= num_uncommitted_tokens
                 # If async scheduling, num_output_placeholders also includes
                 # the scheduled spec tokens count and so is similarly adjusted.
                 if request.num_output_placeholders > 0:
-                    request.num_output_placeholders -= num_rejected
+                    request.num_output_placeholders -= num_uncommitted_tokens
+                if (
+                    self.xpu_spec_decode_recover_suppressed_replacement
+                    and num_suppressed_replacement_tokens
+                    and not emitted_token_ids
+                    and not recompute_suppressed_replacement_row
+                ):
+                    # k>1 packed XPU replacement rows are not yet exact. When
+                    # the replacement is suppressed and no accepted draft is
+                    # visible, the request has num_tokens == num_computed_tokens
+                    # and would otherwise stall. Add one explicit recovery
+                    # placeholder so the next scheduler step computes the target
+                    # token as a normal non-spec decode.
+                    request.num_output_placeholders += 1
+                    request.xpu_recovery_output_placeholders_remaining = (  # type: ignore[attr-defined]
+                        int(
+                            getattr(
+                                request,
+                                "xpu_recovery_output_placeholders_remaining",
+                                0,
+                            ) or 0
+                        )
+                        + 1
+                    )
+                    request.xpu_force_single_steps_remaining = max(  # type: ignore[attr-defined]
+                        int(
+                            getattr(request,
+                                    "xpu_force_single_steps_remaining", 0)
+                            or 0),
+                        1)
+                elif (
+                    self.xpu_spec_decode_recover_suppressed_replacement
+                    and num_suppressed_replacement_tokens
+                    and emitted_token_ids
+                    and not recompute_suppressed_replacement_row
+                ):
+                    needs_post_output_recovery_placeholder = True
+                spec_trace_data["request_state_after_reject_adjust"] = (
+                    self._spec_trace_request_state(request))
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -1383,20 +1755,99 @@ class Scheduler(SchedulerInterface):
 
             stopped = False
             new_logprobs = None
-            new_token_ids = generated_token_ids
+            new_token_ids = emitted_token_ids
             pooler_output = pooler_outputs[req_index] if pooler_outputs else None
             kv_transfer_params = None
             status_before_stop = request.status
 
             # Check for stop and update request status.
+            cow_state_before_output_commit = None
+            if self.cow_verifier_trace_file and new_token_ids:
+                cow_state_before_output_commit = self._cow_trace_request_state(
+                    request)
             if new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids
                 )
+                recovery_placeholders = int(
+                    getattr(
+                        request,
+                        "xpu_recovery_output_placeholders_remaining",
+                        0,
+                    ) or 0
+                )
+                if (
+                    self.xpu_spec_decode_recover_suppressed_replacement
+                    and recovery_placeholders
+                ):
+                    if self.__class__.__name__ == "AsyncScheduler":
+                        # AsyncScheduler already decrements placeholders in
+                        # its override of _update_request_with_output.
+                        request.xpu_recovery_output_placeholders_remaining = 0  # type: ignore[attr-defined]
+                    else:
+                        consumed_placeholders = min(
+                            recovery_placeholders,
+                            len(new_token_ids),
+                            request.num_output_placeholders,
+                        )
+                        request.num_output_placeholders -= consumed_placeholders
+                        request.xpu_recovery_output_placeholders_remaining = (  # type: ignore[attr-defined]
+                            recovery_placeholders - consumed_placeholders
+                        )
+                if needs_post_output_recovery_placeholder and not stopped:
+                    # One or more draft tokens were accepted and committed, but
+                    # the verifier replacement was suppressed. Schedule the
+                    # replacement position as the next normal one-token decode.
+                    self._xpu_add_spec_decode_recovery_placeholder(request)
+                if self.cow_verifier_trace_file:
+                    self._trace_cow_parent_event(
+                        stage="after_output_commit",
+                        req_id=req_id,
+                        scheduler_output=scheduler_output,
+                        request=request,
+                        state_before=cow_state_before_output_commit,
+                        extra={
+                            "generated_token_ids": generated_token_ids,
+                            "emitted_token_ids": emitted_token_ids,
+                            "new_token_ids_after_stop_check": new_token_ids,
+                            "stopped": stopped,
+                            "status_before_stop_check":
+                            str(status_before_stop),
+                        },
+                    )
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
+
+            recovery_preempted = False
+            if needs_spec_recovery_preempt and not stopped:
+                recovery_preempted = (
+                    self._xpu_preempt_spec_decode_recovery_request(request))
+                if self.cow_verifier_trace_file:
+                    self._trace_cow_parent_event(
+                        stage="after_recovery_preempt",
+                        req_id=req_id,
+                        scheduler_output=scheduler_output,
+                        request=request,
+                        extra={
+                            "recovery_preempted": recovery_preempted,
+                            "generated_token_ids": generated_token_ids,
+                            "emitted_token_ids": emitted_token_ids,
+                        },
+                    )
+
+            if spec_trace_data is not None:
+                spec_trace_data["new_token_ids_after_stop_check"] = new_token_ids
+                spec_trace_data["stopped"] = stopped
+                spec_trace_data["status_before_stop_check"] = str(status_before_stop)
+                spec_trace_data["request_state_after_output_update"] = (
+                    self._spec_trace_request_state(request))
+                spec_trace_data["recovery_preempted"] = recovery_preempted
+                spec_trace_data["request_state_after_recovery_preempt"] = (
+                    self._spec_trace_request_state(request)
+                    if recovery_preempted else None)
+                self._trace_spec_decode_step(**spec_trace_data)
 
             if new_token_ids and self.structured_output_manager.should_advance(request):
                 struct_output_request = request.structured_output_request
@@ -1661,6 +2112,253 @@ class Scheduler(SchedulerInterface):
                 # in the decoder's KV cache.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
 
+    @staticmethod
+    def _xpu_add_spec_decode_recovery_placeholder(request: Request) -> None:
+        request.num_output_placeholders += 1
+        request.xpu_recovery_output_placeholders_remaining = (  # type: ignore[attr-defined]
+            int(
+                getattr(
+                    request,
+                    "xpu_recovery_output_placeholders_remaining",
+                    0,
+                ) or 0
+            )
+            + 1
+        )
+        request.xpu_force_single_steps_remaining = max(  # type: ignore[attr-defined]
+            int(
+                getattr(request, "xpu_force_single_steps_remaining", 0)
+                or 0),
+            1)
+
+    def _xpu_preempt_spec_decode_recovery_request(
+        self, request: Request
+    ) -> bool:
+        """Drop stale per-request cache after an inexact packed spec row.
+
+        This is an opt-in correctness recovery path for XPU k>1 speculative
+        decoding. A rejected packed verifier row has already executed and may
+        have written KV/recurrent state beyond the visible sequence. Preempting
+        forces a replay from the canonical token list before generation
+        continues.
+        """
+        if request.status != RequestStatus.RUNNING:
+            return False
+        try:
+            self.running.remove(request)
+        except ValueError:
+            return False
+
+        req_id = request.request_id
+        self.prev_step_scheduled_req_ids.discard(req_id)
+        request.spec_token_ids = []
+        request.num_output_placeholders = 0
+        request.xpu_recovery_output_placeholders_remaining = 0  # type: ignore[attr-defined]
+        request.xpu_force_single_steps_remaining = 0  # type: ignore[attr-defined]
+        request.xpu_skip_next_spec_decode = True  # type: ignore[attr-defined]
+        request.xpu_disable_spec_decode_for_request = True  # type: ignore[attr-defined]
+        self._preempt_request(request, time.monotonic())
+        return True
+
+    def _spec_trace_request_state(self, request: Request) -> dict[str, Any]:
+        """Snapshot request counters for opt-in speculative debug traces."""
+        return {
+            "num_prompt_tokens": request.num_prompt_tokens,
+            "num_output_tokens": request.num_output_tokens,
+            "num_tokens": request.num_tokens,
+            "num_tokens_with_spec": request.num_tokens_with_spec,
+            "num_computed_tokens": request.num_computed_tokens,
+            "num_output_placeholders": request.num_output_placeholders,
+            "spec_len": len(request.spec_token_ids),
+            "spec_token_ids": list(request.spec_token_ids),
+            "max_tokens": request.max_tokens,
+            "is_prefill_chunk": request.is_prefill_chunk,
+            "status": str(request.status),
+            "last_output_token_ids": list(request.output_token_ids[-16:]),
+        }
+
+    def _cow_trace_request_state(self, request: Request) -> dict[str, Any]:
+        """Snapshot parent request/KV state for COW verifier diagnostics."""
+        state = self._spec_trace_request_state(request)
+        try:
+            kv_blocks = self.kv_cache_manager.get_blocks(request.request_id)
+            block_ids = kv_blocks.get_block_ids()
+            state["kv_block_lengths"] = [len(ids) for ids in block_ids]
+            state["kv_last_block_ids"] = [list(ids[-4:]) for ids in block_ids]
+        except Exception as exc:
+            state["kv_block_error"] = repr(exc)
+        return state
+
+    def _cow_trace_delta(
+        self,
+        before: dict[str, Any] | None,
+        after: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if before is None:
+            return None
+        keys = (
+            "num_output_tokens",
+            "num_tokens",
+            "num_tokens_with_spec",
+            "num_computed_tokens",
+            "num_output_placeholders",
+            "spec_len",
+        )
+        delta: dict[str, Any] = {}
+        for key in keys:
+            before_value = before.get(key)
+            after_value = after.get(key)
+            if isinstance(before_value, int) and isinstance(after_value, int):
+                delta[key] = after_value - before_value
+        if before.get("kv_block_lengths") != after.get("kv_block_lengths"):
+            delta["kv_block_lengths_changed"] = True
+            delta["kv_block_lengths_before"] = before.get("kv_block_lengths")
+            delta["kv_block_lengths_after"] = after.get("kv_block_lengths")
+        return delta
+
+    def _trace_cow_parent_event(
+        self,
+        *,
+        stage: str,
+        req_id: str,
+        scheduler_output: SchedulerOutput,
+        request: Request,
+        state_before: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        if not self.cow_verifier_trace_file:
+            return
+        if (self.cow_verifier_trace_max_lines > 0
+                and self.cow_verifier_trace_lines >=
+                self.cow_verifier_trace_max_lines):
+            return
+        state_after = self._cow_trace_request_state(request)
+        record = {
+            "ts": time.time(),
+            "stage": stage,
+            "req_id": req_id,
+            "num_scheduled_tokens":
+            scheduler_output.num_scheduled_tokens.get(req_id),
+            "scheduled_spec_token_ids":
+            scheduler_output.scheduled_spec_decode_tokens.get(req_id, []),
+            "state_before": state_before,
+            "state_after": state_after,
+            "delta": self._cow_trace_delta(state_before, state_after),
+        }
+        if extra:
+            record.update(extra)
+        try:
+            with open(self.cow_verifier_trace_file, "a",
+                      encoding="utf-8") as f:
+                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self.cow_verifier_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write COW verifier trace record")
+
+    def _trace_cow_parent_states(
+        self,
+        *,
+        stage: str,
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+        if not self.cow_verifier_trace_file:
+            return
+        for req_id in scheduler_output.num_scheduled_tokens:
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            self._trace_cow_parent_event(
+                stage=stage,
+                req_id=req_id,
+                scheduler_output=scheduler_output,
+                request=request,
+            )
+
+    def _trace_spec_decode_step(
+        self,
+        *,
+        req_id: str,
+        scheduled_spec_token_ids: list[int],
+        generated_token_ids: list[int],
+        emitted_token_ids: list[int],
+        suppressed_bonus_token_id: int | None,
+        suppressed_replacement_token_id: int | None,
+        num_suppressed_bonus_tokens: int,
+        num_suppressed_replacement_tokens: int,
+        xpu_margin_gate_suppressed_bonus: bool,
+        xpu_margin_gate_suppressed_replacement: bool,
+        keep_computed_on_suppressed_bonus: bool,
+        recompute_suppressed_bonus: bool,
+        preempt_suppressed_bonus: bool,
+        recompute_verifier_row: bool,
+        recompute_suppressed_bonus_row: bool,
+        recompute_suppressed_replacement_row: bool,
+        num_draft_tokens: int,
+        num_accepted: int,
+        num_rejected: int,
+        num_tokens_scheduled: int,
+        request_state_before_reject_adjust: dict[str, Any],
+        request_state_after_reject_adjust: dict[str, Any],
+        request_state_after_output_update: dict[str, Any],
+        new_token_ids_after_stop_check: list[int],
+        stopped: bool,
+        status_before_stop_check: str,
+        recovery_preempted: bool = False,
+        request_state_after_recovery_preempt: dict[str, Any] | None = None,
+    ) -> None:
+        if not self.spec_decode_trace_file:
+            return
+        if (self.spec_decode_trace_max_lines > 0
+                and self.spec_decode_trace_lines >=
+                self.spec_decode_trace_max_lines):
+            return
+        record = {
+            "ts": time.time(),
+            "req_id": req_id,
+            "num_draft_tokens": num_draft_tokens,
+            "num_accepted": num_accepted,
+            "num_rejected": num_rejected,
+            "num_tokens_scheduled": num_tokens_scheduled,
+            "scheduled_spec_token_ids": scheduled_spec_token_ids,
+            "generated_token_ids": generated_token_ids,
+            "emitted_token_ids": emitted_token_ids,
+            "new_token_ids_after_stop_check": new_token_ids_after_stop_check,
+            "suppressed_bonus_token_id": suppressed_bonus_token_id,
+            "suppressed_replacement_token_id": suppressed_replacement_token_id,
+            "num_suppressed_bonus_tokens": num_suppressed_bonus_tokens,
+            "num_suppressed_replacement_tokens":
+            num_suppressed_replacement_tokens,
+            "xpu_margin_gate_suppressed_bonus":
+            xpu_margin_gate_suppressed_bonus,
+            "xpu_margin_gate_suppressed_replacement":
+            xpu_margin_gate_suppressed_replacement,
+            "keep_computed_on_suppressed_bonus":
+            keep_computed_on_suppressed_bonus,
+            "recompute_suppressed_bonus": recompute_suppressed_bonus,
+            "preempt_suppressed_bonus": preempt_suppressed_bonus,
+            "recompute_verifier_row": recompute_verifier_row,
+            "recompute_suppressed_bonus_row": recompute_suppressed_bonus_row,
+            "recompute_suppressed_replacement_row":
+            recompute_suppressed_replacement_row,
+            "stopped": stopped,
+            "status_before_stop_check": status_before_stop_check,
+            "request_state_before_reject_adjust":
+            request_state_before_reject_adjust,
+            "request_state_after_reject_adjust":
+            request_state_after_reject_adjust,
+            "request_state_after_output_update":
+            request_state_after_output_update,
+            "recovery_preempted": recovery_preempted,
+            "request_state_after_recovery_preempt":
+            request_state_after_recovery_preempt,
+        }
+        try:
+            with open(self.spec_decode_trace_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            self.spec_decode_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write spec decode trace record")
+
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
@@ -1677,6 +2375,27 @@ class Scheduler(SchedulerInterface):
                     request.spec_token_ids = []
                 continue
 
+            if self.xpu_spec_decode_placebo:
+                if request.spec_token_ids:
+                    request.spec_token_ids = []
+                continue
+
+            if getattr(request, "xpu_skip_next_spec_decode", False):
+                request.xpu_skip_next_spec_decode = False  # type: ignore[attr-defined]
+                if request.spec_token_ids:
+                    request.spec_token_ids = []
+                continue
+
+            if getattr(request, "xpu_disable_spec_decode_for_request", False):
+                if request.spec_token_ids:
+                    request.spec_token_ids = []
+                continue
+
+            if getattr(request, "xpu_force_single_steps_remaining", 0):
+                if request.spec_token_ids:
+                    request.spec_token_ids = []
+                continue
+
             # Add newly generated spec token ids to the request.
             if self.structured_output_manager.should_advance(request):
                 metadata = request.structured_output_request
@@ -1686,6 +2405,11 @@ class Scheduler(SchedulerInterface):
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
     ) -> None:
+        if self.xpu_spec_decode_placebo:
+            scheduler_output.scheduled_spec_decode_tokens.clear()
+            scheduler_output.num_invalid_spec_tokens = {}
+            return
+
         num_invalid_spec_tokens: dict[str, int] = {}
 
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens

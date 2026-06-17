@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import IntEnum
+import os
 
 import torch
 
@@ -17,11 +18,27 @@ from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
 )
+from vllm.utils.xpu_decode_timing import timed_region
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
 )
 
 logger = init_logger(__name__)
+
+XPU_SHARED_EXPERTS_STREAM_ENV = "VLLM_XPU_SHARED_EXPERTS_STREAM"
+_xpu_shared_experts_stream: torch.xpu.Stream | None = None
+
+
+def _xpu_shared_experts_stream_enabled() -> bool:
+    value = os.environ.get(XPU_SHARED_EXPERTS_STREAM_ENV, "0")
+    return value.strip().upper() in ("1", "ON", "TRUE", "YES", "Y")
+
+
+def _xpu_shared_experts_aux_stream() -> torch.xpu.Stream:
+    global _xpu_shared_experts_stream
+    if _xpu_shared_experts_stream is None:
+        _xpu_shared_experts_stream = torch.xpu.Stream()
+    return _xpu_shared_experts_stream
 
 
 class SharedExpertsOrder(IntEnum):
@@ -74,9 +91,13 @@ class SharedExperts:
         else:
             # TODO(rob): enable shared expert overlap with non-cuda-alike.
             # aux_stream() returns None on non-cuda-alike platforms.
-            self._stream = aux_stream()
+            if current_platform.is_xpu() and _xpu_shared_experts_stream_enabled():
+                self._stream = _xpu_shared_experts_aux_stream()
+            else:
+                self._stream = aux_stream()
             if self._stream is not None:
-                logger.debug_once("Enabled separate cuda stream for MoE shared_experts")
+                logger.debug_once(
+                    "Enabled separate accelerator stream for MoE shared_experts")
 
     @property
     def _disable_shared_experts_overlap(self) -> bool:
@@ -100,7 +121,11 @@ class SharedExperts:
             return SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
 
         should_run_shared_in_aux_stream = (
-            current_platform.is_cuda()
+            (
+                current_platform.is_cuda()
+                or (current_platform.is_xpu()
+                    and _xpu_shared_experts_stream_enabled())
+            )
             and self._stream is not None
             and hidden_states.shape[0]
             <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
@@ -115,7 +140,9 @@ class SharedExperts:
         self,
         shared_experts_input: torch.Tensor,
     ):
-        experts_order = self._determine_shared_experts_order(shared_experts_input)
+        with timed_region("moe.shared_experts.determine_sync_order"):
+            experts_order = self._determine_shared_experts_order(
+                shared_experts_input)
 
         if experts_order == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED:
             assert self._stream is not None
@@ -139,7 +166,11 @@ class SharedExperts:
         # TODO: assert that maybe_sync_shared_experts_stream has been called.
 
         # Run shared experts in parallel on a separate stream.
-        with torch.cuda.stream(self._stream):
+        if current_platform.is_xpu():
+            stream_context = torch.xpu.stream(self._stream)
+        else:
+            stream_context = torch.cuda.stream(self._stream)
+        with stream_context:
             output = self._layer(shared_experts_input)
         current_stream().wait_stream(self._stream)
 
@@ -161,7 +192,9 @@ class SharedExperts:
         shared_experts_input: torch.Tensor,
         order: SharedExpertsOrder,
     ):
-        experts_order = self._determine_shared_experts_order(shared_experts_input)
+        with timed_region("moe.shared_experts.determine_apply_order"):
+            experts_order = self._determine_shared_experts_order(
+                shared_experts_input)
 
         if order != experts_order:
             return None
@@ -169,10 +202,12 @@ class SharedExperts:
         assert self._output[self._output_idx] is None
 
         if order == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED:
-            self._output[self._output_idx] = self._run_in_aux_stream(
-                shared_experts_input
-            )
+            with timed_region("moe.shared_experts.apply_aux"):
+                self._output[self._output_idx] = self._run_in_aux_stream(
+                    shared_experts_input)
         else:
-            self._output[self._output_idx] = self._layer(shared_experts_input)
+            with timed_region("moe.shared_experts.apply_no_overlap"):
+                self._output[self._output_idx] = self._layer(
+                    shared_experts_input)
 
         assert self._output[self._output_idx] is not None

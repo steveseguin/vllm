@@ -100,9 +100,24 @@ def main(args: argparse.Namespace):
         max_tokens=args.output_len,
         detokenize=not args.disable_detokenize,
     )
-    dummy_prompt_token_ids = np.random.randint(
-        10000, size=(args.batch_size, args.input_len)
-    )
+    prompt_mode = os.environ.get("VLLM_BENCH_LATENCY_PROMPT_MODE", "random")
+    prompt_seed = os.environ.get("VLLM_BENCH_LATENCY_PROMPT_SEED")
+    if prompt_mode == "repeat":
+        repeat_period = int(os.environ.get("VLLM_BENCH_LATENCY_REPEAT_PERIOD", "16"))
+        if repeat_period <= 0:
+            raise ValueError("VLLM_BENCH_LATENCY_REPEAT_PERIOD must be positive")
+        base = 1000 + np.arange(repeat_period, dtype=np.int64)
+        row = np.resize(base, args.input_len)
+        dummy_prompt_token_ids = np.tile(row, (args.batch_size, 1))
+    elif prompt_seed is not None:
+        rng = np.random.default_rng(int(prompt_seed))
+        dummy_prompt_token_ids = rng.integers(
+            10000, size=(args.batch_size, args.input_len)
+        )
+    else:
+        dummy_prompt_token_ids = np.random.randint(
+            10000, size=(args.batch_size, args.input_len)
+        )
     dummy_prompts: list[PromptType] = [
         {"prompt_token_ids": batch} for batch in dummy_prompt_token_ids.tolist()
     ]
