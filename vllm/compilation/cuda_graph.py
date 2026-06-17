@@ -1620,6 +1620,23 @@ class CUDAGraphWrapper:
                             lambda *args, **kwargs: None,
                         )
                     )
+                    # XPU: torch.cuda.graph __enter__ calls
+                    # torch.xpu.empty_cache() directly -- a different function
+                    # from the torch.accelerator alias patched above. When a
+                    # captured piece uses an aux stream (e.g. shared-experts
+                    # stream overlap via VLLM_XPU_SHARED_EXPERTS_STREAM),
+                    # empty_cache's internal wait fails on events tied to a
+                    # command graph ("wait method cannot be used for an event
+                    # associated with a command graph"). No-op it so capture
+                    # proceeds. Gated by env so the default lane is unchanged.
+                    if current_platform.is_xpu() and os.environ.get(
+                            "VLLM_XPU_GRAPH_NO_EMPTY_CACHE", "0") == "1":
+                        stack.enter_context(
+                            patch(
+                                "torch.xpu.empty_cache",
+                                lambda *args, **kwargs: None,
+                            )
+                        )
 
                 if self.graph_pool is not None:
                     set_graph_pool_id(self.graph_pool)
