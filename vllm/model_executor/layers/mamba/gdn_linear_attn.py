@@ -2553,6 +2553,11 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             xpu_sequence_spec_decode and _xpu_gdn_replayssm_spec_enabled())
         spec_sequence_running_state_indices = None
         spec_sequence_max_query_len = None
+        replayssm_query_spec = None
+        replayssm_key_spec = None
+        replayssm_value_spec = None
+        replayssm_a_spec = None
+        replayssm_b_spec = None
         core_attn_out_spec_serial = None
 
         # 1.1: Process the multi-query part
@@ -2705,55 +2710,127 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                         num_accepted_tokens,
                         spec_sequence_running_state_indices,
                     )
-                    raw_mixed_qkv_spec = mixed_qkv_spec
-                    temp_conv_state = torch.cat(
-                        (
-                            torch.zeros_like(conv_state[:1]),
-                            conv_state.index_select(
-                                0, spec_sequence_running_state_indices).clone(),
-                        ),
-                        dim=0,
-                    )
-                    temp_conv_indices = torch.arange(
-                        1,
-                        num_spec_decodes + 1,
-                        dtype=torch.int32,
-                        device=mixed_qkv_spec.device,
-                    )
-                    mixed_qkv_spec = causal_conv1d_update(
-                        mixed_qkv_spec.clone(),
-                        temp_conv_state,
-                        conv_weights,
-                        self.conv1d.bias,
-                        self.activation,
-                        conv_state_indices=temp_conv_indices,
-                        num_accepted_tokens=None,
-                        query_start_loc=spec_query_start_loc[
-                            : num_spec_decodes + 1],
-                        max_query_len=spec_sequence_max_query_len,
-                        validate_data=False,
-                    )
                     assert self._gdn_replayssm_conv_pending is not None
-                    raw_pad, valid_raw, _ = _xpu_gdn_gather_padded_spec(
-                        raw_mixed_qkv_spec,
-                        spec_query_start_loc,
-                        num_spec_decodes,
-                        spec_sequence_max_query_len,
+                    use_native_stage = (
+                        not _gdn_row_trace_bool_env(
+                            "VLLM_XPU_GDN_REPLAYSSM_STAGE_CONV_TORCH_FALLBACK",
+                            False,
+                        )
+                        and hasattr(torch.ops._xpu_C,
+                                    "gdn_replayssm_stage_conv")
+                        and a.is_contiguous()
+                        and b.is_contiguous()
+                        and conv_weights.is_contiguous()
+                        and self._gdn_replayssm_conv_pending.is_contiguous()
+                        and mixed_qkv.dtype == conv_state.dtype
                     )
-                    raw_pad = torch.where(
-                        valid_raw.unsqueeze(-1),
-                        raw_pad,
-                        torch.zeros(
-                            (),
-                            dtype=raw_pad.dtype,
-                            device=raw_pad.device,
-                        ),
-                    )
-                    self._gdn_replayssm_conv_pending.index_copy_(
-                        0,
-                        spec_sequence_running_state_indices,
-                        raw_pad.to(self._gdn_replayssm_conv_pending.dtype),
-                    )
+                    if use_native_stage:
+                        assert spec_token_indx is not None
+                        total_spec_tokens = int(spec_token_indx.numel())
+                        local_num_k_heads = self.num_k_heads // self.tp_size
+                        local_num_v_heads = self.num_v_heads // self.tp_size
+                        replayssm_query_spec = torch.empty(
+                            (
+                                1,
+                                total_spec_tokens,
+                                local_num_k_heads,
+                                self.head_k_dim,
+                            ),
+                            dtype=mixed_qkv.dtype,
+                            device=mixed_qkv.device,
+                        )
+                        replayssm_key_spec = torch.empty_like(
+                            replayssm_query_spec)
+                        replayssm_value_spec = torch.empty(
+                            (
+                                1,
+                                total_spec_tokens,
+                                local_num_v_heads,
+                                self.head_v_dim,
+                            ),
+                            dtype=mixed_qkv.dtype,
+                            device=mixed_qkv.device,
+                        )
+                        replayssm_a_spec = torch.empty(
+                            (total_spec_tokens, local_num_v_heads),
+                            dtype=a.dtype,
+                            device=a.device,
+                        )
+                        replayssm_b_spec = torch.empty_like(replayssm_a_spec)
+                        torch.ops._xpu_C.gdn_replayssm_stage_conv(
+                            replayssm_query_spec,
+                            replayssm_key_spec,
+                            replayssm_value_spec,
+                            replayssm_a_spec,
+                            replayssm_b_spec,
+                            mixed_qkv,
+                            a,
+                            b,
+                            conv_state,
+                            conv_weights,
+                            self.conv1d.bias,
+                            self._gdn_replayssm_conv_pending,
+                            spec_token_indx.contiguous(),
+                            spec_query_start_loc[:num_spec_decodes + 1]
+                            .contiguous(),
+                            spec_sequence_running_state_indices.contiguous(),
+                            num_spec_decodes,
+                            num_actual_tokens,
+                            spec_sequence_max_query_len,
+                            self.activation,
+                            0,
+                        )
+                        mixed_qkv_spec = None
+                    else:
+                        raw_mixed_qkv_spec = mixed_qkv_spec
+                        temp_conv_state = torch.cat(
+                            (
+                                torch.zeros_like(conv_state[:1]),
+                                conv_state.index_select(
+                                    0,
+                                    spec_sequence_running_state_indices).clone(),
+                            ),
+                            dim=0,
+                        )
+                        temp_conv_indices = torch.arange(
+                            1,
+                            num_spec_decodes + 1,
+                            dtype=torch.int32,
+                            device=mixed_qkv_spec.device,
+                        )
+                        mixed_qkv_spec = causal_conv1d_update(
+                            mixed_qkv_spec.clone(),
+                            temp_conv_state,
+                            conv_weights,
+                            self.conv1d.bias,
+                            self.activation,
+                            conv_state_indices=temp_conv_indices,
+                            num_accepted_tokens=None,
+                            query_start_loc=spec_query_start_loc[
+                                : num_spec_decodes + 1],
+                            max_query_len=spec_sequence_max_query_len,
+                            validate_data=False,
+                        )
+                        raw_pad, valid_raw, _ = _xpu_gdn_gather_padded_spec(
+                            raw_mixed_qkv_spec,
+                            spec_query_start_loc,
+                            num_spec_decodes,
+                            spec_sequence_max_query_len,
+                        )
+                        raw_pad = torch.where(
+                            valid_raw.unsqueeze(-1),
+                            raw_pad,
+                            torch.zeros(
+                                (),
+                                dtype=raw_pad.dtype,
+                                device=raw_pad.device,
+                            ),
+                        )
+                        self._gdn_replayssm_conv_pending.index_copy_(
+                            0,
+                            spec_sequence_running_state_indices,
+                            raw_pad.to(self._gdn_replayssm_conv_pending.dtype),
+                        )
                 else:
                     accepted_state_indices = _xpu_gdn_spec_accepted_state_indices(
                         spec_state_indices_tensor,
@@ -3180,19 +3257,29 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     state_indices=promote_dest_indices,
                 )
 
-        a_spec = a
-        b_spec = b
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
-            None if serial_spec_decode else mixed_qkv_spec
-        )
-        if spec_sequence_masks is not None and not serial_spec_decode:
-            assert spec_token_indx is not None
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                a_spec = a
-                b_spec = b
-            else:
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
+        if replayssm_query_spec is not None:
+            query_spec = replayssm_query_spec
+            key_spec = replayssm_key_spec
+            value_spec = replayssm_value_spec
+            a_spec = replayssm_a_spec
+            b_spec = replayssm_b_spec
+        else:
+            a_spec = a
+            b_spec = b
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
+                None if serial_spec_decode else mixed_qkv_spec
+            )
+            if spec_sequence_masks is not None and not serial_spec_decode:
+                assert spec_token_indx is not None
+                if (
+                    attn_metadata.num_prefills == 0
+                    and attn_metadata.num_decodes == 0
+                ):
+                    a_spec = a
+                    b_spec = b
+                else:
+                    a_spec = a.index_select(0, spec_token_indx)
+                    b_spec = b.index_select(0, spec_token_indx)
         if (
             spec_sequence_masks is not None
             and not serial_spec_decode
