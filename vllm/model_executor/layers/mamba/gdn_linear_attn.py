@@ -112,6 +112,11 @@ def _xpu_gdn_spec_state_offset_plus_one_enabled() -> bool:
         "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", False)
 
 
+def _xpu_gdn_exact_spec_recurrent_enabled() -> bool:
+    return _gdn_row_trace_bool_env(
+        "VLLM_XPU_GDN_EXACT_SPEC_RECURRENT", True)
+
+
 def _xpu_gdn_sync_trace_enabled(layer_name: str,
                                 layer_idx: int | None) -> bool:
     if not os.environ.get("VLLM_XPU_GDN_SYNC_TRACE_FILE"):
@@ -1692,6 +1697,13 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         conv_running_state_pair_indices = running_state_pair_indices
         recurrent_running_state_pair_indices = running_state_pair_indices
 
+        exact_spec_recurrent = (
+            current_platform.is_xpu()
+            and _xpu_gdn_exact_spec_recurrent_enabled()
+            and spec_sequence_masks is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_spec_decodes > 0
+        )
         serial_spec_decode = (
             current_platform.is_xpu()
             and os.environ.get("VLLM_XPU_GDN_SERIAL_SPEC_DECODE", "0")
@@ -1702,6 +1714,7 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             and attn_metadata.num_prefills == 0
             and attn_metadata.num_decodes == 0
             and attn_metadata.num_spec_decodes > 0
+            and not exact_spec_recurrent
         )
         serial_spec_skip_draft_state = (
             serial_spec_decode
@@ -2253,10 +2266,92 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     state_indices=promote_dest_indices,
                 )
 
+        if exact_spec_recurrent:
+            assert mixed_qkv_spec is not None
+            assert spec_state_indices_tensor is not None
+            assert spec_query_start_loc is not None
+            assert spec_token_indx is not None
+            # Store every verifier prefix column using the same one-token
+            # update/round/reload behavior as ordinary decode.
+            num_spec_decodes = attn_metadata.num_spec_decodes
+            max_query_len = (
+                spec_actual_query_len
+                if spec_actual_query_len is not None
+                else spec_state_indices_tensor.size(-1)
+            )
+            query_starts = spec_query_start_loc[:num_spec_decodes]
+            a_spec = a.index_select(0, spec_token_indx.to(torch.long))
+            b_spec = b.index_select(0, spec_token_indx.to(torch.long))
+            single_query_start_loc = torch.arange(
+                num_spec_decodes + 1,
+                dtype=torch.int32,
+                device=mixed_qkv_spec.device,
+            )
+            core_attn_out_spec_serial = torch.empty(
+                (
+                    1,
+                    mixed_qkv_spec.size(0),
+                    self.num_v_heads // self.tp_size,
+                    self.head_v_dim,
+                ),
+                dtype=core_attn_out.dtype,
+                device=core_attn_out.device,
+            )
+
+            for spec_pos in range(max_query_len):
+                token_indices = (query_starts + spec_pos).to(torch.long)
+                state_indices = spec_state_indices_tensor[
+                    :num_spec_decodes, spec_pos
+                ].to(torch.long)
+                if spec_pos > 0:
+                    prev_state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, spec_pos - 1
+                    ].to(torch.long)
+                    ssm_state.index_copy_(
+                        0,
+                        state_indices,
+                        ssm_state.index_select(0, prev_state_indices).clone(),
+                    )
+
+                mixed_qkv_step = mixed_qkv_spec.index_select(0, token_indices)
+                query_step, key_step, value_step = self.rearrange_mixed_qkv(
+                    mixed_qkv_step)
+                a_step = a_spec.index_select(0, token_indices)
+                b_step = b_spec.index_select(0, token_indices)
+                core_attn_out_step, _ = fused_sigmoid_gating_delta_rule_update(
+                    A_log=self.A_log,
+                    a=a_step,
+                    b=b_step,
+                    dt_bias=self.dt_bias,
+                    q=query_step,
+                    k=key_step,
+                    v=value_step,
+                    initial_state=ssm_state,
+                    inplace_final_state=True,
+                    cu_seqlens=single_query_start_loc,
+                    ssm_state_indices=state_indices,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                core_attn_out_spec_serial.index_copy_(
+                    1, token_indices, core_attn_out_step)
+                _gdn_row_trace_write(
+                    stage=f"spec_exact_recurrent_step_{spec_pos}",
+                    layer_name=self.prefix,
+                    layer_idx=self.layer_idx,
+                    attn_metadata=attn_metadata,
+                    tensors={"core_attn_out_step": core_attn_out_step},
+                    ssm_state=ssm_state,
+                    state_indices=state_indices,
+                )
+
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
-            None if serial_spec_decode else mixed_qkv_spec
+            None if (serial_spec_decode or exact_spec_recurrent) else mixed_qkv_spec
         )
-        if spec_sequence_masks is not None and not serial_spec_decode:
+        if (
+            spec_sequence_masks is not None
+            and not serial_spec_decode
+            and not exact_spec_recurrent
+        ):
             _gdn_row_trace_write(
                 stage="spec_post_rearrange",
                 layer_name=self.prefix,

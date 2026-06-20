@@ -785,13 +785,7 @@ def _gdn_attention_core_xpu_impl(
         )
         return
 
-    if (
-        attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
-        and not (
-            _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")
-            and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
-        )
-    ):
+    if attn_metadata.spec_sequence_masks is not None:  # type: ignore[attr-defined]
         mixed_qkv, z_generic, b, a = unpack_projected_states()
         z.copy_(z_generic)
         self._forward_core(
