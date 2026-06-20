@@ -783,9 +783,37 @@ def _gdn_attention_core_xpu_impl(
             a=a,
             core_attn_out=core_attn_out,
         )
+        if prefill_without_spec:
+            try:
+                _xpu_gdn_mirror_prefill_spec_state_native(
+                    conv_state=self.kv_cache[0],
+                    ssm_state=self.kv_cache[1],
+                    state_indices=getattr(
+                        attn_metadata,
+                        "prefill_mirror_state_indices_tensor",
+                        None,
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to mirror fallback XPU GDN prefill state")
         return
 
-    if attn_metadata.spec_sequence_masks is not None:  # type: ignore[attr-defined]
+    native_spec_decode_disabled = (
+        os.environ.get("VLLM_XPU_GDN_NATIVE_SPEC_DECODE", "1")
+        .strip()
+        .lower()
+        in ("0", "false", "no", "off")
+    )
+    native_spec_decode = (
+        attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
+        and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
+        and not native_spec_decode_disabled
+    )
+    if (
+        attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
+        and not native_spec_decode
+    ):
         mixed_qkv, z_generic, b, a = unpack_projected_states()
         z.copy_(z_generic)
         self._forward_core(
@@ -864,6 +892,95 @@ def _gdn_attention_core_xpu_impl(
         if write_outputs:
             core_attn_out.index_copy_(0, out_indices, temp_core)
             z.index_copy_(0, out_indices, temp_z)
+
+    if native_spec_decode:
+        spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # type: ignore[attr-defined]
+        spec_query_start_loc = attn_metadata.spec_query_start_loc  # type: ignore[attr-defined]
+        spec_token_indx = attn_metadata.spec_token_indx  # type: ignore[attr-defined]
+        if (
+            spec_state_indices_tensor is None
+            or spec_query_start_loc is None
+            or spec_token_indx is None
+        ):
+            mixed_qkv, z_generic, b, a = unpack_projected_states()
+            z.copy_(z_generic)
+            self._forward_core(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+            )
+            return
+
+        num_spec_decodes = int(attn_metadata.num_spec_decodes)  # type: ignore[attr-defined]
+        if num_spec_decodes > 0 and int(spec_token_indx.numel()) > 0:
+            num_accepted_tokens = getattr(
+                attn_metadata, "num_accepted_tokens", None)
+            if num_accepted_tokens is not None:
+                num_accepted_tokens = num_accepted_tokens.contiguous()
+            torch.ops._xpu_C.gdn_attention_spec_decode(
+                core_attn_out,
+                z,
+                projected_states_qkvz,
+                projected_states_ba,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                conv_weights=conv_weights,
+                conv_bias=self.conv1d.bias,
+                activation=self.activation,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                spec_query_start_loc=spec_query_start_loc.contiguous(),
+                spec_state_indices_tensor=spec_state_indices_tensor.contiguous(),
+                spec_token_indices=spec_token_indx.contiguous(),
+                num_accepted_tokens=num_accepted_tokens,
+                num_spec_decodes=num_spec_decodes,
+                num_actual_tokens=attn_metadata.num_actual_tokens,  # type: ignore[attr-defined]
+                tp_size=self.tp_size,
+                reorder_input=not self.gqa_interleaved_layout,
+            )
+
+        if (
+            attn_metadata.num_decodes > 0  # type: ignore[attr-defined]
+            and non_spec_state_indices_tensor is not None
+            and non_spec_query_start_loc is not None
+            and attn_metadata.non_spec_token_indx is not None  # type: ignore[attr-defined]
+        ):
+            non_spec_count = int(attn_metadata.num_decodes)  # type: ignore[attr-defined]
+            non_spec_token_indx = attn_metadata.non_spec_token_indx  # type: ignore[attr-defined]
+            _xpu_gdn_promote_running_state_native(
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                dest_indices=non_spec_state_indices_tensor,
+                source_indices=getattr(
+                    attn_metadata, "running_state_source_indices_tensor", None),
+                num_tokens=non_spec_count,
+            )
+            run_native_decode(
+                token_indices=non_spec_token_indx[:non_spec_count],
+                state_indices=non_spec_state_indices_tensor[:non_spec_count],
+                out_indices=non_spec_token_indx[:non_spec_count],
+            )
+
+        if trace_enabled:
+            _xpu_gdn_trace_write(
+                stage="post_native_spec_decode",
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                core_attn_out=core_attn_out,
+                z=z,
+                projected_states_qkvz=projected_states_qkvz,
+                projected_states_ba=projected_states_ba,
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=spec_state_indices_tensor,
+            )
+        return
 
     if (
         _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")

@@ -485,7 +485,7 @@ def postprocess_mamba_non_align_spec(
     )
     copy_full_accept_state = (
         os.environ.get(
-            "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_FULL_ACCEPT", "")
+            "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_FULL_ACCEPT", "1")
         .strip()
         .lower()
         in ("1", "true", "yes", "on")
@@ -537,6 +537,16 @@ def postprocess_mamba_non_align_spec(
                 continue
             source_block_idx = (
                 0 if native_exact_state_offset_plus_one else num_draft_tokens)
+        elif source_block_idx <= 0:
+            _xpu_mamba_copy_trace({
+                "stage": "non_align_postprocess_skip_no_accepted_draft",
+                "req_id": req_id,
+                "input_batch_index": int(i),
+                "num_draft_tokens": int(num_draft_tokens),
+                "num_accepted_tokens_cpu": int(accepted_count),
+                "source_block_idx": int(source_block_idx),
+            })
+            continue
         elif accepted_count >= num_draft_tokens and not copy_full_accept_state:
             _xpu_mamba_copy_trace({
                 "stage": "non_align_postprocess_skip_full_accept",

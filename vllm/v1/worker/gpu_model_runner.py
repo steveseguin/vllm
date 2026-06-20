@@ -3636,7 +3636,7 @@ class GPUModelRunner(
         else:
             xpu_non_align_spec_postprocess = (
                 os.environ.get(
-                    "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_ACCEPTED_STATE", "")
+                    "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_ACCEPTED_STATE", "1")
                 .strip()
                 .lower()
                 in ("1", "true", "yes", "on")
