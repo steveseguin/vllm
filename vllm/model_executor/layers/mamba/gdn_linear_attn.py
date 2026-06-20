@@ -782,6 +782,29 @@ def _xpu_gdn_replayssm_commit_pending(
     n = min(int(num_accepted_tokens.numel()), int(state_indices.numel()))
     if n <= 0:
         return
+    if (
+        not _gdn_row_trace_bool_env(
+            "VLLM_XPU_GDN_REPLAYSSM_COMMIT_TORCH_FALLBACK", False)
+        and hasattr(torch.ops._xpu_C, "gdn_replayssm_commit_pending")
+    ):
+        torch.ops._xpu_C.gdn_replayssm_commit_pending(
+            conv_state,
+            write_pos,
+            cache_base,
+            is_flush,
+            pending,
+            pending_len,
+            conv_pending,
+            num_accepted_tokens[:n].to(
+                dtype=torch.int32, device=conv_state.device).contiguous(),
+            state_indices[:n].to(
+                dtype=torch.int64, device=conv_state.device).contiguous(),
+            max_cache_len,
+            max_spec_len,
+            conv_base_len,
+            0,
+        )
+        return
     slots = state_indices[:n].to(torch.long)
     safe_slots = torch.clamp(slots, min=0)
     active = (slots > 0) & (pending.index_select(0, safe_slots) != 0)
@@ -942,6 +965,40 @@ def gdn_replayssm_spec_decode(
     K = int(k_3d.size(2))
     C = int(max_cache_len)
     if B <= 0 or S <= 0:
+        return out
+    if (
+        not _gdn_row_trace_bool_env(
+            "VLLM_XPU_GDN_REPLAYSSM_TORCH_FALLBACK", False)
+        and hasattr(torch.ops._xpu_C, "gdn_replayssm_spec_decode")
+        and max_spec_len <= 2
+        and max_cache_len in (2, 4)
+    ):
+        sync_trace("native_entry")
+        torch.ops._xpu_C.gdn_replayssm_spec_decode(
+            out,
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            a.contiguous(),
+            b.contiguous(),
+            A_log.contiguous(),
+            dt_bias.contiguous(),
+            checkpoint_state,
+            d_cache,
+            k_cache,
+            g_cache,
+            query_start_loc.contiguous(),
+            ssm_state_indices.contiguous(),
+            write_pos,
+            cache_base,
+            is_flush,
+            max_cache_len,
+            max_spec_len,
+            float(scale),
+            use_qk_l2norm_in_kernel,
+            null_block_id,
+        )
+        sync_trace("native_done")
         return out
 
     q_pad, valid_tokens, token_indices = _xpu_gdn_gather_padded_spec(
