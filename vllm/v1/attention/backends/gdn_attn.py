@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -323,7 +324,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_query_start_loc = None
             non_spec_query_start_loc = query_start_loc
             non_spec_query_start_loc_cpu = query_start_loc_cpu
-            num_accepted_tokens = None
+            keep_replayssm_accepted = (
+                os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+                and self.use_spec_decode
+                and num_accepted_tokens is not None
+                and num_decodes > 0
+                and num_prefills == 0
+            )
+            if keep_replayssm_accepted:
+                num_accepted_tokens = num_accepted_tokens[
+                    :block_table_tensor.size(0)]
+            else:
+                num_accepted_tokens = None
         else:
             query_lens = query_start_loc[1:] - query_start_loc[:-1]
             assert spec_sequence_masks_cpu is not None
@@ -468,8 +483,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             in ("1", "true", "yes", "on")
         )
 
-        if (
+        use_static_spec_graph_metadata = (
             self.use_full_cuda_graph
+            or self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+        )
+
+        if (
+            use_static_spec_graph_metadata
             and num_prefills == 0
             and num_decodes == 0
             and num_spec_decodes <= self.decode_cudagraph_max_bs

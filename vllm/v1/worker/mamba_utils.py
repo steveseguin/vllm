@@ -64,6 +64,53 @@ def _xpu_mamba_copy_trace(record: dict[str, Any]) -> None:
         return
 
 
+def _xpu_gdn_replayssm_spec_enabled() -> bool:
+    return os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _reset_gdn_replayssm_cow_slot(
+    attention: Any,
+    dest_block_id: int,
+    *,
+    req_id: str | None,
+    layer_name: str,
+) -> None:
+    if not _xpu_gdn_replayssm_spec_enabled():
+        return
+    reset = getattr(attention, "_reset_gdn_replayssm_spec_slots", None)
+    if reset is None:
+        return
+    kv_cache = getattr(attention, "kv_cache", None)
+    if not kv_cache:
+        return
+    try:
+        device = kv_cache[1].device
+        state_indices = torch.tensor(
+            [dest_block_id],
+            dtype=torch.long,
+            device=device,
+        )
+        reset(state_indices)
+        _xpu_mamba_copy_trace({
+            "stage": "replayssm_cow_reset",
+            "req_id": req_id,
+            "layer_name": layer_name,
+            "dest_block_id": int(dest_block_id),
+        })
+    except Exception:
+        _xpu_mamba_copy_trace({
+            "stage": "replayssm_cow_reset_failed",
+            "req_id": req_id,
+            "layer_name": layer_name,
+            "dest_block_id": int(dest_block_id),
+        })
+
+
 @triton.jit
 def batch_memcpy_kernel(src_ptrs, dst_ptrs, sizes, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
@@ -221,6 +268,12 @@ def collect_mamba_copy_meta(
                     "dst_ptr": int(state[dest_block_id].data_ptr()),
                 })
                 offset += 1
+            _reset_gdn_replayssm_cow_slot(
+                attention,
+                dest_block_id,
+                req_id=trace_req_id,
+                layer_name=layer_name,
+            )
 
     copy_bufs.offset = offset
 

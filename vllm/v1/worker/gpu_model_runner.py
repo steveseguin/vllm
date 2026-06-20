@@ -3641,6 +3641,13 @@ class GPUModelRunner(
                 .lower()
                 in ("1", "true", "yes", "on")
             )
+            if (
+                os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            ):
+                xpu_non_align_spec_postprocess = False
             xpu_skip_nonspec_accepted_d2h = (
                 os.environ.get(
                     "VLLM_XPU_SPEC_DECODE_SKIP_ACCEPTED_D2H_NONSPEC", ""

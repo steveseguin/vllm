@@ -112,6 +112,36 @@ def _xpu_gdn_spec_state_offset_plus_one_enabled() -> bool:
         "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", False)
 
 
+def _xpu_gdn_replayssm_spec_enabled() -> bool:
+    return _gdn_row_trace_bool_env("VLLM_XPU_GDN_REPLAYSSM_SPEC", False)
+
+
+def _xpu_gdn_replayssm_cache_len(max_spec_len: int) -> int:
+    raw = (
+        os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC_CACHE_LEN")
+        or os.environ.get("VLLM_XPU_GDN_REPLAYSSM_CACHE_LEN")
+        or ""
+    )
+    if raw:
+        try:
+            cache_len = int(raw)
+        except ValueError:
+            cache_len = 2 * max_spec_len
+    else:
+        cache_len = 2 * max_spec_len
+    cache_len = max(cache_len, 1)
+    if cache_len < 2 * max_spec_len:
+        raise ValueError(
+            "VLLM_XPU_GDN_REPLAYSSM_SPEC cache length must satisfy "
+            f"ring_len >= 2 * max_spec_len; got {cache_len} < "
+            f"{2 * max_spec_len}")
+    # The reference uses a power-of-two circular buffer. Keep that invariant
+    # even though torch modulo could handle arbitrary lengths.
+    if cache_len & (cache_len - 1):
+        cache_len = 1 << (cache_len - 1).bit_length()
+    return cache_len
+
+
 def _xpu_gdn_sync_trace_enabled(layer_name: str,
                                 layer_idx: int | None) -> bool:
     if not os.environ.get("VLLM_XPU_GDN_SYNC_TRACE_FILE"):
@@ -558,6 +588,562 @@ def _xpu_gdn_promote_running_state(
     if promote_conv:
         conv_state.index_copy_(0, dest, conv_state.index_select(0, src).clone())
     ssm_state.index_copy_(0, dest, ssm_state.index_select(0, src).clone())
+
+
+def _xpu_gdn_spec_accepted_state_indices(
+    spec_state_indices_tensor: torch.Tensor | None,
+    num_accepted_tokens: torch.Tensor | None,
+    num_spec_decodes: int,
+    max_query_len: int,
+) -> torch.Tensor | None:
+    if (
+        spec_state_indices_tensor is None
+        or num_accepted_tokens is None
+        or num_spec_decodes <= 0
+        or max_query_len <= 0
+    ):
+        return None
+    n = min(
+        num_spec_decodes,
+        int(spec_state_indices_tensor.size(0)),
+        int(num_accepted_tokens.numel()),
+    )
+    if n <= 0:
+        return None
+    max_state_col = min(int(spec_state_indices_tensor.size(1)), max_query_len) - 1
+    if max_state_col < 0:
+        return None
+    offsets = num_accepted_tokens[:n].to(torch.long)
+    if not _xpu_gdn_spec_state_offset_plus_one_enabled():
+        offsets = offsets - 1
+    offsets = torch.clamp(offsets, min=0, max=max_state_col)
+    return spec_state_indices_tensor[:n].gather(
+        1, offsets.unsqueeze(1)).squeeze(1)
+
+
+def _xpu_gdn_publish_spec_conv_states(
+    conv_state: torch.Tensor,
+    spec_state_indices_tensor: torch.Tensor,
+    raw_mixed_qkv_spec: torch.Tensor,
+    base_conv_state: torch.Tensor,
+    spec_query_start_loc: torch.Tensor,
+    num_spec_decodes: int,
+    max_query_len: int,
+) -> None:
+    if num_spec_decodes <= 0 or max_query_len <= 0:
+        return
+    n = min(
+        num_spec_decodes,
+        int(spec_state_indices_tensor.size(0)),
+        int(spec_query_start_loc.numel()) - 1,
+        int(base_conv_state.size(0)),
+    )
+    max_query_len = min(max_query_len, int(spec_state_indices_tensor.size(1)))
+    if n <= 0 or max_query_len <= 0:
+        return
+
+    dim = int(conv_state.size(1))
+    state_len = int(conv_state.size(2))
+    device = raw_mixed_qkv_spec.device
+    seq_offsets = torch.arange(max_query_len, device=device, dtype=torch.long)
+    seq_starts = spec_query_start_loc[:n].to(torch.long)
+    seq_ends = spec_query_start_loc[1:n + 1].to(torch.long)
+    token_indices = seq_starts.unsqueeze(1) + seq_offsets.unsqueeze(0)
+    valid_tokens = token_indices < seq_ends.unsqueeze(1)
+    safe_token_indices = torch.where(
+        valid_tokens,
+        token_indices,
+        torch.zeros((), dtype=torch.long, device=device),
+    )
+
+    raw_tokens = raw_mixed_qkv_spec.index_select(
+        0, safe_token_indices.reshape(-1)).reshape(
+            n, max_query_len, dim).to(base_conv_state.dtype)
+    raw_tokens = torch.where(
+        valid_tokens.unsqueeze(-1),
+        raw_tokens,
+        torch.zeros((), dtype=raw_tokens.dtype, device=device),
+    )
+    history = torch.cat(
+        (base_conv_state.transpose(1, 2).contiguous(), raw_tokens),
+        dim=1,
+    )
+
+    state_offsets = torch.arange(state_len, device=device, dtype=torch.long)
+    window_offsets = (
+        seq_offsets.unsqueeze(1) + state_offsets.unsqueeze(0) + 1)
+    flat_windows = history.index_select(1, window_offsets.reshape(-1))
+    windows = flat_windows.reshape(
+        n, max_query_len, state_len, dim).permute(0, 1, 3, 2).contiguous()
+
+    dest_indices = spec_state_indices_tensor[:n, :max_query_len].to(torch.long)
+    valid = valid_tokens & (dest_indices > 0)
+    if not torch.any(valid):
+        return
+    conv_state.index_copy_(
+        0,
+        dest_indices[valid],
+        windows.reshape(n * max_query_len, dim, state_len)[valid.reshape(-1)]
+        .to(conv_state.dtype),
+    )
+
+
+def _xpu_gdn_publish_spec_recurrent_states(
+    ssm_state: torch.Tensor,
+    spec_state_indices_tensor: torch.Tensor,
+    state_by_token: torch.Tensor,
+    spec_query_start_loc: torch.Tensor,
+    num_spec_decodes: int,
+    max_query_len: int,
+) -> None:
+    if num_spec_decodes <= 0 or max_query_len <= 0:
+        return
+    n = min(
+        num_spec_decodes,
+        int(spec_state_indices_tensor.size(0)),
+        int(spec_query_start_loc.numel()) - 1,
+    )
+    max_query_len = min(max_query_len, int(spec_state_indices_tensor.size(1)))
+    if n <= 0 or max_query_len <= 0:
+        return
+
+    device = state_by_token.device
+    seq_offsets = torch.arange(max_query_len, device=device, dtype=torch.long)
+    seq_starts = spec_query_start_loc[:n].to(torch.long)
+    seq_ends = spec_query_start_loc[1:n + 1].to(torch.long)
+    token_indices = seq_starts.unsqueeze(1) + seq_offsets.unsqueeze(0)
+    valid = token_indices < seq_ends.unsqueeze(1)
+    dest_indices = spec_state_indices_tensor[:n, :max_query_len].to(torch.long)
+    valid = valid & (dest_indices > 0)
+    if not torch.any(valid):
+        return
+    ssm_state.index_copy_(
+        0,
+        dest_indices[valid],
+        state_by_token.index_select(0, token_indices[valid]).to(ssm_state.dtype),
+    )
+
+
+def _xpu_gdn_gather_padded_spec(
+    tensor: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    n_rows: int,
+    max_query_len: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = tensor.device
+    offsets = torch.arange(max_query_len, device=device, dtype=torch.long)
+    starts = query_start_loc[:n_rows].to(torch.long)
+    ends = query_start_loc[1:n_rows + 1].to(torch.long)
+    token_indices = starts.unsqueeze(1) + offsets.unsqueeze(0)
+    valid = token_indices < ends.unsqueeze(1)
+    safe_indices = torch.where(
+        valid,
+        token_indices,
+        torch.zeros((), dtype=torch.long, device=device),
+    )
+    gathered = tensor.index_select(0, safe_indices.reshape(-1)).reshape(
+        n_rows, max_query_len, *tensor.shape[1:])
+    return gathered, valid, token_indices
+
+
+def _xpu_gdn_gather_ring(
+    cache: torch.Tensor,
+    state_indices: torch.Tensor,
+    phys: torch.Tensor,
+    dim: int,
+) -> torch.Tensor:
+    selected = cache.index_select(0, state_indices)
+    view_shape = [1] * selected.ndim
+    view_shape[0] = phys.size(0)
+    view_shape[dim] = phys.size(1)
+    gather_index = phys.reshape(view_shape)
+    expand_shape = list(selected.shape)
+    expand_shape[dim] = phys.size(1)
+    return selected.gather(dim, gather_index.expand(expand_shape))
+
+
+def _xpu_gdn_replayssm_commit_pending(
+    *,
+    conv_state: torch.Tensor,
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    pending: torch.Tensor,
+    pending_len: torch.Tensor,
+    conv_pending: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    max_cache_len: int,
+    max_spec_len: int,
+    conv_base_len: int,
+) -> None:
+    if num_accepted_tokens is None or state_indices is None:
+        return
+    n = min(int(num_accepted_tokens.numel()), int(state_indices.numel()))
+    if n <= 0:
+        return
+    slots = state_indices[:n].to(torch.long)
+    safe_slots = torch.clamp(slots, min=0)
+    active = (slots > 0) & (pending.index_select(0, safe_slots) != 0)
+    accepted = num_accepted_tokens[:n].to(
+        dtype=torch.long, device=slots.device)
+    prev_len = pending_len.index_select(0, safe_slots).to(torch.long)
+    accepted = torch.clamp(accepted, min=0)
+    accepted = torch.minimum(accepted, prev_len)
+    accepted = torch.where(active, accepted, torch.zeros_like(accepted))
+
+    if conv_base_len > 0:
+        old_conv = conv_state.index_select(
+            0, safe_slots)[:, :, :conv_base_len]
+        raw = conv_pending.index_select(0, safe_slots)
+        history = torch.cat((old_conv.transpose(1, 2).contiguous(), raw), dim=1)
+        offsets = torch.arange(conv_base_len, device=slots.device, dtype=torch.long)
+        window = accepted.unsqueeze(1) + offsets.unsqueeze(0)
+        new_conv = history.gather(
+            1, window.unsqueeze(-1).expand(-1, -1, history.size(-1)))
+        conv_state.index_copy_(
+            0, safe_slots, torch.cat(
+                (
+                    new_conv.transpose(1, 2).to(conv_state.dtype),
+                    conv_state.index_select(
+                        0, safe_slots)[:, :, conv_base_len:],
+                ),
+                dim=2,
+            ))
+
+    old_wp = write_pos.index_select(0, safe_slots).to(torch.long)
+    old_base = cache_base.index_select(0, safe_slots).to(torch.long)
+    old_flush = is_flush.index_select(0, safe_slots) != 0
+    flush_now = (accepted > 0) & old_flush
+    new_base = torch.where(flush_now, (old_base + old_wp) % max_cache_len,
+                           old_base)
+    new_wp = torch.where(old_flush, accepted, old_wp + accepted)
+    next_flush = (new_wp + 2 * max_spec_len) > max_cache_len
+
+    write_pos.index_copy_(0, safe_slots, new_wp.to(write_pos.dtype))
+    cache_base.index_copy_(0, safe_slots, new_base.to(cache_base.dtype))
+    is_flush.index_copy_(0, safe_slots, next_flush.to(is_flush.dtype))
+    pending.index_fill_(0, safe_slots, 0)
+
+
+def _xpu_gdn_replayssm_flush_slots(
+    *,
+    ssm_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    state_indices: torch.Tensor | None,
+    null_block_id: int = 0,
+) -> None:
+    if state_indices is None:
+        return
+    slots = state_indices.to(torch.long)
+    max_cache_len = int(d_cache.size(2))
+    safe_slots = torch.clamp(slots, min=0)
+    valid = (
+        (slots > null_block_id)
+        & (write_pos.index_select(0, safe_slots) > 0)
+    )
+    HV = int(ssm_state.size(1))
+    H = int(k_cache.size(1))
+    hv_per_h = max(1, HV // H)
+    hv_to_h = torch.div(
+        torch.arange(HV, device=ssm_state.device),
+        hv_per_h,
+        rounding_mode="floor",
+    ).clamp(max=H - 1)
+    C = max_cache_len
+    offsets = torch.arange(C, device=ssm_state.device, dtype=torch.long)
+    wp = write_pos.index_select(0, safe_slots).to(torch.long)
+    base = cache_base.index_select(0, safe_slots).to(torch.long)
+    phys = (base.unsqueeze(1) + offsets.unsqueeze(0)) % C
+    hist_mask = offsets.unsqueeze(0) < wp.unsqueeze(1)
+    hist_mask = hist_mask & valid.unsqueeze(1)
+
+    state = ssm_state.index_select(0, safe_slots).to(torch.float32)
+    d_hist = _xpu_gdn_gather_ring(
+        d_cache, safe_slots, phys, 2).to(torch.float32)
+    k_hist = _xpu_gdn_gather_ring(
+        k_cache, safe_slots, phys, 2).to(torch.float32)
+    g_hist = _xpu_gdn_gather_ring(
+        g_cache, safe_slots, phys, 2).to(torch.float32)
+    g_hist = torch.where(hist_mask[:, None, :], g_hist, torch.zeros_like(g_hist))
+    g_prefix = torch.cumsum(g_hist, dim=-1)
+    g_total = g_hist.sum(dim=-1)
+    replay_decay = torch.where(
+        hist_mask[:, None, :],
+        torch.exp(g_total.unsqueeze(-1) - g_prefix),
+        torch.zeros_like(g_hist),
+    )
+    total_decay = torch.exp(g_total)
+    d_scaled = d_hist * replay_decay.unsqueeze(-1)
+    k_hv = k_hist.index_select(1, hv_to_h)
+    replay_delta = torch.einsum("bhcv,bhck->bhvk", d_scaled, k_hv)
+    replay_state = state * total_decay[:, :, None, None] + replay_delta
+    ssm_state.index_copy_(0, safe_slots, replay_state.to(ssm_state.dtype))
+    cache_base.index_copy_(
+        0, safe_slots, ((base + wp) % C).to(cache_base.dtype))
+    write_pos.index_fill_(0, safe_slots, 0)
+    is_flush.index_fill_(0, safe_slots, 0)
+
+
+def gdn_replayssm_spec_decode(
+    *,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    checkpoint_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    out: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    max_cache_len: int,
+    max_spec_len: int,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    null_block_id: int = 0,
+    layer_name: str = "",
+    layer_idx: int | None = None,
+) -> torch.Tensor:
+    trace_replayssm = bool(
+        layer_name and os.environ.get("VLLM_XPU_GDN_SYNC_TRACE_FILE"))
+
+    def sync_trace(stage: str) -> None:
+        if trace_replayssm:
+            _xpu_gdn_sync_trace(f"replayssm_{stage}", layer_name, layer_idx)
+
+    sync_trace("entry")
+    if scale is None:
+        scale = checkpoint_state.shape[-1] ** -0.5
+    if max_cache_len < 2 * max_spec_len:
+        raise ValueError(
+            "ReplaySSM spec verify requires ring_len >= 2 * max_spec_len")
+
+    q_3d = q.squeeze(0)
+    k_3d = k.squeeze(0)
+    v_3d = v.squeeze(0)
+    B = int(ssm_state_indices.size(0))
+    S = int(max_spec_len)
+    HV = int(v_3d.size(1))
+    H = int(k_3d.size(1))
+    V = int(v_3d.size(2))
+    K = int(k_3d.size(2))
+    C = int(max_cache_len)
+    if B <= 0 or S <= 0:
+        return out
+
+    q_pad, valid_tokens, token_indices = _xpu_gdn_gather_padded_spec(
+        q_3d, query_start_loc, B, S)
+    k_pad, _, _ = _xpu_gdn_gather_padded_spec(k_3d, query_start_loc, B, S)
+    v_pad, _, _ = _xpu_gdn_gather_padded_spec(v_3d, query_start_loc, B, S)
+    a_pad, _, _ = _xpu_gdn_gather_padded_spec(a, query_start_loc, B, S)
+    b_pad, _, _ = _xpu_gdn_gather_padded_spec(b, query_start_loc, B, S)
+    valid_slots = ssm_state_indices.to(torch.long) > null_block_id
+    valid_tokens = valid_tokens & valid_slots.unsqueeze(1)
+    sync_trace("gather_inputs")
+
+    q_f = q_pad.to(torch.float32)
+    k_f = k_pad.to(torch.float32)
+    if use_qk_l2norm_in_kernel:
+        q_f = q_f * torch.rsqrt((q_f * q_f).sum(dim=-1, keepdim=True) + 1e-6)
+        k_f = k_f * torch.rsqrt((k_f * k_f).sum(dim=-1, keepdim=True) + 1e-6)
+    q_f = (q_f * scale).to(q_3d.dtype).to(torch.float32)
+    k_f = k_f.to(k_3d.dtype).to(torch.float32)
+    v_f = v_pad.to(torch.float32)
+
+    hv_per_h = max(1, HV // H)
+    hv_to_h = torch.div(
+        torch.arange(HV, device=q.device),
+        hv_per_h,
+        rounding_mode="floor",
+    ).clamp(max=H - 1)
+    q_hv = q_f.index_select(2, hv_to_h)
+    k_hv = k_f.index_select(2, hv_to_h)
+    sync_trace("normalize")
+
+    x = a_pad.to(torch.float32) + dt_bias.to(torch.float32).view(1, 1, HV)
+    softplus_x = torch.where(x <= 20.0, torch.log1p(torch.exp(x)), x)
+    g_s = -torch.exp(A_log.to(torch.float32)).view(1, 1, HV) * softplus_x
+    beta_s = torch.sigmoid(b_pad.to(torch.float32))
+    g_s = torch.where(valid_tokens.unsqueeze(-1), g_s, torch.zeros_like(g_s))
+    beta_s = torch.where(
+        valid_tokens.unsqueeze(-1), beta_s, torch.zeros_like(beta_s))
+    G_s = torch.cumsum(g_s, dim=1)
+    expG_s = torch.exp(G_s)
+    sync_trace("decays")
+
+    slots = torch.clamp(ssm_state_indices.to(torch.long), min=0)
+    state = checkpoint_state.index_select(0, slots).to(q_3d.dtype).to(
+        torch.float32)
+    state = torch.where(
+        valid_slots.view(B, 1, 1, 1), state, torch.zeros_like(state))
+
+    offsets = torch.arange(C, device=q.device, dtype=torch.long)
+    wp = write_pos.index_select(0, slots).to(torch.long)
+    base = cache_base.index_select(0, slots).to(torch.long)
+    hist_mask = offsets.unsqueeze(0) < wp.unsqueeze(1)
+    hist_mask = hist_mask & valid_slots.unsqueeze(1)
+    phys = (base.unsqueeze(1) + offsets.unsqueeze(0)) % C
+
+    d_hist = _xpu_gdn_gather_ring(d_cache, slots, phys, 2).to(torch.float32)
+    k_hist = _xpu_gdn_gather_ring(k_cache, slots, phys, 2).to(torch.float32)
+    g_hist = _xpu_gdn_gather_ring(g_cache, slots, phys, 2).to(torch.float32)
+    sync_trace("gather_history")
+    g_hist = torch.where(hist_mask[:, None, :], g_hist, torch.zeros_like(g_hist))
+    g_prefix = torch.cumsum(g_hist, dim=-1)
+    g_total = g_hist.sum(dim=-1)
+    replay_decay = torch.where(
+        hist_mask[:, None, :],
+        torch.exp(g_total.unsqueeze(-1) - g_prefix),
+        torch.zeros_like(g_hist),
+    )
+    total_decay = torch.exp(g_total)
+    d_scaled = (d_hist * replay_decay.unsqueeze(-1)).to(q_3d.dtype).to(
+        torch.float32)
+    k_hist_hv = k_hist.index_select(1, hv_to_h)
+
+    base_q = torch.einsum("bhvk,bshk->bshv", state, q_hv)
+    base_k = torch.einsum("bhvk,bshk->bshv", state, k_hv)
+    hist_scores_q = torch.einsum("bhck,bshk->bhcs", k_hist_hv, q_hv)
+    hist_scores_k = torch.einsum("bhck,bshk->bhcs", k_hist_hv, k_hv)
+    hist_q = torch.einsum("bhcv,bhcs->bshv", d_scaled, hist_scores_q)
+    hist_k = torch.einsum("bhcv,bhcs->bshv", d_scaled, hist_scores_k)
+    hw_q = total_decay[:, None, :, None] * base_q + hist_q
+    hw_k = total_decay[:, None, :, None] * base_k + hist_k
+    sync_trace("history_replay")
+
+    flush_mask = (is_flush.index_select(0, slots) != 0) & valid_slots
+    replay_delta = torch.einsum("bhcv,bhck->bhvk", d_scaled, k_hist_hv)
+    replay_state = state * total_decay[:, :, None, None] + replay_delta
+    checkpoint_update = torch.where(
+        flush_mask.view(B, 1, 1, 1), replay_state, state)
+    checkpoint_state.index_copy_(
+        0, slots, checkpoint_update.to(checkpoint_state.dtype))
+    flush_q = torch.einsum("bhvk,bshk->bshv", replay_state, q_hv)
+    flush_k = torch.einsum("bhvk,bshk->bshv", replay_state, k_hv)
+    hw_q = torch.where(flush_mask.view(B, 1, 1, 1), flush_q, hw_q)
+    hw_k = torch.where(flush_mask.view(B, 1, 1, 1), flush_k, hw_k)
+    sync_trace("flush")
+
+    kk_mat = torch.einsum("bihk,bjhk->bhij", k_hv, k_hv)
+    kq_mat = torch.einsum("bihk,bjhk->bhij", k_hv, q_hv)
+    seq = torch.arange(S, device=q.device)
+    valid_i = valid_tokens[:, None, :, None]
+    valid_j = valid_tokens[:, None, None, :]
+    lower = seq[:, None] > seq[None, :]
+    causal = seq[:, None] <= seq[None, :]
+    G_h = G_s.permute(0, 2, 1)
+    beta_h = beta_s.permute(0, 2, 1)
+    A_mat = torch.where(
+        lower.view(1, 1, S, S) & valid_i & valid_j,
+        beta_h[:, :, :, None] * torch.exp(G_h[:, :, :, None] -
+                                          G_h[:, :, None, :]) * kk_mat,
+        torch.zeros_like(kk_mat),
+    )
+    sync_trace("a_matrix")
+    eye = torch.eye(S, dtype=torch.float32, device=q.device).view(1, 1, S, S)
+    # (I + A)^-1 for strictly-lower A.  This finite Neumann series avoids
+    # torch.linalg.solve_triangular, which is not reliable on this XPU path.
+    inv_t = eye.expand(B, HV, S, S).clone()
+    term = inv_t
+    neg_a = -A_mat
+    for _ in range(1, S):
+        term = torch.matmul(term, neg_a)
+        inv_t = inv_t + term
+    sync_trace("inverse")
+
+    R = beta_s.unsqueeze(-1) * (v_f - expG_s.unsqueeze(-1) * hw_k)
+    D_spec = torch.einsum("bhji,bjhv->bihv", inv_t, R)
+    sync_trace("d_spec")
+
+    F_mat = torch.where(
+        causal.view(1, 1, S, S) & valid_i & valid_j,
+        torch.exp(G_h[:, :, None, :] - G_h[:, :, :, None]) * kq_mat,
+        torch.zeros_like(kq_mat),
+    )
+    DF = torch.einsum(
+        "bhjv,bhji->bihv",
+        D_spec.permute(0, 2, 1, 3),
+        F_mat,
+    )
+    out_pad = expG_s.unsqueeze(-1) * hw_q + DF
+    out_pad = torch.where(
+        valid_tokens[:, :, None, None], out_pad, torch.zeros_like(out_pad))
+    sync_trace("output")
+
+    out_flat = out.squeeze(0)
+    if out_flat.size(0) == B * S:
+        out.copy_(out_pad.reshape(1, B * S, HV, V).to(out.dtype))
+    else:
+        flat_valid = valid_tokens.reshape(-1)
+        safe_out_indices = torch.where(
+            flat_valid,
+            token_indices.reshape(-1),
+            torch.zeros((), dtype=torch.long, device=q.device),
+        ).to(torch.long)
+        out_values = torch.where(
+            flat_valid.view(B * S, 1, 1),
+            out_pad.reshape(B * S, HV, V),
+            torch.zeros((B * S, HV, V),
+                        dtype=out_pad.dtype,
+                        device=out_pad.device),
+        ).to(out.dtype)
+        out_flat.zero_()
+        out_flat.index_add_(0, safe_out_indices, out_values)
+    sync_trace("output_write")
+
+    spec_pos = wp.unsqueeze(1) + seq.view(1, S)
+    phys_spec = (base.unsqueeze(1) + spec_pos) % C
+    store_mask = valid_tokens & (spec_pos < C)
+
+    d_slots = d_cache.index_select(0, slots).clone()
+    d_index = phys_spec[:, None, :, None].expand(B, HV, S, V)
+    d_existing = d_slots.gather(2, d_index)
+    d_updates = torch.where(
+        store_mask[:, None, :, None],
+        D_spec.permute(0, 2, 1, 3).to(d_cache.dtype),
+        d_existing,
+    )
+    d_slots.scatter_(2, d_index, d_updates)
+    d_cache.index_copy_(0, slots, d_slots)
+    sync_trace("d_cache_write")
+
+    k_slots = k_cache.index_select(0, slots).clone()
+    k_index = phys_spec[:, None, :, None].expand(B, H, S, K)
+    k_existing = k_slots.gather(2, k_index)
+    k_updates = torch.where(
+        store_mask[:, None, :, None],
+        k_f.permute(0, 2, 1, 3).to(k_cache.dtype),
+        k_existing,
+    )
+    k_slots.scatter_(2, k_index, k_updates)
+    k_cache.index_copy_(0, slots, k_slots)
+    sync_trace("k_cache_write")
+
+    g_slots = g_cache.index_select(0, slots).clone()
+    g_index = phys_spec[:, None, :].expand(B, HV, S)
+    g_existing = g_slots.gather(2, g_index)
+    g_updates = torch.where(
+        store_mask[:, None, :],
+        g_s.permute(0, 2, 1).to(g_cache.dtype),
+        g_existing,
+    )
+    g_slots.scatter_(2, g_index, g_updates)
+    g_cache.index_copy_(0, slots, g_slots)
+    sync_trace("g_cache_write")
+    return out
 
 
 def _xpu_gdn_mirror_prefill_spec_state(
@@ -1045,11 +1631,162 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             xpu_gdn_reuse_qkvz_ba_quant_mode
             in ("1", "true", "clone", "clone-ba", "clone-qkvz")
         )
+        self._gdn_replayssm_spec_cache_len = 0
+        self._gdn_replayssm_spec_max_spec_len = 0
+        self._gdn_replayssm_d_cache: torch.Tensor | None = None
+        self._gdn_replayssm_k_cache: torch.Tensor | None = None
+        self._gdn_replayssm_g_cache: torch.Tensor | None = None
+        self._gdn_replayssm_write_pos: torch.Tensor | None = None
+        self._gdn_replayssm_cache_base: torch.Tensor | None = None
+        self._gdn_replayssm_is_flush: torch.Tensor | None = None
+        self._gdn_replayssm_pending: torch.Tensor | None = None
+        self._gdn_replayssm_pending_len: torch.Tensor | None = None
+        self._gdn_replayssm_conv_pending: torch.Tensor | None = None
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def _ensure_gdn_replayssm_spec_state(
+        self,
+        conv_state: torch.Tensor,
+        ssm_state: torch.Tensor,
+        max_spec_len: int,
+    ) -> None:
+        cache_len = _xpu_gdn_replayssm_cache_len(max_spec_len)
+        num_slots = int(ssm_state.size(0))
+        HV = int(ssm_state.size(1))
+        V = int(ssm_state.size(2))
+        K = int(ssm_state.size(3))
+        H = self.num_k_heads // self.tp_size
+        conv_dim = int(conv_state.size(1))
+        needs_alloc = (
+            self._gdn_replayssm_d_cache is None
+            or self._gdn_replayssm_d_cache.device != ssm_state.device
+            or self._gdn_replayssm_d_cache.size(0) != num_slots
+            or self._gdn_replayssm_spec_cache_len != cache_len
+            or self._gdn_replayssm_spec_max_spec_len != max_spec_len
+        )
+        if not needs_alloc:
+            return
+        self._gdn_replayssm_spec_cache_len = cache_len
+        self._gdn_replayssm_spec_max_spec_len = max_spec_len
+        self._gdn_replayssm_d_cache = torch.zeros(
+            (num_slots, HV, cache_len, V),
+            dtype=ssm_state.dtype,
+            device=ssm_state.device,
+        )
+        self._gdn_replayssm_k_cache = torch.zeros(
+            (num_slots, H, cache_len, K),
+            dtype=ssm_state.dtype,
+            device=ssm_state.device,
+        )
+        self._gdn_replayssm_g_cache = torch.zeros(
+            (num_slots, HV, cache_len),
+            dtype=torch.float32,
+            device=ssm_state.device,
+        )
+        self._gdn_replayssm_write_pos = torch.zeros(
+            (num_slots,), dtype=torch.int32, device=ssm_state.device)
+        self._gdn_replayssm_cache_base = torch.zeros(
+            (num_slots,), dtype=torch.int32, device=ssm_state.device)
+        init_flush = 1 if 2 * max_spec_len > cache_len else 0
+        self._gdn_replayssm_is_flush = torch.full(
+            (num_slots,), init_flush, dtype=torch.int8, device=ssm_state.device)
+        self._gdn_replayssm_pending = torch.zeros(
+            (num_slots,), dtype=torch.int8, device=ssm_state.device)
+        self._gdn_replayssm_pending_len = torch.zeros(
+            (num_slots,), dtype=torch.int32, device=ssm_state.device)
+        self._gdn_replayssm_conv_pending = torch.zeros(
+            (num_slots, max_spec_len, conv_dim),
+            dtype=conv_state.dtype,
+            device=conv_state.device,
+        )
+
+    def _reset_gdn_replayssm_spec_slots(
+        self,
+        state_indices: torch.Tensor | None,
+    ) -> None:
+        if (
+            state_indices is None
+            or self._gdn_replayssm_write_pos is None
+            or self._gdn_replayssm_cache_base is None
+            or self._gdn_replayssm_is_flush is None
+            or self._gdn_replayssm_pending is None
+            or self._gdn_replayssm_pending_len is None
+        ):
+            return
+        slots = state_indices.reshape(-1).to(torch.long)
+        slots = slots[slots > 0]
+        if int(slots.numel()) == 0:
+            return
+        self._gdn_replayssm_write_pos.index_fill_(0, slots, 0)
+        self._gdn_replayssm_cache_base.index_fill_(0, slots, 0)
+        init_flush = (
+            1
+            if 2 * self._gdn_replayssm_spec_max_spec_len
+            > self._gdn_replayssm_spec_cache_len
+            else 0
+        )
+        self._gdn_replayssm_is_flush.index_fill_(0, slots, init_flush)
+        self._gdn_replayssm_pending.index_fill_(0, slots, 0)
+        self._gdn_replayssm_pending_len.index_fill_(0, slots, 0)
+
+    def _commit_gdn_replayssm_pending(
+        self,
+        conv_state: torch.Tensor,
+        num_accepted_tokens: torch.Tensor | None,
+        state_indices: torch.Tensor | None,
+    ) -> None:
+        if (
+            self._gdn_replayssm_write_pos is None
+            or self._gdn_replayssm_cache_base is None
+            or self._gdn_replayssm_is_flush is None
+            or self._gdn_replayssm_pending is None
+            or self._gdn_replayssm_pending_len is None
+            or self._gdn_replayssm_conv_pending is None
+        ):
+            return
+        _xpu_gdn_replayssm_commit_pending(
+            conv_state=conv_state,
+            write_pos=self._gdn_replayssm_write_pos,
+            cache_base=self._gdn_replayssm_cache_base,
+            is_flush=self._gdn_replayssm_is_flush,
+            pending=self._gdn_replayssm_pending,
+            pending_len=self._gdn_replayssm_pending_len,
+            conv_pending=self._gdn_replayssm_conv_pending,
+            num_accepted_tokens=num_accepted_tokens,
+            state_indices=state_indices,
+            max_cache_len=self._gdn_replayssm_spec_cache_len,
+            max_spec_len=self._gdn_replayssm_spec_max_spec_len,
+            conv_base_len=self.conv_kernel_size - 1,
+        )
+
+    def _flush_gdn_replayssm_slots(
+        self,
+        ssm_state: torch.Tensor,
+        state_indices: torch.Tensor | None,
+    ) -> None:
+        if (
+            self._gdn_replayssm_d_cache is None
+            or self._gdn_replayssm_k_cache is None
+            or self._gdn_replayssm_g_cache is None
+            or self._gdn_replayssm_write_pos is None
+            or self._gdn_replayssm_cache_base is None
+            or self._gdn_replayssm_is_flush is None
+        ):
+            return
+        _xpu_gdn_replayssm_flush_slots(
+            ssm_state=ssm_state,
+            d_cache=self._gdn_replayssm_d_cache,
+            k_cache=self._gdn_replayssm_k_cache,
+            g_cache=self._gdn_replayssm_g_cache,
+            write_pos=self._gdn_replayssm_write_pos,
+            cache_base=self._gdn_replayssm_cache_base,
+            is_flush=self._gdn_replayssm_is_flush,
+            state_indices=state_indices,
+        )
 
     def create_qkvz_proj(
         self,
@@ -1691,6 +2428,9 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         )
         conv_running_state_pair_indices = running_state_pair_indices
         recurrent_running_state_pair_indices = running_state_pair_indices
+        if _xpu_gdn_replayssm_spec_enabled():
+            conv_running_state_pair_indices = None
+            recurrent_running_state_pair_indices = None
 
         serial_spec_decode = (
             current_platform.is_xpu()
@@ -1746,6 +2486,16 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             .lower()
             in ("1", "true", "yes", "on")
         )
+        xpu_sequence_spec_decode = (
+            current_platform.is_xpu()
+            and spec_sequence_masks is not None
+            and not serial_spec_decode
+            and attn_metadata.num_spec_decodes > 0
+        )
+        xpu_replayssm_spec_decode = (
+            xpu_sequence_spec_decode and _xpu_gdn_replayssm_spec_enabled())
+        spec_sequence_running_state_indices = None
+        spec_sequence_max_query_len = None
         core_attn_out_spec_serial = None
 
         # 1.1: Process the multi-query part
@@ -1877,6 +2627,118 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                         self.layer_idx,
                     )
                 mixed_qkv_spec = mixed_qkv_spec_conv
+            elif xpu_sequence_spec_decode:
+                assert mixed_qkv_spec is not None
+                assert spec_query_start_loc is not None
+                assert num_accepted_tokens is not None
+                num_spec_decodes = attn_metadata.num_spec_decodes
+                spec_sequence_max_query_len = (
+                    spec_actual_query_len
+                    if spec_actual_query_len is not None
+                    else spec_state_indices_tensor.size(-1)
+                )
+                spec_sequence_running_state_indices = (
+                    spec_state_indices_tensor[:num_spec_decodes, 0].to(
+                        torch.long))
+                if xpu_replayssm_spec_decode:
+                    self._ensure_gdn_replayssm_spec_state(
+                        conv_state, ssm_state, spec_sequence_max_query_len)
+                    self._commit_gdn_replayssm_pending(
+                        conv_state,
+                        num_accepted_tokens,
+                        spec_sequence_running_state_indices,
+                    )
+                    raw_mixed_qkv_spec = mixed_qkv_spec
+                    temp_conv_state = torch.cat(
+                        (
+                            torch.zeros_like(conv_state[:1]),
+                            conv_state.index_select(
+                                0, spec_sequence_running_state_indices).clone(),
+                        ),
+                        dim=0,
+                    )
+                    temp_conv_indices = torch.arange(
+                        1,
+                        num_spec_decodes + 1,
+                        dtype=torch.int32,
+                        device=mixed_qkv_spec.device,
+                    )
+                    mixed_qkv_spec = causal_conv1d_update(
+                        mixed_qkv_spec.clone(),
+                        temp_conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        self.activation,
+                        conv_state_indices=temp_conv_indices,
+                        num_accepted_tokens=None,
+                        query_start_loc=spec_query_start_loc[
+                            : num_spec_decodes + 1],
+                        max_query_len=spec_sequence_max_query_len,
+                        validate_data=False,
+                    )
+                    assert self._gdn_replayssm_conv_pending is not None
+                    raw_pad, valid_raw, _ = _xpu_gdn_gather_padded_spec(
+                        raw_mixed_qkv_spec,
+                        spec_query_start_loc,
+                        num_spec_decodes,
+                        spec_sequence_max_query_len,
+                    )
+                    raw_pad = torch.where(
+                        valid_raw.unsqueeze(-1),
+                        raw_pad,
+                        torch.zeros(
+                            (),
+                            dtype=raw_pad.dtype,
+                            device=raw_pad.device,
+                        ),
+                    )
+                    self._gdn_replayssm_conv_pending.index_copy_(
+                        0,
+                        spec_sequence_running_state_indices,
+                        raw_pad.to(self._gdn_replayssm_conv_pending.dtype),
+                    )
+                else:
+                    accepted_state_indices = _xpu_gdn_spec_accepted_state_indices(
+                        spec_state_indices_tensor,
+                        num_accepted_tokens,
+                        num_spec_decodes,
+                        spec_sequence_max_query_len,
+                    )
+                    _xpu_gdn_promote_running_state(
+                        conv_state,
+                        ssm_state,
+                        spec_sequence_running_state_indices,
+                        accepted_state_indices,
+                        num_spec_decodes,
+                        promote_conv=True,
+                    )
+                    base_conv_state = conv_state.index_select(
+                        0, spec_sequence_running_state_indices).clone()
+                    raw_mixed_qkv_spec = mixed_qkv_spec
+                    mixed_qkv_spec = causal_conv1d_update(
+                        mixed_qkv_spec.clone(),
+                        conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        self.activation,
+                        conv_state_indices=(
+                            spec_sequence_running_state_indices.to(torch.int32)
+                            .contiguous()),
+                        num_accepted_tokens=None,
+                        query_start_loc=spec_query_start_loc[
+                            : num_spec_decodes + 1],
+                        max_query_len=spec_sequence_max_query_len,
+                        validate_data=False,
+                    )
+                    _xpu_gdn_publish_spec_conv_states(
+                        conv_state,
+                        spec_state_indices_tensor,
+                        raw_mixed_qkv_spec,
+                        base_conv_state,
+                        spec_query_start_loc,
+                        num_spec_decodes,
+                        spec_sequence_max_query_len,
+                    )
             else:
                 mixed_qkv_spec = causal_conv1d_update(
                     mixed_qkv_spec,
@@ -1956,6 +2818,14 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             )
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
+            if _xpu_gdn_replayssm_spec_enabled():
+                self._commit_gdn_replayssm_pending(
+                    conv_state,
+                    num_accepted_tokens,
+                    non_spec_state_indices_tensor,
+                )
+                self._flush_gdn_replayssm_slots(
+                    ssm_state, non_spec_state_indices_tensor)
             conv_state_indices = non_spec_state_indices_tensor[
                 : attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
             ]
@@ -2253,9 +3123,19 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     state_indices=promote_dest_indices,
                 )
 
+        a_spec = a
+        b_spec = b
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(
             None if serial_spec_decode else mixed_qkv_spec
         )
+        if spec_sequence_masks is not None and not serial_spec_decode:
+            assert spec_token_indx is not None
+            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                a_spec = a
+                b_spec = b
+            else:
+                a_spec = a.index_select(0, spec_token_indx)
+                b_spec = b.index_select(0, spec_token_indx)
         if (
             spec_sequence_masks is not None
             and not serial_spec_decode
@@ -2269,8 +3149,8 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     "query_spec": query_spec,
                     "key_spec": key_spec,
                     "value_spec": value_spec,
-                    "a": a,
-                    "b": b,
+                    "a": a_spec,
+                    "b": b_spec,
                 },
             )
         if attn_metadata.num_prefills > 0:
@@ -2330,26 +3210,114 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 None,
             )
         elif spec_sequence_masks is not None:
-            core_attn_out_spec, last_recurrent_state = (
-                fused_sigmoid_gating_delta_rule_update(
+            if xpu_replayssm_spec_decode:
+                assert spec_query_start_loc is not None
+                assert spec_sequence_running_state_indices is not None
+                assert spec_sequence_max_query_len is not None
+                assert self._gdn_replayssm_d_cache is not None
+                assert self._gdn_replayssm_k_cache is not None
+                assert self._gdn_replayssm_g_cache is not None
+                assert self._gdn_replayssm_write_pos is not None
+                assert self._gdn_replayssm_cache_base is not None
+                assert self._gdn_replayssm_is_flush is not None
+                assert self._gdn_replayssm_pending is not None
+                assert self._gdn_replayssm_pending_len is not None
+                num_spec_decodes = attn_metadata.num_spec_decodes
+                core_attn_out_spec = torch.empty(
+                    (1, query_spec.size(1), self.num_v_heads // self.tp_size,
+                     self.head_v_dim),
+                    dtype=query_spec.dtype,
+                    device=query_spec.device,
+                )
+                core_attn_out_spec = gdn_replayssm_spec_decode(
                     A_log=self.A_log,
-                    a=a,
-                    b=b,
+                    a=a_spec,
+                    b=b_spec,
                     dt_bias=self.dt_bias,
                     q=query_spec,
                     k=key_spec,
                     v=value_spec,
-                    initial_state=ssm_state,
-                    inplace_final_state=True,
-                    cu_seqlens=spec_query_start_loc[  # type: ignore[index]
-                        : attn_metadata.num_spec_decodes
-                        + 1  # type: ignore[attr-defined]
-                    ],
-                    ssm_state_indices=spec_state_indices_tensor,
-                    num_accepted_tokens=num_accepted_tokens,
+                    checkpoint_state=ssm_state,
+                    d_cache=self._gdn_replayssm_d_cache,
+                    k_cache=self._gdn_replayssm_k_cache,
+                    g_cache=self._gdn_replayssm_g_cache,
+                    out=core_attn_out_spec,
+                    query_start_loc=spec_query_start_loc[
+                        : num_spec_decodes + 1],
+                    ssm_state_indices=spec_sequence_running_state_indices,
+                    write_pos=self._gdn_replayssm_write_pos,
+                    cache_base=self._gdn_replayssm_cache_base,
+                    is_flush=self._gdn_replayssm_is_flush,
+                    max_cache_len=self._gdn_replayssm_spec_cache_len,
+                    max_spec_len=spec_sequence_max_query_len,
+                    scale=self.head_k_dim**-0.5,
                     use_qk_l2norm_in_kernel=True,
+                    layer_name=self.prefix,
+                    layer_idx=self.layer_idx,
                 )
-            )
+                seq_lens = (
+                    spec_query_start_loc[1:num_spec_decodes + 1]
+                    - spec_query_start_loc[:num_spec_decodes]
+                ).to(torch.int32)
+                self._gdn_replayssm_pending.index_fill_(
+                    0, spec_sequence_running_state_indices, 1)
+                self._gdn_replayssm_pending_len.index_copy_(
+                    0, spec_sequence_running_state_indices, seq_lens)
+                last_recurrent_state = None
+            elif xpu_sequence_spec_decode:
+                assert spec_query_start_loc is not None
+                assert spec_state_indices_tensor is not None
+                assert spec_sequence_running_state_indices is not None
+                assert spec_sequence_max_query_len is not None
+                num_spec_decodes = attn_metadata.num_spec_decodes
+                initial_spec_state = ssm_state.index_select(
+                    0, spec_sequence_running_state_indices).contiguous()
+                core_attn_out_spec, spec_state_by_token = (
+                    fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a_spec,
+                        b=b_spec,
+                        dt_bias=self.dt_bias,
+                        q=query_spec,
+                        k=key_spec,
+                        v=value_spec,
+                        initial_state=initial_spec_state,
+                        inplace_final_state=False,
+                        cu_seqlens=spec_query_start_loc[
+                            : num_spec_decodes + 1],
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                )
+                _xpu_gdn_publish_spec_recurrent_states(
+                    ssm_state,
+                    spec_state_indices_tensor,
+                    spec_state_by_token,
+                    spec_query_start_loc,
+                    num_spec_decodes,
+                    spec_sequence_max_query_len,
+                )
+                last_recurrent_state = spec_state_by_token
+            else:
+                core_attn_out_spec, last_recurrent_state = (
+                    fused_sigmoid_gating_delta_rule_update(
+                        A_log=self.A_log,
+                        a=a_spec,
+                        b=b_spec,
+                        dt_bias=self.dt_bias,
+                        q=query_spec,
+                        k=key_spec,
+                        v=value_spec,
+                        initial_state=ssm_state,
+                        inplace_final_state=True,
+                        cu_seqlens=spec_query_start_loc[  # type: ignore[index]
+                            : attn_metadata.num_spec_decodes
+                            + 1  # type: ignore[attr-defined]
+                        ],
+                        ssm_state_indices=spec_state_indices_tensor,
+                        num_accepted_tokens=num_accepted_tokens,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                )
             _gdn_row_trace_write(
                 stage="spec_post_recurrent",
                 layer_name=self.prefix,
@@ -2479,6 +3447,11 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 prefill_mirror_state_indices,
                 prefill_final_state,
             )
+            if _xpu_gdn_replayssm_spec_enabled():
+                self._reset_gdn_replayssm_spec_slots(
+                    non_spec_state_indices_tensor)
+                self._reset_gdn_replayssm_spec_slots(
+                    prefill_mirror_state_indices)
             _gdn_row_trace_write(
                 stage="prefill_post_mirror_spec_state",
                 layer_name=self.prefix,
@@ -2610,14 +3583,23 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         conv_weights = self.conv1d.weight.view(
             self.conv1d.weight.size(0), self.conv1d.weight.size(2)
         )
-        _xpu_gdn_promote_running_state(
-            conv_state,
-            ssm_state,
-            non_spec_state_indices_tensor,
-            attn_metadata.running_state_source_indices_tensor,
-            attn_metadata.num_decodes,
-            promote_conv=False,
-        )
+        if _xpu_gdn_replayssm_spec_enabled():
+            self._commit_gdn_replayssm_pending(
+                conv_state,
+                attn_metadata.num_accepted_tokens,
+                non_spec_state_indices_tensor,
+            )
+            self._flush_gdn_replayssm_slots(
+                ssm_state, non_spec_state_indices_tensor)
+        else:
+            _xpu_gdn_promote_running_state(
+                conv_state,
+                ssm_state,
+                non_spec_state_indices_tensor,
+                attn_metadata.running_state_source_indices_tensor,
+                attn_metadata.num_decodes,
+                promote_conv=False,
+            )
         mixed_qkv_non_spec = causal_conv1d_update(
             mixed_qkv,
             conv_state,

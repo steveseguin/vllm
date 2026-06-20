@@ -804,6 +804,7 @@ def _gdn_attention_core_xpu_impl(
         .strip()
         .lower()
         in ("0", "false", "no", "off")
+        or _xpu_gdn_truthy_env("VLLM_XPU_GDN_REPLAYSSM_SPEC")
     )
     native_spec_decode = (
         attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
