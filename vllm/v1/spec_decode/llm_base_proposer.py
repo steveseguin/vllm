@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ast
+import os
 from importlib.util import find_spec
 from typing import Any, cast
 
@@ -26,6 +27,7 @@ from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
+from vllm.utils.xpu_decode_timing import timed_region
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -406,9 +408,14 @@ class SpecDecodeBaseProposer:
 
     def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy-sample draft tokens from hidden states."""
-        if self.use_local_argmax_reduction:
-            return self.model.get_top_tokens(hidden_states)
-        return self.model.compute_logits(hidden_states).argmax(dim=-1)
+        with timed_region("spec_decode.greedy_sample_total"):
+            if self.use_local_argmax_reduction:
+                with timed_region("spec_decode.greedy_sample.local_argmax"):
+                    return self.model.get_top_tokens(hidden_states)
+            with timed_region("spec_decode.greedy_sample.compute_logits"):
+                logits = self.model.compute_logits(hidden_states)
+            with timed_region("spec_decode.greedy_sample.argmax"):
+                return logits.argmax(dim=-1)
 
     def propose(
         self,
@@ -445,29 +452,33 @@ class SpecDecodeBaseProposer:
             )
             assert target_hidden_states.shape[-1] == self.hidden_size
 
-        num_tokens, token_indices_to_sample, common_attn_metadata = (
-            self.set_inputs_first_pass(
-                target_token_ids=target_token_ids,
-                next_token_ids=next_token_ids,
-                target_positions=target_positions,
-                target_hidden_states=target_hidden_states,
-                token_indices_to_sample=token_indices_to_sample,
-                cad=common_attn_metadata,
-                num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+        with timed_region("spec_decode.propose.set_inputs_first_pass"):
+            num_tokens, token_indices_to_sample, common_attn_metadata = (
+                self.set_inputs_first_pass(
+                    target_token_ids=target_token_ids,
+                    next_token_ids=next_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    token_indices_to_sample=token_indices_to_sample,
+                    cad=common_attn_metadata,
+                    num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                )
             )
-        )
 
-        per_group_attn_metadata, per_layer_attn_metadata = (
-            self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
-        )
+        with timed_region("spec_decode.propose.build_attn_metadata_first"):
+            per_group_attn_metadata, per_layer_attn_metadata = (
+                self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
+            )
 
-        cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
-            self._determine_batch_execution_and_padding(num_tokens)
-        )
+        with timed_region("spec_decode.propose.determine_padding_first"):
+            cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
+                self._determine_batch_execution_and_padding(num_tokens)
+            )
 
-        model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
-            num_tokens, num_input_tokens, mm_embed_inputs
-        )
+        with timed_region("spec_decode.propose.build_model_inputs_first"):
+            model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
+                num_tokens, num_input_tokens, mm_embed_inputs
+            )
 
         with set_forward_context(
             per_layer_attn_metadata,
@@ -479,14 +490,16 @@ class SpecDecodeBaseProposer:
                 slot_mapping_size, common_attn_metadata.slot_mapping
             ),
         ):
-            ret_hidden_states = self.model(**model_kwargs)
+            with timed_region("spec_decode.propose.model_forward_first"):
+                ret_hidden_states = self.model(**model_kwargs)
             if not self.model_returns_tuple():
                 last_hidden_states = ret_hidden_states
                 hidden_states = last_hidden_states
             else:
                 last_hidden_states, hidden_states = ret_hidden_states
 
-        sample_hidden_states = last_hidden_states[token_indices_to_sample]
+        with timed_region("spec_decode.propose.select_sample_hidden_first"):
+            sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
@@ -501,7 +514,8 @@ class SpecDecodeBaseProposer:
 
         if any(isinstance(md, TreeAttentionMetadata) for md in per_group_attn_metadata):
             # Draft using tree attention - requires full logits for top-k
-            logits = self.model.compute_logits(sample_hidden_states)
+            with timed_region("spec_decode.propose.tree_compute_logits"):
+                logits = self.model.compute_logits(sample_hidden_states)
             draft_token_ids_list = self.propose_tree(
                 batch_size=batch_size,
                 logits=logits,
@@ -566,16 +580,17 @@ class SpecDecodeBaseProposer:
                 out_pos = self.xdrope_positions[0, :batch_size]
             else:
                 out_pos = self.positions[:batch_size]
-            eagle_step_update_slot_mapping_and_metadata(
-                positions_1d=positions_1d,
-                block_table_tensor=common_attn_metadata.block_table_tensor,
-                seq_lens=common_attn_metadata.seq_lens,
-                block_size=block_size,
-                max_model_len=self.max_model_len,
-                out_clamped_positions=out_pos,
-                out_slot_mapping=self._slot_mapping_buffer[:input_batch_size],
-                input_batch_size=input_batch_size,
-            )
+            with timed_region("spec_decode.propose.update_slot_metadata_next"):
+                eagle_step_update_slot_mapping_and_metadata(
+                    positions_1d=positions_1d,
+                    block_table_tensor=common_attn_metadata.block_table_tensor,
+                    seq_lens=common_attn_metadata.seq_lens,
+                    block_size=block_size,
+                    max_model_len=self.max_model_len,
+                    out_clamped_positions=out_pos,
+                    out_slot_mapping=self._slot_mapping_buffer[:input_batch_size],
+                    input_batch_size=input_batch_size,
+                )
             common_attn_metadata.slot_mapping = self._slot_mapping_buffer[:batch_size]
             if self.uses_mrope:
                 self.mrope_positions[1:, :batch_size] = self.mrope_positions[
@@ -606,13 +621,17 @@ class SpecDecodeBaseProposer:
                 common_attn_metadata.seq_lens_cpu_upper_bound += 1
 
             # Rebuild attention metadata
-            _, per_layer_attn_metadata = self.build_per_group_and_layer_attn_metadata(
-                common_attn_metadata, draft_index=token_index + 1
-            )
+            with timed_region("spec_decode.propose.build_attn_metadata_next"):
+                _, per_layer_attn_metadata = (
+                    self.build_per_group_and_layer_attn_metadata(
+                        common_attn_metadata, draft_index=token_index + 1
+                    )
+                )
 
             # copy inputs to buffer for cudagraph
-            self.input_ids[:batch_size] = input_ids
-            self.hidden_states[:batch_size] = hidden_states
+            with timed_region("spec_decode.propose.copy_buffers_next"):
+                self.input_ids[:batch_size] = input_ids
+                self.hidden_states[:batch_size] = hidden_states
             if self.supports_mm_inputs:
                 self.inputs_embeds[:batch_size] = self.model.embed_input_ids(input_ids)
 
@@ -639,14 +658,16 @@ class SpecDecodeBaseProposer:
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
                 slot_mapping=self._get_slot_mapping(input_batch_size),
             ):
-                ret_hidden_states = self.model(**model_kwargs)
+                with timed_region("spec_decode.propose.model_forward_next"):
+                    ret_hidden_states = self.model(**model_kwargs)
                 if not self.model_returns_tuple():
                     last_hidden_states = ret_hidden_states
                     hidden_states = ret_hidden_states
                 else:
                     last_hidden_states, hidden_states = ret_hidden_states
 
-            hidden_states = hidden_states[:batch_size]
+            with timed_region("spec_decode.propose.select_hidden_next"):
+                hidden_states = hidden_states[:batch_size]
             draft_token_ids = self._greedy_sample(last_hidden_states[:batch_size])
             draft_token_ids_list.append(draft_token_ids)
 
@@ -953,6 +974,13 @@ class SpecDecodeBaseProposer:
             token_indices_to_sample,
             num_rejected_tokens_gpu,
             num_reqs,
+            DRAFT_ONLY=os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                ),
         )
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu

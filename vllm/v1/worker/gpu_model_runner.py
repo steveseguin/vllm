@@ -338,6 +338,35 @@ _XPU_FORWARD_BOUNDARY_SKIP_FIRST = max(
 )
 _XPU_FORWARD_BOUNDARY_RANK = os.environ.get("VLLM_XPU_FORWARD_BOUNDARY_RANK")
 _XPU_FORWARD_BOUNDARY_SEEN = 0
+_XPU_STAGE_BOUNDARY_SYNC = (
+    os.environ.get("VLLM_XPU_STAGE_BOUNDARY_SYNC", "0") == "1"
+)
+_XPU_STAGE_BOUNDARY_PRINT_EVERY = max(
+    1, int(os.environ.get("VLLM_XPU_STAGE_BOUNDARY_PRINT_EVERY", "1") or "1")
+)
+_XPU_STAGE_BOUNDARY_SKIP_FIRST = max(
+    0, int(os.environ.get("VLLM_XPU_STAGE_BOUNDARY_SKIP_FIRST", "0") or "0")
+)
+_XPU_STAGE_BOUNDARY_RANK = os.environ.get("VLLM_XPU_STAGE_BOUNDARY_RANK")
+_XPU_STAGE_BOUNDARY_SEEN = 0
+_XPU_STAGE_BOUNDARY_DEVICE_ELAPSED = (
+    os.environ.get("VLLM_XPU_STAGE_BOUNDARY_DEVICE_ELAPSED", "0") == "1"
+)
+_XPU_STAGE_BOUNDARY_EVENTS = {
+    item.strip()
+    for item in os.environ.get(
+        "VLLM_XPU_STAGE_BOUNDARY_EVENTS",
+        (
+            "execute_entry_event,forward_start_event,forward_end_event,"
+            "select_sample_hidden_start_event,select_sample_hidden_end_event,"
+            "compute_logits_start_event,compute_logits_end_event,"
+            "execute_state_ready_event,sample_start_event,sample_end_event,"
+            "state_update_end_event,bookkeeping_start_event,"
+            "bookkeeping_end_event,pre_async_wrap_event"
+        ),
+    ).split(",")
+    if item.strip()
+}
 
 
 def _xpu_async_output_rank_label() -> str:
@@ -409,6 +438,41 @@ def _xpu_forward_boundary_print(payload: dict[str, object]) -> None:
     )
 
 
+def _xpu_stage_boundary_rank_enabled(rank: str) -> bool:
+    return (
+        _XPU_STAGE_BOUNDARY_RANK is None
+        or _XPU_STAGE_BOUNDARY_RANK == ""
+        or _XPU_STAGE_BOUNDARY_RANK == rank
+    )
+
+
+def _xpu_stage_boundary_should_print() -> tuple[bool, int, str]:
+    global _XPU_STAGE_BOUNDARY_SEEN
+    rank = _xpu_async_output_rank_label()
+    if (
+        not _XPU_STAGE_BOUNDARY_SYNC
+        or not _xpu_stage_boundary_rank_enabled(rank)
+    ):
+        return False, 0, rank
+    _XPU_STAGE_BOUNDARY_SEEN += 1
+    event_id = _XPU_STAGE_BOUNDARY_SEEN
+    should_print = (
+        event_id > _XPU_STAGE_BOUNDARY_SKIP_FIRST
+        and (event_id - _XPU_STAGE_BOUNDARY_SKIP_FIRST)
+        % _XPU_STAGE_BOUNDARY_PRINT_EVERY
+        == 0
+    )
+    return should_print, event_id, rank
+
+
+def _xpu_stage_boundary_print(payload: dict[str, object]) -> None:
+    print(
+        "[vllm-xpu-stage-boundary] "
+        + json.dumps(payload, sort_keys=True, separators=(",", ":")),
+        flush=True,
+    )
+
+
 def _xpu_async_output_ms_since(start_ns: int) -> float:
     return (time.perf_counter_ns() - start_ns) / 1e6
 
@@ -442,25 +506,22 @@ def _xpu_async_output_record_boundary_event(event_key: str, device_type: str):
         "forward_start_event",
         "forward_end_event",
     }
-    if not (
+    record_for_pre_sampler = (
         _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-        or (_XPU_FORWARD_BOUNDARY_SYNC and is_forward_boundary)
-    ):
-        return None
-    if (
-        _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-        and event_key not in _XPU_PRE_SAMPLER_BOUNDARY_EVENTS
-        and not (_XPU_FORWARD_BOUNDARY_SYNC and is_forward_boundary)
-    ):
-        return None
-    if (
-        not _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-        and _XPU_FORWARD_BOUNDARY_SYNC
-        and not is_forward_boundary
-    ):
+        and event_key in _XPU_PRE_SAMPLER_BOUNDARY_EVENTS
+    )
+    record_for_forward = _XPU_FORWARD_BOUNDARY_SYNC and is_forward_boundary
+    record_for_stage = (
+        _XPU_STAGE_BOUNDARY_SYNC
+        and event_key in _XPU_STAGE_BOUNDARY_EVENTS
+    )
+    if not (record_for_pre_sampler or record_for_forward or record_for_stage):
         return None
     try:
-        enable_timing = _XPU_PRE_SAMPLER_BOUNDARY_DEVICE_ELAPSED
+        enable_timing = (
+            _XPU_PRE_SAMPLER_BOUNDARY_DEVICE_ELAPSED
+            or _XPU_STAGE_BOUNDARY_DEVICE_ELAPSED
+        )
         if device_type == "xpu" and hasattr(torch, "xpu"):
             event = torch.xpu.Event(enable_timing=enable_timing)
         elif device_type == "cuda" and torch.cuda.is_available():
@@ -1476,6 +1537,24 @@ class GPUModelRunner(
             self.tp_rank = get_tp_group().rank_in_group
         except Exception:
             self.tp_rank = int(os.environ.get("LOCAL_RANK", "0") or "0")
+        self.xpu_eagle_data_dump_dir = os.environ.get(
+            "VLLM_XPU_EAGLE_DATA_DUMP_DIR"
+        )
+        self.xpu_eagle_data_dump_rank = int(
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_RANK", "0") or "0"
+        )
+        self.xpu_eagle_data_dump_max_steps = int(
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_MAX_STEPS", "0") or "0"
+        )
+        self.xpu_eagle_data_dump_dtype = os.environ.get(
+            "VLLM_XPU_EAGLE_DATA_DUMP_DTYPE", "bfloat16"
+        ).strip().lower()
+        self.xpu_eagle_data_dump_single_token_only = (
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_SINGLE_TOKEN_ONLY", "1")
+            != "0"
+        )
+        self.xpu_eagle_data_dump_step = 0
+        self.xpu_eagle_data_dump_error_logged = False
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
         self.max_num_reqs = scheduler_config.max_num_seqs
 
@@ -1819,6 +1898,11 @@ class GPUModelRunner(
         self.xpu_decode_cudagraph_eager_request_count = 0
         self.xpu_decode_cudagraph_eager_seen_req_ids: set[str] = set()
         self.xpu_decode_cudagraph_eager_req_ids: set[str] = set()
+        self.xpu_spec_decode_eager_replacement_recovery_req_ids: set[str] = set()
+        self.xpu_spec_decode_eager_replacement_recovery_remaining: dict[
+            str, int] = {}
+        self.xpu_spec_decode_state_snapshots: dict[
+            str, list[tuple[torch.Tensor, int, torch.Tensor]]] = {}
 
         self.mm_budget = (
             MultiModalBudget(self.vllm_config, self.mm_registry)
@@ -2150,6 +2234,11 @@ class GPUModelRunner(
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if (
+                self.device.type == "xpu"
+                and os.environ.get("VLLM_XPU_SYNC_AFTER_BLOCK_ZERO", "0") == "1"
+            ):
+                torch.xpu.synchronize()
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
@@ -2597,7 +2686,16 @@ class GPUModelRunner(
                     prev_req_index = prev_req_id_to_index.get(req_id)
                     if prev_req_index is None:
                         continue
-                    num_accepted = valid_sampled_token_count[prev_req_index] - 1
+                    if (
+                        os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
+                        .strip()
+                        .lower()
+                        in ("1", "true", "yes", "on")
+                    ):
+                        num_accepted = valid_sampled_token_count[prev_req_index]
+                    else:
+                        num_accepted = (
+                            valid_sampled_token_count[prev_req_index] - 1)
                     correction = optimistic_num_accepted - num_accepted
                     req_state.num_computed_tokens -= correction
                     cur_req_index = self.input_batch.req_id_to_index.get(req_id)
@@ -2613,6 +2711,545 @@ class GPUModelRunner(
             return correct_spec_decode_token_counts
         else:
             return None
+
+    def _xpu_spec_replay_state_restore_enabled(self) -> bool:
+        return (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RESTORE_REPLAYED_GDN_STATE", ""
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
+    def _xpu_draft_full_reject_state_restore_enabled(self) -> bool:
+        return (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_REJECT_GDN_STATE",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
+    def _xpu_draft_partial_reject_state_restore_enabled(self) -> bool:
+        return (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_PARTIAL_REJECT_GDN_STATE",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
+    def _xpu_draft_full_accept_state_restore_enabled(self) -> bool:
+        return (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
+    def _xpu_mamba_snapshot_records(
+        self,
+        snapshots: list[tuple[torch.Tensor, int, torch.Tensor]],
+        *,
+        include_current: bool = False,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        if not self._xpu_cow_worker_trace_enabled():
+            return []
+        records: list[dict[str, Any]] = []
+        for state, block_id, saved in snapshots[:limit]:
+            record: dict[str, Any] = {
+                "block_id": int(block_id),
+                "state_shape": list(state.shape),
+                "state_dtype": str(state.dtype),
+                "state_device": str(state.device),
+                "saved": self._cow_worker_tensor_head(saved, limit=8),
+            }
+            if include_current:
+                try:
+                    record["current"] = self._cow_worker_tensor_head(
+                        state[int(block_id)], limit=8)
+                except Exception as exc:
+                    record["current_error"] = repr(exc)
+            records.append(record)
+        return records
+
+    def _xpu_mamba_block_snapshot_records(
+        self,
+        req_id: str,
+        block_index: int,
+        *,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        if not self._xpu_cow_worker_trace_enabled() or block_index < 0:
+            return []
+        try:
+            req_state = self.requests.get(req_id)
+            if req_state is None:
+                return []
+            copy_bufs = self._get_mamba_copy_bufs()
+            forward_context = self.compilation_config.static_forward_context
+            records: list[dict[str, Any]] = []
+            for mamba_group_id in copy_bufs.mamba_group_ids:
+                block_ids = req_state.block_ids[mamba_group_id]
+                if block_index >= len(block_ids):
+                    continue
+                block_id = int(block_ids[block_index])
+                layer_names = (
+                    self.kv_cache_config.kv_cache_groups[
+                        mamba_group_id].layer_names)
+                for layer_name in layer_names:
+                    attention = forward_context[layer_name]
+                    for state_idx, state in enumerate(attention.kv_cache):
+                        record = {
+                            "mamba_group_id": int(mamba_group_id),
+                            "layer_name": layer_name,
+                            "state_idx": int(state_idx),
+                            "block_index": int(block_index),
+                            "block_id": int(block_id),
+                            "state_shape": list(state.shape),
+                            "state_dtype": str(state.dtype),
+                            "saved": self._cow_worker_tensor_head(
+                                state[block_id].detach(), limit=8),
+                        }
+                        records.append(record)
+                        if len(records) >= limit:
+                            return records
+            return records
+        except Exception as exc:
+            return [{"error": repr(exc), "block_index": int(block_index)}]
+
+    def _xpu_snapshot_mamba_running_states_for_spec(
+        self,
+        scheduler_output: "SchedulerOutput",
+        num_reqs: int,
+    ) -> None:
+        if (
+            (
+                not self._xpu_spec_replay_state_restore_enabled()
+                and not self._xpu_draft_full_reject_state_restore_enabled()
+                and not self._xpu_draft_partial_reject_state_restore_enabled()
+                and not self._xpu_draft_full_accept_state_restore_enabled()
+            )
+            or self.cache_config.mamba_cache_mode != "align"
+            or not scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return
+        try:
+            copy_bufs = self._get_mamba_copy_bufs()
+            mamba_group_ids = copy_bufs.mamba_group_ids
+            forward_context = self.compilation_config.static_forward_context
+            self.xpu_spec_decode_state_snapshots.clear()
+            for req_index, req_id in enumerate(
+                    self.input_batch.req_ids[:num_reqs]):
+                if (
+                    req_id is None
+                    or not scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                ):
+                    continue
+                req_id_str = str(req_id)
+                req_state = self.requests.get(req_id)
+                state_idx = self.mamba_state_idx.get(req_id)
+                if req_state is None or state_idx is None or state_idx < 0:
+                    continue
+                snapshots: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+                for mamba_group_id in mamba_group_ids:
+                    block_ids = req_state.block_ids[mamba_group_id]
+                    if state_idx >= len(block_ids):
+                        continue
+                    block_id = int(block_ids[state_idx])
+                    layer_names = (
+                        self.kv_cache_config.kv_cache_groups[
+                            mamba_group_id
+                        ].layer_names
+                    )
+                    for layer_name in layer_names:
+                        attention = forward_context[layer_name]
+                        for state in attention.kv_cache:
+                            snapshots.append(
+                                (state, block_id, state[block_id].clone())
+                            )
+                if snapshots:
+                    self.xpu_spec_decode_state_snapshots[req_id_str] = snapshots
+                    if self._xpu_cow_worker_trace_enabled():
+                        self._trace_xpu_cow_worker_event(
+                            stage="mamba_spec_snapshot",
+                            scheduler_output=scheduler_output,
+                            req_id=req_id_str,
+                            req_state=req_state,
+                            req_index=req_index,
+                            extra={
+                                "num_reqs": int(num_reqs),
+                                "state_idx": int(state_idx),
+                                "mamba_group_ids": [
+                                    int(group_id)
+                                    for group_id in mamba_group_ids
+                                ],
+                                "snapshot_count": len(snapshots),
+                                "snapshots":
+                                self._xpu_mamba_snapshot_records(
+                                    snapshots, include_current=False),
+                            },
+                        )
+        except Exception:
+            logger.exception(
+                "Failed to snapshot XPU speculative GDN/Mamba state")
+
+    def _xpu_restore_mamba_running_states_for_replay(
+        self,
+        scheduler_output: "SchedulerOutput",
+        xpu_suppressed_replacement_mask: torch.Tensor | None,
+        num_reqs: int,
+    ) -> None:
+        if (
+            not self.xpu_spec_decode_state_snapshots
+            or not self._xpu_spec_replay_state_restore_enabled()
+            or not scheduler_output.scheduled_spec_decode_tokens
+            or xpu_suppressed_replacement_mask is None
+        ):
+            return
+        replay_suppressed_replacement_accepted = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        if not replay_suppressed_replacement_accepted:
+            return
+        try:
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if (
+                    req_id is None
+                    or not scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                    or not _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
+                ):
+                    continue
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(
+                    str(req_id), None)
+                if not snapshots:
+                    continue
+                for state, block_id, saved in snapshots:
+                    state[block_id].copy_(saved)
+        except Exception:
+            logger.exception(
+                "Failed to restore XPU speculative GDN/Mamba state")
+        finally:
+            for req_id in scheduler_output.scheduled_spec_decode_tokens:
+                self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
+
+    def _xpu_restore_mamba_running_states_for_draft_partial_reject(
+        self,
+        scheduler_output: "SchedulerOutput",
+        output_token_ids: torch.Tensor,
+        accepted_token_counts: torch.Tensor,
+        num_reqs: int,
+    ) -> tuple[torch.Tensor, set[str]]:
+        restored_req_ids: set[str] = set()
+        if (
+            not self.xpu_spec_decode_state_snapshots
+            or not self._xpu_draft_partial_reject_state_restore_enabled()
+            or not scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return accepted_token_counts, restored_req_ids
+        try:
+            corrected_counts = accepted_token_counts
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if req_id is None:
+                    continue
+                scheduled_spec_ids = (
+                    scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                )
+                if not scheduled_spec_ids:
+                    continue
+                try:
+                    accepted_count = int(accepted_token_counts[i].item())
+                except Exception:
+                    accepted_count = 0
+                if accepted_count <= 0 or accepted_count >= len(scheduled_spec_ids):
+                    continue
+
+                accepted_row = output_token_ids[i, :accepted_count]
+                shifted_full_accept = False
+                if accepted_count == len(scheduled_spec_ids) - 1:
+                    shifted_expected = torch.tensor(
+                        scheduled_spec_ids[1:],
+                        dtype=output_token_ids.dtype,
+                        device=output_token_ids.device,
+                    )
+                    shifted_full_accept = torch.equal(
+                        accepted_row,
+                        shifted_expected,
+                    )
+                if shifted_full_accept:
+                    # A lookahead-placeholder row can sample draft[1:] on a
+                    # true full accept. That is not a partial reject and must
+                    # keep the committed packed-row state.
+                    if self._xpu_cow_worker_trace_enabled():
+                        self._trace_xpu_cow_worker_event(
+                            stage="mamba_draft_partial_restore_skip_shifted",
+                            scheduler_output=scheduler_output,
+                            req_id=str(req_id),
+                            req_state=self.requests.get(req_id),
+                            req_index=i,
+                            extra={
+                                "num_reqs": int(num_reqs),
+                                "accepted_count": int(accepted_count),
+                                "scheduled_spec_ids":
+                                list(scheduled_spec_ids),
+                                "accepted_row": accepted_row.detach().to(
+                                    "cpu").tolist(),
+                            },
+                        )
+                    continue
+
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(
+                    str(req_id), None)
+                if not snapshots:
+                    if self._xpu_cow_worker_trace_enabled():
+                        self._trace_xpu_cow_worker_event(
+                            stage="mamba_draft_partial_restore_missing_snapshot",
+                            scheduler_output=scheduler_output,
+                            req_id=str(req_id),
+                            req_state=self.requests.get(req_id),
+                            req_index=i,
+                            extra={
+                                "num_reqs": int(num_reqs),
+                                "accepted_count": int(accepted_count),
+                                "scheduled_spec_ids":
+                                list(scheduled_spec_ids),
+                                "accepted_row": accepted_row.detach().to(
+                                    "cpu").tolist(),
+                            },
+                        )
+                    continue
+                if self._xpu_cow_worker_trace_enabled():
+                    self._trace_xpu_cow_worker_event(
+                        stage="mamba_draft_partial_restore_before",
+                        scheduler_output=scheduler_output,
+                        req_id=str(req_id),
+                        req_state=self.requests.get(req_id),
+                        req_index=i,
+                        extra={
+                            "num_reqs": int(num_reqs),
+                            "accepted_count": int(accepted_count),
+                            "scheduled_spec_ids": list(scheduled_spec_ids),
+                            "accepted_row": accepted_row.detach().to(
+                                "cpu").tolist(),
+                            "snapshot_count": len(snapshots),
+                            "snapshots":
+                            self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True),
+                        },
+                    )
+                for state, block_id, saved in snapshots:
+                    state[block_id].copy_(saved)
+                if self._xpu_cow_worker_trace_enabled():
+                    self._trace_xpu_cow_worker_event(
+                        stage="mamba_draft_partial_restore_after",
+                        scheduler_output=scheduler_output,
+                        req_id=str(req_id),
+                        req_state=self.requests.get(req_id),
+                        req_index=i,
+                        extra={
+                            "num_reqs": int(num_reqs),
+                            "accepted_count": int(accepted_count),
+                            "scheduled_spec_ids": list(scheduled_spec_ids),
+                            "snapshot_count": len(snapshots),
+                            "snapshots":
+                            self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True),
+                        },
+                    )
+                if corrected_counts is accepted_token_counts:
+                    corrected_counts = accepted_token_counts.clone()
+                # The restored request will skip Mamba/GDN postprocess below.
+                # Keep the accepted-count buffer neutral for subsequent
+                # scheduler/worker bookkeeping.
+                corrected_counts[i] = 1
+                restored_req_ids.add(str(req_id))
+            return corrected_counts, restored_req_ids
+        except Exception:
+            logger.exception(
+                "Failed to restore draft partial-reject GDN/Mamba state")
+            return accepted_token_counts, restored_req_ids
+
+    def _xpu_restore_mamba_running_states_for_draft_full_accept(
+        self,
+        scheduler_output: "SchedulerOutput",
+        output_token_ids: torch.Tensor,
+        accepted_token_counts: torch.Tensor,
+        num_reqs: int,
+    ) -> tuple[torch.Tensor, set[str]]:
+        restored_req_ids: set[str] = set()
+        if (
+            not self.xpu_spec_decode_state_snapshots
+            or not self._xpu_draft_full_accept_state_restore_enabled()
+            or not scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return accepted_token_counts, restored_req_ids
+        try:
+            corrected_counts = accepted_token_counts
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if req_id is None:
+                    continue
+                scheduled_spec_ids = (
+                    scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                )
+                if not scheduled_spec_ids:
+                    continue
+                try:
+                    accepted_count = int(accepted_token_counts[i].item())
+                except Exception:
+                    accepted_count = 0
+                if accepted_count <= 0:
+                    continue
+                scheduled_tensor = torch.tensor(
+                    scheduled_spec_ids,
+                    dtype=output_token_ids.dtype,
+                    device=output_token_ids.device,
+                )
+                accepted_row = output_token_ids[i, :accepted_count]
+                direct_full_accept = (
+                    accepted_count == len(scheduled_spec_ids)
+                    and torch.equal(accepted_row, scheduled_tensor)
+                )
+                shifted_full_accept = (
+                    len(scheduled_spec_ids) > 1
+                    and accepted_count == len(scheduled_spec_ids) - 1
+                    and torch.equal(
+                        accepted_row,
+                        scheduled_tensor[1:1 + accepted_count],
+                    )
+                )
+                if not direct_full_accept and not shifted_full_accept:
+                    continue
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(
+                    str(req_id), None)
+                if not snapshots:
+                    if self._xpu_cow_worker_trace_enabled():
+                        self._trace_xpu_cow_worker_event(
+                            stage="mamba_draft_full_accept_restore_missing_snapshot",
+                            scheduler_output=scheduler_output,
+                            req_id=str(req_id),
+                            req_state=self.requests.get(req_id),
+                            req_index=i,
+                            extra={
+                                "num_reqs": int(num_reqs),
+                                "accepted_count": int(accepted_count),
+                                "scheduled_spec_ids": list(scheduled_spec_ids),
+                                "accepted_row": accepted_row.detach().to(
+                                    "cpu").tolist(),
+                                "shifted_full_accept": bool(
+                                    shifted_full_accept),
+                            },
+                        )
+                    continue
+                if self._xpu_cow_worker_trace_enabled():
+                    self._trace_xpu_cow_worker_event(
+                        stage="mamba_draft_full_accept_restore_before",
+                        scheduler_output=scheduler_output,
+                        req_id=str(req_id),
+                        req_state=self.requests.get(req_id),
+                        req_index=i,
+                        extra={
+                            "num_reqs": int(num_reqs),
+                            "accepted_count": int(accepted_count),
+                            "scheduled_spec_ids": list(scheduled_spec_ids),
+                            "accepted_row": accepted_row.detach().to(
+                                "cpu").tolist(),
+                            "shifted_full_accept": bool(shifted_full_accept),
+                            "snapshot_count": len(snapshots),
+                            "snapshots": self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True),
+                        },
+                    )
+                for state, block_id, saved in snapshots:
+                    state[block_id].copy_(saved)
+                if self._xpu_cow_worker_trace_enabled():
+                    self._trace_xpu_cow_worker_event(
+                        stage="mamba_draft_full_accept_restore_after",
+                        scheduler_output=scheduler_output,
+                        req_id=str(req_id),
+                        req_state=self.requests.get(req_id),
+                        req_index=i,
+                        extra={
+                            "num_reqs": int(num_reqs),
+                            "accepted_count": int(accepted_count),
+                            "scheduled_spec_ids": list(scheduled_spec_ids),
+                            "shifted_full_accept": bool(shifted_full_accept),
+                            "snapshot_count": len(snapshots),
+                            "snapshots": self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True),
+                        },
+                    )
+                if corrected_counts is accepted_token_counts:
+                    corrected_counts = accepted_token_counts.clone()
+                corrected_counts[i] = 1
+                restored_req_ids.add(str(req_id))
+            return corrected_counts, restored_req_ids
+        except Exception:
+            logger.exception(
+                "Failed to restore draft full-accept GDN/Mamba state")
+            return accepted_token_counts, restored_req_ids
+
+    def _xpu_restore_mamba_running_states_for_draft_full_reject(
+        self,
+        scheduler_output: "SchedulerOutput",
+        accepted_token_counts: torch.Tensor,
+        num_reqs: int,
+    ) -> torch.Tensor:
+        if (
+            not self.xpu_spec_decode_state_snapshots
+            or not self._xpu_draft_full_reject_state_restore_enabled()
+            or not scheduler_output.scheduled_spec_decode_tokens
+        ):
+            return accepted_token_counts
+        try:
+            corrected_counts = accepted_token_counts
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if (
+                    req_id is None
+                    or not scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                ):
+                    continue
+                try:
+                    accepted_count = int(accepted_token_counts[i].item())
+                except Exception:
+                    accepted_count = 1
+                if accepted_count != 0:
+                    continue
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(
+                    str(req_id), None)
+                if not snapshots:
+                    continue
+                for state, block_id, saved in snapshots:
+                    state[block_id].copy_(saved)
+                if corrected_counts is accepted_token_counts:
+                    corrected_counts = accepted_token_counts.clone()
+                # One is the neutral accepted count for Mamba/GDN aligned
+                # postprocess. Zero would leave a negative copy bias while the
+                # scheduler has already decided the row produced no visible
+                # tokens.
+                corrected_counts[i] = 1
+            return corrected_counts
+        except Exception:
+            logger.exception(
+                "Failed to restore draft full-reject GDN/Mamba state")
+            return accepted_token_counts
+        finally:
+            for req_id in scheduler_output.scheduled_spec_decode_tokens:
+                self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
 
     def _update_states_after_model_execute(
         self,
@@ -2641,16 +3278,264 @@ class GPUModelRunner(
         num_reqs = output_token_ids.size(0)
         accepted_token_counts = (output_token_ids != -1).sum(dim=1)
         scheduled_spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
+        accepted_token_counts, draft_partial_restore_req_ids = (
+            self._xpu_restore_mamba_running_states_for_draft_partial_reject(
+                scheduler_output,
+                output_token_ids,
+                accepted_token_counts,
+                num_reqs,
+            )
+        )
+        self._xpu_restore_mamba_running_states_for_replay(
+            scheduler_output,
+            xpu_suppressed_replacement_mask,
+            num_reqs,
+        )
+        accepted_token_counts, draft_full_accept_restore_req_ids = (
+            self._xpu_restore_mamba_running_states_for_draft_full_accept(
+                scheduler_output,
+                output_token_ids,
+                accepted_token_counts,
+                num_reqs,
+            )
+        )
+        accepted_token_counts = (
+            self._xpu_restore_mamba_running_states_for_draft_full_reject(
+                scheduler_output,
+                accepted_token_counts,
+                num_reqs,
+            )
+        )
+        draft_only_full_accept_placeholder = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        draft_only_full_accept_gdn_visible_count = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_GDN_VISIBLE_COUNT",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        if (
+            draft_only_full_accept_placeholder
+            and scheduled_spec_decode_tokens
+            and not draft_full_accept_restore_req_ids
+        ):
+            corrected_counts = accepted_token_counts.clone()
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if req_id is None:
+                    continue
+                if str(req_id) in draft_partial_restore_req_ids:
+                    continue
+                scheduled_spec_ids = scheduled_spec_decode_tokens.get(req_id)
+                if not scheduled_spec_ids or len(scheduled_spec_ids) <= 1:
+                    continue
+                num_scheduled_spec_ids = len(scheduled_spec_ids)
+                accepted_count = int(corrected_counts[i].item())
+                if accepted_count <= 0 or accepted_count > num_scheduled_spec_ids:
+                    continue
+                full_expected = torch.tensor(
+                    scheduled_spec_ids,
+                    dtype=output_token_ids.dtype,
+                    device=output_token_ids.device,
+                )
+                accepted_row = output_token_ids[i, :accepted_count]
+                direct_accept = torch.equal(
+                    accepted_row,
+                    full_expected[:accepted_count],
+                )
+                shifted_accept = (
+                    accepted_count < num_scheduled_spec_ids
+                    and torch.equal(
+                        accepted_row,
+                        full_expected[1:1 + accepted_count])
+                )
+                if direct_accept or shifted_accept:
+                    visible_accepted = (
+                        accepted_count + 1
+                        if shifted_accept
+                        else accepted_count
+                    )
+                    # Draft-only placeholder rows can sample the scheduled
+                    # draft group directly or, after a lookahead placeholder,
+                    # a shifted accepted suffix. In the shifted case the
+                    # scheduler-visible output includes the held lookahead
+                    # token, so account for it before promoting GDN state.
+                    #
+                    # postprocess_mamba converts sampler accepted counts to a
+                    # running-state boundary with `accepted - 1`. Draft-only
+                    # mode emits only the accepted drafts. The historical
+                    # placeholder path fed visible+1 to account for the extra
+                    # verifier input row. On Qwen3.6 GDN full-accept rows that
+                    # can promote one state slot too far; the visible-count
+                    # mode keeps scheduler placeholder accounting while asking
+                    # postprocess_mamba to promote the last visible draft
+                    # boundary.
+                    corrected_counts[i] = (
+                        visible_accepted
+                        if draft_only_full_accept_gdn_visible_count
+                        else min(
+                            num_scheduled_spec_ids + 1,
+                            visible_accepted + 1,
+                        )
+                    )
+                    if self._xpu_cow_worker_trace_enabled():
+                        visible_slot_index = min(
+                            visible_accepted - 1,
+                            len(scheduled_spec_ids),
+                        )
+                        plus_one_slot_index = min(
+                            visible_accepted,
+                            len(scheduled_spec_ids),
+                        )
+                        self._trace_xpu_cow_worker_event(
+                            stage="mamba_draft_full_accept_placeholder_count",
+                            scheduler_output=scheduler_output,
+                            req_id=str(req_id),
+                            req_state=self.requests.get(req_id),
+                            req_index=i,
+                            extra={
+                                "accepted_count": int(accepted_count),
+                                "visible_accepted": int(visible_accepted),
+                                "corrected_count": int(
+                                    corrected_counts[i].item()),
+                                "gdn_visible_count": bool(
+                                    draft_only_full_accept_gdn_visible_count),
+                                "direct_accept": bool(direct_accept),
+                                "shifted_accept": bool(shifted_accept),
+                                "scheduled_spec_ids":
+                                list(scheduled_spec_ids),
+                                "running_block_snapshots":
+                                self._xpu_mamba_block_snapshot_records(
+                                    str(req_id), 0, limit=8),
+                                "visible_slot_index": int(
+                                    visible_slot_index),
+                                "visible_slot_snapshots":
+                                self._xpu_mamba_block_snapshot_records(
+                                    str(req_id),
+                                    visible_slot_index,
+                                    limit=8),
+                                "plus_one_slot_index": int(
+                                    plus_one_slot_index),
+                                "plus_one_slot_snapshots":
+                                self._xpu_mamba_block_snapshot_records(
+                                    str(req_id),
+                                    plus_one_slot_index,
+                                    limit=8),
+                            },
+                        )
+            accepted_token_counts = corrected_counts
+        replay_suppressed_replacement_accepted = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        if (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", ""
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_NO_PREEMPT_SUPPRESSED_REPLACEMENT", ""
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and xpu_suppressed_replacement_mask is not None
+            and scheduled_spec_decode_tokens
+        ):
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if (
+                    req_id is not None
+                    and scheduled_spec_decode_tokens.get(req_id)
+                    and _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
+                ):
+                    self.xpu_spec_decode_eager_replacement_recovery_req_ids.add(
+                        str(req_id)
+                    )
+                    if (
+                        replay_suppressed_replacement_accepted
+                        and os.environ.get(
+                            "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
+                            "",
+                        ).strip().lower()
+                        in ("1", "true", "yes", "on")
+                    ):
+                        # The scheduler will replay the accepted prefix plus
+                        # the suppressed replacement as single-token decode
+                        # steps. Keep every one of those recovery steps eager:
+                        # mixing the first eager recovery token with compiled
+                        # follow-up decode can leave GDN recurrent state
+                        # inconsistent with no-spec sequential replay.
+                        try:
+                            remaining = int(accepted_token_counts[i].item())
+                        except Exception:
+                            remaining = 1
+                        self.xpu_spec_decode_eager_replacement_recovery_remaining[
+                            str(req_id)
+                        ] = max(1, remaining)
+        if (
+            replay_suppressed_replacement_accepted
+            and xpu_suppressed_replacement_mask is not None
+            and scheduled_spec_decode_tokens
+        ):
+            corrected_counts = accepted_token_counts.clone()
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if (
+                    req_id is not None
+                    and scheduled_spec_decode_tokens.get(req_id)
+                    and _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
+                ):
+                    # The scheduler discards this packed verifier row and
+                    # replays all visible positions normally. Keep the
+                    # current running state as-is. For aligned Mamba/GDN
+                    # state copies, 1 is the neutral accepted count
+                    # (accept_token_bias=0); 0 would create a negative copy
+                    # bias and can poison the replayed recovery state.
+                    corrected_counts[i] = 1
+            accepted_token_counts = corrected_counts
+        xpu_legacy_accepted_draft_only = (
+            os.environ.get(
+                "VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY_LEGACY_SUBTRACT", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
         if os.environ.get("VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY") in (
             "1",
             "true",
             "TRUE",
+        ) and os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+            "on",
         ):
-            # For hybrid/Mamba state copy, speculative rows must commit only
-            # accepted draft tokens. The verifier's output row includes the
-            # replacement/bonus sample, which is not an input token whose
-            # recurrent state should be committed here.
-            if scheduled_spec_decode_tokens:
+            # Historical diagnostic only.  Do not subtract the verifier bonus
+            # here for Mamba/GDN state accounting: postprocess_mamba already
+            # subtracts one when it converts the verifier row into a running
+            # state boundary. Subtracting here commits zero tokens for a k=1
+            # full-accept row and leaves recurrent state one token stale.
+            if not xpu_legacy_accepted_draft_only:
+                logger.warning_once(
+                    "Ignoring VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY; set "
+                    "VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY_LEGACY_SUBTRACT=1 "
+                    "only to reproduce rejected historical diagnostics.")
+            elif scheduled_spec_decode_tokens:
                 corrected_counts = accepted_token_counts.clone()
                 for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                     if scheduled_spec_decode_tokens.get(req_id):
@@ -2659,10 +3544,11 @@ class GPUModelRunner(
                             or _xpu_mask_row_true(
                                 xpu_suppressed_replacement_mask, i)
                         )
-                        if not suppressed_target_owned:
-                            corrected_counts[i] = torch.clamp(
-                                corrected_counts[i] - 1, min=0
-                            )
+                        if suppressed_target_owned:
+                            continue
+                        corrected_counts[i] = torch.clamp(
+                            corrected_counts[i] - 1, min=0
+                        )
                 accepted_token_counts = corrected_counts
         self.num_accepted_tokens.gpu[:num_reqs] = accepted_token_counts
 
@@ -2671,6 +3557,71 @@ class GPUModelRunner(
                 self.num_accepted_tokens.gpu[:num_reqs].cpu().numpy()
             ):
                 self.input_batch.num_accepted_tokens_cpu[i] = num_tokens
+            skip_mamba_postprocess_req_ids: set[str] | None = None
+            if draft_partial_restore_req_ids:
+                skip_mamba_postprocess_req_ids = set(
+                    draft_partial_restore_req_ids)
+                self._trace_xpu_cow_worker_event(
+                    stage="mamba_postprocess_skip_draft_partial_restore",
+                    scheduler_output=scheduler_output,
+                    extra={
+                        "num_reqs": int(num_reqs),
+                        "skip_req_ids": sorted(skip_mamba_postprocess_req_ids),
+                    },
+                )
+            if draft_full_accept_restore_req_ids:
+                if skip_mamba_postprocess_req_ids is None:
+                    skip_mamba_postprocess_req_ids = set()
+                skip_mamba_postprocess_req_ids.update(
+                    draft_full_accept_restore_req_ids)
+                self._trace_xpu_cow_worker_event(
+                    stage="mamba_postprocess_skip_draft_full_accept_restore",
+                    scheduler_output=scheduler_output,
+                    extra={
+                        "num_reqs": int(num_reqs),
+                        "skip_req_ids": sorted(
+                            draft_full_accept_restore_req_ids),
+                    },
+                )
+            if (
+                os.environ.get(
+                    "VLLM_XPU_SPEC_DECODE_SKIP_REPLAYED_MAMBA_POSTPROCESS",
+                    "",
+                )
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+                and replay_suppressed_replacement_accepted
+                and xpu_suppressed_replacement_mask is not None
+                and scheduled_spec_decode_tokens
+            ):
+                if skip_mamba_postprocess_req_ids is None:
+                    skip_mamba_postprocess_req_ids = set()
+                for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                    if (
+                        req_id is not None
+                        and scheduled_spec_decode_tokens.get(req_id)
+                        and _xpu_mask_row_true(
+                            xpu_suppressed_replacement_mask, i)
+                    ):
+                        skip_mamba_postprocess_req_ids.add(str(req_id))
+            replay_row_after_token_ids = (
+                self._xpu_spec_decode_replay_row_after_token_ids())
+            if replay_row_after_token_ids and scheduled_spec_decode_tokens:
+                if skip_mamba_postprocess_req_ids is None:
+                    skip_mamba_postprocess_req_ids = set()
+                for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                    if (
+                        req_id is None
+                        or not scheduled_spec_decode_tokens.get(req_id)
+                    ):
+                        continue
+                    row_tokens = output_token_ids[i]
+                    valid = row_tokens[row_tokens != PLACEHOLDER_TOKEN_ID]
+                    if self._xpu_token_row_intersects(
+                            valid.detach().to("cpu").tolist(),
+                            replay_row_after_token_ids):
+                        skip_mamba_postprocess_req_ids.add(str(req_id))
             mamba_utils.postprocess_mamba(
                 scheduler_output,
                 self.kv_cache_config,
@@ -2680,8 +3631,16 @@ class GPUModelRunner(
                 self.compilation_config.static_forward_context,
                 self.model.get_mamba_state_copy_func(),
                 self._get_mamba_copy_bufs(),
+                skip_req_ids=skip_mamba_postprocess_req_ids,
             )
         else:
+            xpu_non_align_spec_postprocess = (
+                os.environ.get(
+                    "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_ACCEPTED_STATE", "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
             xpu_skip_nonspec_accepted_d2h = (
                 os.environ.get(
                     "VLLM_XPU_SPEC_DECODE_SKIP_ACCEPTED_D2H_NONSPEC", ""
@@ -2697,6 +3656,27 @@ class GPUModelRunner(
                 # row into this non-spec row with stale device-side state.
                 self.num_accepted_tokens.gpu[:num_reqs].fill_(1)
                 self.input_batch.num_accepted_tokens_cpu[:num_reqs] = 1
+            elif (
+                xpu_non_align_spec_postprocess
+                and scheduled_spec_decode_tokens
+                and self.cache_config.mamba_cache_mode != "align"
+            ):
+                self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
+                    self.num_accepted_tokens.gpu[:num_reqs], non_blocking=True
+                )
+                # This diagnostic postprocess reads accepted counts on CPU
+                # before the next scheduling pass. Keep the known-good default
+                # D2H path, then wait before inspecting the CPU tensor.
+                torch.xpu.synchronize()
+                mamba_utils.postprocess_mamba_non_align_spec(
+                    scheduler_output,
+                    self.kv_cache_config,
+                    self.input_batch,
+                    self.requests,
+                    self.compilation_config.static_forward_context,
+                    self.model.get_mamba_state_copy_func(),
+                    self._get_mamba_copy_bufs(),
+                )
             else:
                 self.input_batch.num_accepted_tokens_cpu_tensor[:num_reqs].copy_(
                     self.num_accepted_tokens.gpu[:num_reqs], non_blocking=True
@@ -2728,8 +3708,27 @@ class GPUModelRunner(
             .lower()
             in ("1", "true", "yes", "on")
         )
+        replay_suppressed_replacement_accepted = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        draft_only_filter_rejected = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FILTER_REJECTED_NEXT_INPUT",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
         if (
             not legacy_filter_enabled
+            and not draft_only_filter_rejected
             and xpu_suppressed_bonus_mask is None
             and xpu_suppressed_replacement_mask is None
         ):
@@ -2759,6 +3758,60 @@ class GPUModelRunner(
             if num_draft_tokens >= sampled_token_ids.shape[1]:
                 continue
             row_ids = sampled_token_ids[row]
+            if draft_only_filter_rejected:
+                if filtered is None:
+                    filtered = sampled_token_ids.clone()
+                draft_tensor = torch.tensor(
+                    draft_ids,
+                    dtype=row_ids.dtype,
+                    device=row_ids.device,
+                )
+                candidate_ids = row_ids[:num_draft_tokens]
+                valid = (
+                    (candidate_ids != PLACEHOLDER_TOKEN_ID)
+                    & (candidate_ids < vocab_size)
+                )
+                if num_draft_tokens > 1:
+                    shifted_len = num_draft_tokens - 1
+                    shifted_candidates = candidate_ids[:shifted_len]
+                    shifted_valid = valid[:shifted_len]
+                    shifted_matches = (
+                        shifted_valid
+                        & (shifted_candidates == draft_tensor[1:])
+                    )
+                    shifted_reject = torch.nonzero(
+                        ~shifted_matches,
+                        as_tuple=False,
+                    ).flatten()
+                    shifted_accepted_count = (
+                        int(shifted_reject[0].item())
+                        if shifted_reject.numel()
+                        else shifted_len
+                    )
+                    if shifted_accepted_count > 0:
+                        # Draft-only full-accept placeholder rows sample the
+                        # shifted suffix [draft2..].  Preserve any accepted
+                        # shifted prefix for state accounting; the scheduler
+                        # and worker cache prepend the held lookahead draft1.
+                        # Treating draft1 as a rejection at offset zero leaves
+                        # GDN postprocess with zero accepted tokens and stalls
+                        # no-preempt recovery.
+                        filtered[row, shifted_accepted_count:] = (
+                            PLACEHOLDER_TOKEN_ID
+                        )
+                        continue
+                matches = valid & (candidate_ids == draft_tensor)
+                first_reject = torch.nonzero(
+                    ~matches,
+                    as_tuple=False,
+                ).flatten()
+                accepted_count = (
+                    int(first_reject[0].item())
+                    if first_reject.numel()
+                    else num_draft_tokens
+                )
+                filtered[row, accepted_count:] = PLACEHOLDER_TOKEN_ID
+                continue
             if suppress_replacement:
                 if filtered is None:
                     filtered = sampled_token_ids.clone()
@@ -2768,7 +3821,10 @@ class GPUModelRunner(
                 )
                 valid_indices = torch.nonzero(valid, as_tuple=False).flatten()
                 if valid_indices.numel():
-                    filtered[row, valid_indices[-1]] = PLACEHOLDER_TOKEN_ID
+                    if replay_suppressed_replacement_accepted:
+                        filtered[row, valid_indices] = PLACEHOLDER_TOKEN_ID
+                    else:
+                        filtered[row, valid_indices[-1]] = PLACEHOLDER_TOKEN_ID
                 continue
             accepted = row_ids[:num_draft_tokens]
             bonus = row_ids[num_draft_tokens]
@@ -2783,6 +3839,75 @@ class GPUModelRunner(
                 filtered[row, num_draft_tokens] = PLACEHOLDER_TOKEN_ID
 
         return sampled_token_ids if filtered is None else filtered
+
+    def _xpu_clear_placeholder_only_replacement_suppression(
+        self,
+        sampler_output: SamplerOutput,
+        scheduler_output: "SchedulerOutput",
+    ) -> None:
+        """Ignore replacement suppression for placeholder-only spec rows.
+
+        DFlash schedules placeholder speculative IDs while the draft model owns
+        the actual token proposal internally. Treating those rows as ordinary
+        draft-token rows makes the XPU replacement-suppression recovery path
+        discard the target-owned next token repeatedly, which can replay an
+        already visible prefix. Keep suppression enabled for rows with concrete
+        draft IDs.
+        """
+        mask = sampler_output.xpu_suppressed_replacement_mask
+        if mask is None or not scheduler_output.scheduled_spec_decode_tokens:
+            return
+        if mask.ndim == 0:
+            return
+
+        rows_to_clear: list[int] = []
+        rows = min(int(mask.numel()), len(self.input_batch.req_ids))
+        for row in range(rows):
+            req_id = self.input_batch.req_ids[row]
+            spec_ids = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            if not spec_ids:
+                continue
+            if all(int(tok) == int(PLACEHOLDER_TOKEN_ID) for tok in spec_ids):
+                rows_to_clear.append(row)
+
+        if not rows_to_clear:
+            return
+
+        filtered = mask.clone()
+        row_index = torch.tensor(
+            rows_to_clear, dtype=torch.long, device=filtered.device)
+        filtered[row_index] = False
+        sampler_output.xpu_suppressed_replacement_mask = filtered
+
+    @staticmethod
+    def _xpu_spec_decode_replay_row_after_token_ids() -> set[int]:
+        token_ids: set[int] = set()
+        for token_id in (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_REPLAY_ROW_AFTER_TOKEN_IDS", "")
+            .replace(";", ",")
+            .split(",")
+        ):
+            token_id = token_id.strip()
+            if not token_id:
+                continue
+            try:
+                token_ids.add(int(token_id))
+            except ValueError:
+                continue
+        return token_ids
+
+    @staticmethod
+    def _xpu_token_row_intersects(
+        token_ids: Iterable[int],
+        targets: set[int],
+    ) -> bool:
+        if not targets:
+            return False
+        try:
+            return any(int(token_id) in targets for token_id in token_ids)
+        except Exception:
+            return False
 
     def _update_streaming_request(
         self, req_id: str, new_req_data: NewRequestData
@@ -3419,6 +4544,15 @@ class GPUModelRunner(
             logits_indices = query_start_loc[1:] - 1
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
+            # Hybrid/GDN metadata builders are still given speculative
+            # bookkeeping when speculative decoding is configured so they can
+            # promote accepted state after a fully accepted draft. Clear the
+            # per-row draft lengths on non-spec steps; otherwise stale draft
+            # counts from the previous step can make a normal decode row enter
+            # the serial speculative GDN path.
+            self.num_decode_draft_tokens.np[:num_reqs].fill(-1)
+            self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
+            self.num_decode_draft_tokens.copy_to_gpu()
         else:
             # Get the number of draft tokens for each request.
             # Iterate over the dictionary rather than all requests since not all
@@ -3848,6 +4982,14 @@ class GPUModelRunner(
             if tensor is None:
                 return None
             try:
+                try:
+                    limit = int(os.environ.get(
+                        "VLLM_XPU_MODEL_INPUT_TRACE_TENSOR_LIMIT",
+                        str(limit),
+                    ) or limit)
+                except ValueError:
+                    pass
+                limit = max(0, limit)
                 detached = tensor.detach()
                 flat = detached.reshape(-1)
                 return {
@@ -3855,6 +4997,7 @@ class GPUModelRunner(
                     "dtype": str(detached.dtype),
                     "device": str(detached.device),
                     "head": flat[:limit].to("cpu").tolist(),
+                    "tail": flat[-limit:].to("cpu").tolist() if limit else [],
                 }
             except Exception as exc:
                 return {"error": repr(exc)}
@@ -4759,6 +5902,198 @@ class GPUModelRunner(
         except Exception:
             logger.exception("Failed to write XPU replay microscope trace")
 
+    def _xpu_eagle_data_dump_hidden_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
+        dtype_name = self.xpu_eagle_data_dump_dtype
+        if dtype_name in ("", "native"):
+            return tensor
+        if dtype_name in ("bf16", "bfloat16"):
+            return tensor.to(torch.bfloat16)
+        if dtype_name in ("fp16", "float16", "half"):
+            return tensor.to(torch.float16)
+        if dtype_name in ("fp32", "float32"):
+            return tensor.to(torch.float32)
+        if not self.xpu_eagle_data_dump_error_logged:
+            logger.warning(
+                "Unknown VLLM_XPU_EAGLE_DATA_DUMP_DTYPE=%r; using native dtype",
+                self.xpu_eagle_data_dump_dtype,
+            )
+            self.xpu_eagle_data_dump_error_logged = True
+        return tensor
+
+    def _dump_xpu_eagle_training_step(
+        self,
+        *,
+        sample_hidden_states: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor | None,
+        logits_indices: torch.Tensor | None,
+        valid_sampled_token_ids: list[list[int]],
+        req_ids_output_copy: list[str],
+        req_id_to_index_output_copy: dict[str, int],
+        scheduler_output: "SchedulerOutput",
+    ) -> None:
+        dump_dir = self.xpu_eagle_data_dump_dir
+        if not dump_dir or sample_hidden_states is None:
+            return
+        if self.tp_rank != self.xpu_eagle_data_dump_rank:
+            return
+        try:
+            if not get_pp_group().is_last_rank:
+                return
+        except Exception:
+            pass
+        if (
+            self.xpu_eagle_data_dump_max_steps > 0
+            and self.xpu_eagle_data_dump_step
+            >= self.xpu_eagle_data_dump_max_steps
+        ):
+            return
+        if not torch.is_tensor(sample_hidden_states):
+            return
+
+        try:
+            rows = min(
+                int(sample_hidden_states.shape[0]),
+                len(req_ids_output_copy),
+                len(valid_sampled_token_ids),
+            )
+            if rows <= 0:
+                return
+
+            current_token_ids_cpu: torch.Tensor | None = None
+            current_positions_cpu: torch.Tensor | None = None
+            if (
+                input_ids is not None
+                and logits_indices is not None
+                and torch.is_tensor(input_ids)
+                and torch.is_tensor(logits_indices)
+            ):
+                gather_indices = logits_indices
+                if gather_indices.device != input_ids.device:
+                    gather_indices = gather_indices.to(input_ids.device)
+                gather_indices = gather_indices.to(torch.long)
+                current_token_ids_cpu = input_ids.index_select(
+                    0, gather_indices
+                ).detach().to("cpu")
+                if positions is not None and torch.is_tensor(positions):
+                    position_source = positions
+                    if position_source.dim() > 1:
+                        position_source = position_source[0]
+                    if gather_indices.device != position_source.device:
+                        gather_indices_for_pos = gather_indices.to(
+                            position_source.device)
+                    else:
+                        gather_indices_for_pos = gather_indices
+                    current_positions_cpu = position_source.index_select(
+                        0, gather_indices_for_pos
+                    ).detach().to("cpu")
+
+            selected_rows: list[int] = []
+            selected_req_ids: list[str] = []
+            selected_current_token_ids: list[int] = []
+            selected_positions: list[int] = []
+            selected_sampled_token_ids: list[int] = []
+            selected_num_prompt_tokens: list[int | None] = []
+            selected_num_tokens_no_spec: list[int | None] = []
+            selected_num_computed_tokens: list[int | None] = []
+            selected_num_scheduled_tokens: list[int | None] = []
+
+            for row in range(rows):
+                sampled_ids = valid_sampled_token_ids[row]
+                if not sampled_ids:
+                    continue
+                if self.xpu_eagle_data_dump_single_token_only and len(sampled_ids) != 1:
+                    continue
+                req_id = req_ids_output_copy[row]
+                req_index = req_id_to_index_output_copy.get(req_id, row)
+                if current_token_ids_cpu is not None and row < int(
+                    current_token_ids_cpu.shape[0]
+                ):
+                    current_token_id = int(current_token_ids_cpu[row].item())
+                else:
+                    current_token_id = -1
+                if current_positions_cpu is not None and row < int(
+                    current_positions_cpu.shape[0]
+                ):
+                    current_position = int(current_positions_cpu[row].item())
+                else:
+                    current_position = -1
+
+                selected_rows.append(row)
+                selected_req_ids.append(req_id)
+                selected_current_token_ids.append(current_token_id)
+                selected_positions.append(current_position)
+                selected_sampled_token_ids.append(int(sampled_ids[0]))
+
+                def safe_index(values: Any, idx: int) -> int | None:
+                    try:
+                        if idx < 0 or idx >= len(values):
+                            return None
+                        return int(values[idx])
+                    except Exception:
+                        return None
+
+                selected_num_prompt_tokens.append(
+                    safe_index(self.input_batch.num_prompt_tokens, req_index)
+                )
+                selected_num_tokens_no_spec.append(
+                    safe_index(self.input_batch.num_tokens_no_spec, req_index)
+                )
+                selected_num_computed_tokens.append(
+                    safe_index(self.input_batch.num_computed_tokens_cpu, req_index)
+                )
+                try:
+                    scheduled = scheduler_output.num_scheduled_tokens.get(req_id)
+                    selected_num_scheduled_tokens.append(
+                        None if scheduled is None else int(scheduled)
+                    )
+                except Exception:
+                    selected_num_scheduled_tokens.append(None)
+
+            if not selected_rows:
+                return
+
+            row_tensor = torch.tensor(
+                selected_rows, dtype=torch.long, device=sample_hidden_states.device
+            )
+            hidden_cpu = self._xpu_eagle_data_dump_hidden_dtype(
+                sample_hidden_states.index_select(0, row_tensor).detach()
+            ).to("cpu")
+
+            os.makedirs(dump_dir, exist_ok=True)
+            step = self.xpu_eagle_data_dump_step
+            self.xpu_eagle_data_dump_step += 1
+            output_path = os.path.join(
+                dump_dir,
+                f"step-{os.getpid()}-{int(self.tp_rank)}-{step:08d}.pt",
+            )
+            torch.save(
+                {
+                    "format": "qwen36_eagle_hidden_step_v1",
+                    "ts_ns": time.time_ns(),
+                    "pid": os.getpid(),
+                    "tp_rank": int(self.tp_rank),
+                    "dcp_rank": int(self.dcp_rank),
+                    "device": str(self.device),
+                    "step": int(step),
+                    "req_ids": selected_req_ids,
+                    "current_token_ids": selected_current_token_ids,
+                    "positions": selected_positions,
+                    "sampled_token_ids": selected_sampled_token_ids,
+                    "num_prompt_tokens": selected_num_prompt_tokens,
+                    "num_tokens_no_spec": selected_num_tokens_no_spec,
+                    "num_computed_tokens": selected_num_computed_tokens,
+                    "num_scheduled_tokens": selected_num_scheduled_tokens,
+                    "hidden_states": hidden_cpu,
+                    "hidden_dtype": str(hidden_cpu.dtype),
+                },
+                output_path,
+            )
+        except Exception:
+            if not self.xpu_eagle_data_dump_error_logged:
+                logger.exception("Failed to dump XPU EAGLE training data")
+                self.xpu_eagle_data_dump_error_logged = True
+
     def _build_attention_metadata(
         self,
         num_tokens: int,
@@ -4912,7 +6247,7 @@ class GPUModelRunner(
             )
 
             extra_attn_metadata_args = {}
-            if use_spec_decode and isinstance(
+            if (self.speculative_config is not None) and isinstance(
                 builder, (Mamba2AttentionMetadataBuilder, GDNAttentionMetadataBuilder)
             ):
                 assert ubid is None, "UBatching not supported with GDN yet"
@@ -5273,9 +6608,76 @@ class GPUModelRunner(
         # target_logits_indices:    [  0,   1,   2,   5,   6,   9]
         # bonus_logits_indices:     [  3,   4,   7,   8,  10]
 
+        draft_only = (
+            os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
         # Compute the logits indices.
         # [4, 1, 3, 1, 2]
-        num_sampled_tokens = num_draft_tokens + 1
+        scheduled_sampled_tokens = num_draft_tokens + 1
+
+        if draft_only:
+            # In draft-only verifier mode the target still executes the full
+            # speculative input group, including the final draft input row so a
+            # fully accepted draft has state to promote.  The sampler only
+            # consumes the k verifier rows, never the target-owned bonus row.
+            selected_sampled_tokens = num_draft_tokens
+            cu_num_sampled_tokens = self._get_cumsum_and_arange(
+                selected_sampled_tokens,
+                self._arange_scratch,
+                cumsum_dtype=np.int32,
+            )
+            group_starts = cu_num_scheduled_tokens - scheduled_sampled_tokens
+            logits_indices = np.repeat(group_starts, selected_sampled_tokens)
+            if cu_num_sampled_tokens[-1] > 0:
+                logits_indices += self._arange_scratch[:cu_num_sampled_tokens[-1]]
+            bonus_logits_indices = np.empty((0,), dtype=np.int32)
+
+            cu_num_draft_tokens = self._get_cumsum_and_arange(
+                num_draft_tokens, self._arange_scratch, cumsum_dtype=np.int32
+            )
+            target_logits_indices = np.repeat(
+                cu_num_sampled_tokens - selected_sampled_tokens,
+                num_draft_tokens,
+            )
+            if cu_num_draft_tokens[-1] > 0:
+                target_logits_indices += self._arange_scratch[
+                    :cu_num_draft_tokens[-1]
+                ]
+
+            # The draft token verified by a target row is the next input token
+            # in the scheduled group, including the last draft token whose
+            # logits are deliberately not sampled as a bonus.
+            draft_token_indices = logits_indices + 1
+
+            cu_num_draft_tokens_t = torch.from_numpy(cu_num_draft_tokens).to(
+                self.device, non_blocking=True
+            )
+            cu_num_sampled_tokens_t = torch.from_numpy(
+                cu_num_sampled_tokens).to(self.device, non_blocking=True)
+            logits_indices_t = torch.from_numpy(logits_indices).to(
+                self.device, non_blocking=True
+            )
+            target_logits_indices_t = torch.from_numpy(
+                target_logits_indices).to(self.device, non_blocking=True)
+            bonus_logits_indices_t = torch.from_numpy(
+                bonus_logits_indices).to(self.device, non_blocking=True)
+            draft_token_ids = self.input_ids.gpu[draft_token_indices]
+
+            return SpecDecodeMetadata(
+                draft_token_ids=draft_token_ids,
+                num_draft_tokens=num_draft_tokens.tolist(),
+                cu_num_draft_tokens=cu_num_draft_tokens_t,
+                cu_num_sampled_tokens=cu_num_sampled_tokens_t,
+                target_logits_indices=target_logits_indices_t,
+                bonus_logits_indices=bonus_logits_indices_t,
+                logits_indices=logits_indices_t,
+            )
+
+        num_sampled_tokens = scheduled_sampled_tokens
 
         # Step 1.
         # cu_num_sampled_tokens: [4, 5, 8, 9, 11]
@@ -6239,21 +7641,51 @@ class GPUModelRunner(
             max_gen_len = sampled_token_ids.shape[-1]
             if max_gen_len == 1:
                 # No spec decode tokens.
-                valid_sampled_token_ids = self._to_list(sampled_token_ids)
+                with timed_region("gpu_model_runner.bookkeeping_to_list"):
+                    valid_sampled_token_ids = self._to_list(sampled_token_ids)
                 # Mask out the sampled tokens that should not be sampled.
-                for i in discard_sampled_tokens_req_indices:
-                    valid_sampled_token_ids[int(i)].clear()
+                with timed_region("gpu_model_runner.bookkeeping_invalid_clear"):
+                    for i in discard_sampled_tokens_req_indices:
+                        valid_sampled_token_ids[int(i)].clear()
 
                 if logprobs_tensors is not None:
-                    logprobs_lists = logprobs_tensors.tolists()
+                    with timed_region("gpu_model_runner.bookkeeping_logprobs_tolist"):
+                        logprobs_lists = logprobs_tensors.tolists()
             else:
                 # Includes spec decode tokens.
-                valid_sampled_token_ids, logprobs_lists = RejectionSampler.parse_output(
-                    sampled_token_ids,
-                    self.input_batch.vocab_size,
-                    discard_sampled_tokens_req_indices,
-                    logprobs_tensors=logprobs_tensors,
+                sampled_token_ids_for_parse = sampled_token_ids
+                scheduled_spec_tokens = (
+                    scheduler_output.scheduled_spec_decode_tokens
                 )
+                # A padded/spec-width sampler row can exist even when a
+                # particular request did not schedule draft tokens this step.
+                # In that case only the first column is a real normal-decode
+                # sample; later columns are stale verifier slots and must not
+                # be committed to the request output/cache.
+                rows_without_spec = [
+                    i for i, req_id in enumerate(
+                        req_ids_output_copy[:num_sampled_tokens])
+                    if not scheduled_spec_tokens.get(req_id)
+                ]
+                if rows_without_spec:
+                    sampled_token_ids_for_parse = sampled_token_ids.clone()
+                    row_indices = torch.tensor(
+                        rows_without_spec,
+                        dtype=torch.long,
+                        device=sampled_token_ids_for_parse.device,
+                    )
+                    sampled_token_ids_for_parse[
+                        row_indices, 1:] = PLACEHOLDER_TOKEN_ID
+
+                with timed_region("gpu_model_runner.bookkeeping_rejection_parse"):
+                    valid_sampled_token_ids, logprobs_lists = (
+                        RejectionSampler.parse_output(
+                            sampled_token_ids_for_parse,
+                            self.input_batch.vocab_size,
+                            discard_sampled_tokens_req_indices,
+                            logprobs_tensors=logprobs_tensors,
+                        )
+                    )
         else:
             valid_sampled_token_ids = []
             invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
@@ -6263,7 +7695,13 @@ class GPUModelRunner(
             # These will be copied into input_ids in the next step
             # when preparing inputs.
             # With spec decoding, this is done in propose_draft_token_ids().
-            if self.input_batch.prev_sampled_token_ids is None:
+            if (
+                self.input_batch.prev_sampled_token_ids is None
+                or os.environ.get(
+                    "VLLM_XPU_ASYNC_REFRESH_PREV_SAMPLED_TOKEN_IDS", "0"
+                )
+                == "1"
+            ):
                 assert sampled_token_ids.shape[-1] == 1
                 self.input_batch.prev_sampled_token_ids = sampled_token_ids
             self.input_batch.prev_req_id_to_index = {
@@ -6299,12 +7737,48 @@ class GPUModelRunner(
             .lower()
             in ("1", "true", "yes", "on")
         )
+        xpu_no_preempt_suppressed_replacement = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_NO_PREEMPT_SUPPRESSED_REPLACEMENT", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        xpu_replay_suppressed_replacement_accepted = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
         xpu_recompute_verifier_row = (
             os.environ.get("VLLM_XPU_SPEC_DECODE_RECOMPUTE_VERIFIER_ROW", "")
             .strip()
             .lower()
             in ("1", "true", "yes", "on")
         )
+        xpu_draft_only_full_accept_placeholder = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        xpu_restore_draft_full_accept_gdn_state = (
+            os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
+                "",
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        xpu_replay_row_after_token_ids = (
+            self._xpu_spec_decode_replay_row_after_token_ids())
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         trace_cow_worker = self._xpu_cow_worker_trace_enabled()
         for req_idx in range(num_sampled_tokens):
@@ -6319,12 +7793,96 @@ class GPUModelRunner(
             req_id = req_ids[req_idx]
             sampled_ids_for_cache = sampled_ids
             scheduled_spec_ids = scheduled_spec_tokens.get(req_id, ())
+            if (
+                scheduled_spec_ids
+                and sampled_ids
+                and self._xpu_token_row_intersects(
+                    sampled_ids, xpu_replay_row_after_token_ids)
+            ):
+                # The scheduler will discard and replay this packed row. Keep
+                # the worker-local token cache at the canonical visible prefix.
+                sampled_ids_for_cache = []
+                if trace_cow_worker:
+                    self._trace_xpu_cow_worker_event(
+                        stage="after_sampled_cache_replay_row_skip",
+                        scheduler_output=scheduler_output,
+                        req_id=req_id,
+                        req_state=self.requests.get(req_id),
+                        req_index=req_idx,
+                        extra={
+                            "scheduled_spec_token_ids":
+                            list(scheduled_spec_ids),
+                            "sampled_token_ids": list(sampled_ids),
+                            "replay_row_after_token_ids":
+                            sorted(xpu_replay_row_after_token_ids),
+                        },
+                    )
+                continue
             suppress_bonus_for_cache = _xpu_mask_row_true(
                 sampler_output.xpu_suppressed_bonus_mask, req_idx)
             suppress_replacement_for_cache = _xpu_mask_row_true(
                 sampler_output.xpu_suppressed_replacement_mask, req_idx)
+            if (
+                xpu_restore_draft_full_accept_gdn_state
+                and scheduled_spec_ids
+                and sampled_ids
+            ):
+                direct_full_accept = sampled_ids == list(scheduled_spec_ids)
+                shifted_full_accept = (
+                    len(scheduled_spec_ids) > 1
+                    and sampled_ids == list(
+                        scheduled_spec_ids[1:1 + len(sampled_ids)])
+                    and len(sampled_ids) == len(scheduled_spec_ids) - 1
+                )
+                if direct_full_accept or shifted_full_accept:
+                    # The scheduler rolls this row back and replays the visible
+                    # accepted tokens normally. Do not advance worker-local token
+                    # caches with the speculative row, or the replay starts from
+                    # a different prefix than the scheduler request state.
+                    sampled_ids_for_cache = []
+                    if trace_cow_worker:
+                        self._trace_xpu_cow_worker_event(
+                            stage="after_sampled_cache_full_accept_restore_skip",
+                            scheduler_output=scheduler_output,
+                            req_id=req_id,
+                            req_state=self.requests.get(req_id),
+                            req_index=req_idx,
+                            extra={
+                                "scheduled_spec_token_ids":
+                                list(scheduled_spec_ids),
+                                "sampled_token_ids": list(sampled_ids),
+                                "direct_full_accept": bool(
+                                    direct_full_accept),
+                                "shifted_full_accept": bool(
+                                    shifted_full_accept),
+                            },
+                        )
+                    continue
+            if (
+                xpu_draft_only_full_accept_placeholder
+                and scheduled_spec_ids
+                and 0 < len(sampled_ids) < len(scheduled_spec_ids)
+                and sampled_ids == list(scheduled_spec_ids[1:1 + len(sampled_ids)])
+            ):
+                # Keep worker-side request context aligned with the scheduler:
+                # the scheduler prepends the one-token lookahead placeholder
+                # for visible output, so the local token cache used by the next
+                # proposer or recovery prefill must receive that token too.
+                # This applies to shifted partial accepts as well as full
+                # accepts; otherwise preemption rebuilds a one-token-short
+                # prefix and computes the rejected draft from the wrong state.
+                sampled_ids_for_cache = [
+                    scheduled_spec_ids[0],
+                    *sampled_ids,
+                ]
             if suppress_replacement_for_cache and scheduled_spec_ids:
-                if xpu_recover_suppressed_replacement:
+                if (
+                    xpu_recover_suppressed_replacement
+                    and (
+                        not xpu_no_preempt_suppressed_replacement
+                        or xpu_replay_suppressed_replacement_accepted
+                    )
+                ):
                     # The scheduler's recovery path discards the whole packed
                     # row and replays it as normal decode. Do not keep accepted
                     # drafts in the worker-side request cache; doing so advances
@@ -6697,6 +8255,20 @@ class GPUModelRunner(
                     # long steady-state decode tail.
                     cudagraph_mode = CUDAGraphMode.NONE
         elif (
+            os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY",
+                           "0") == "1"
+            and uniform_decode
+            and max_num_scheduled_tokens == self.uniform_decode_query_len
+            and self.num_spec_tokens > 0
+            and cudagraph_mode == CUDAGraphMode.PIECEWISE
+        ):
+            # XPU GDN speculative verifier rows mutate recurrent state across
+            # target, draft, and bonus slots. PIECEWISE replay can make the
+            # replacement row after a draft rejection diverge from the eager
+            # verifier path. Bypass replay only for speculative verifier rows;
+            # ordinary one-token decode remains graph eligible.
+            cudagraph_mode = CUDAGraphMode.NONE
+        elif (
             os.environ.get("VLLM_XPU_DISABLE_DECODE_CUDAGRAPH_REPLAY", "0") == "1"
             and uniform_decode
             and cudagraph_mode == CUDAGraphMode.PIECEWISE
@@ -6992,6 +8564,100 @@ class GPUModelRunner(
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
+            use_spec_decode = (
+                len(scheduler_output.scheduled_spec_decode_tokens) > 0
+            )
+            force_xpu_spec_decode_eager = (
+                os.environ.get("VLLM_XPU_SPEC_DECODE_FORCE_EAGER", "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+                and use_spec_decode
+            )
+            force_xpu_replacement_recovery_eager = False
+            if (
+                os.environ.get(
+                    "VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", ""
+                )
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+                and self.xpu_spec_decode_eager_replacement_recovery_req_ids
+                and not use_spec_decode
+                and max_num_scheduled_tokens == 1
+            ):
+                active_recovery_req_ids = {
+                    str(req_id)
+                    for req_id in req_ids[:num_reqs]
+                    if req_id is not None
+                    and str(req_id)
+                    in self.xpu_spec_decode_eager_replacement_recovery_req_ids
+                }
+                if active_recovery_req_ids:
+                    force_xpu_replacement_recovery_eager = True
+                    keep_active_recovery_req_ids: set[str] = set()
+                    eager_all_recovery_steps = (
+                        os.environ.get(
+                            "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
+                            "",
+                        ).strip().lower()
+                        in ("1", "true", "yes", "on")
+                    )
+                    if eager_all_recovery_steps:
+                        for active_req_id in active_recovery_req_ids:
+                            remaining = (
+                                self
+                                .xpu_spec_decode_eager_replacement_recovery_remaining
+                                .get(active_req_id, 1)
+                            )
+                            remaining -= 1
+                            if remaining > 0:
+                                self.xpu_spec_decode_eager_replacement_recovery_remaining[
+                                    active_req_id] = remaining
+                                keep_active_recovery_req_ids.add(active_req_id)
+                            else:
+                                self.xpu_spec_decode_eager_replacement_recovery_remaining.pop(
+                                    active_req_id, None)
+                    stale_recovery_req_ids = (
+                        active_recovery_req_ids - keep_active_recovery_req_ids)
+                    self.xpu_spec_decode_eager_replacement_recovery_req_ids.difference_update(
+                        stale_recovery_req_ids
+                    )
+            force_xpu_draft_reject_recovery_eager = False
+            if (
+                os.environ.get(
+                    "VLLM_XPU_SPEC_DECODE_EAGER_DRAFT_REJECT_RECOVERY", ""
+                )
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+                and not use_spec_decode
+                and max_num_scheduled_tokens == 1
+            ):
+                for req_id in req_ids[:num_reqs]:
+                    if req_id is None:
+                        continue
+                    req_state = self.requests.get(req_id)
+                    if req_state is None:
+                        continue
+                    try:
+                        force_steps = int(
+                            getattr(req_state,
+                                    "xpu_force_single_steps_remaining", 0)
+                            or 0)
+                    except Exception:
+                        force_steps = 0
+                    if force_steps > 0 or bool(
+                            getattr(req_state, "xpu_skip_next_spec_decode",
+                                    False)):
+                        # XPU GDN draft-reject recovery recomputes the
+                        # rejected replacement as an ordinary one-token decode.
+                        # Mixing eager/raw packed verifier rows with compiled
+                        # recovery decode has produced token drift, while
+                        # global enforce-eager stays exact. Keep this bypass
+                        # scoped to the forced recovery token.
+                        force_xpu_draft_reject_recovery_eager = True
+                        break
 
             logits_indices, spec_decode_metadata = self._prepare_inputs(
                 scheduler_output,
@@ -7020,6 +8686,11 @@ class GPUModelRunner(
                 num_scheduled_tokens_np=num_scheduled_tokens_np,
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
+                force_eager=(
+                    force_xpu_replacement_recovery_eager
+                    or force_xpu_spec_decode_eager
+                    or force_xpu_draft_reject_recovery_eager
+                ),
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
             )
 
@@ -7089,8 +8760,9 @@ class GPUModelRunner(
                     self.input_batch.num_accepted_tokens_cpu[:num_reqs]
                 )
                 self.num_accepted_tokens.copy_to_gpu(num_reqs)
+                self._xpu_snapshot_mamba_running_states_for_spec(
+                    scheduler_output, num_reqs)
 
-            use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
             slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
@@ -7149,6 +8821,27 @@ class GPUModelRunner(
             os.environ.get("VLLM_XPU_SKIP_COMPILED_PREFILL", "0") == "1"
             and num_tokens_padded > 1
         )
+        if (
+            os.environ.get("VLLM_XPU_SKIP_COMPILED_SPEC_DECODE", "0") == "1"
+            and use_spec_decode
+        ):
+            # Qwen3.6 GDN speculative verifier rows are recurrent-state
+            # sensitive. Eager TP2 is token-exact, while PIECEWISE graph runs
+            # still diverge on the replacement token after a reject even when
+            # cudagraph replay is bypassed. Keep ordinary decode compiled, but
+            # route packed verifier rows through the raw forward for parity.
+            skip_compiled = True
+        if force_xpu_replacement_recovery_eager:
+            # The one normal decode after a suppressed verifier replacement
+            # must observe the accepted GDN state that was just promoted out of
+            # the packed speculative row. Keep the bypass to that recovery
+            # token so steady-state one-token decode can still use graphs.
+            skip_compiled = True
+        if force_xpu_draft_reject_recovery_eager:
+            # Same constraint for ordinary recovery after a draft reject: the
+            # replacement token is recomputed as a non-spec decode, but its GDN
+            # state follows a packed verifier row.
+            skip_compiled = True
         self._trace_xpu_model_inputs(
             scheduler_output=scheduler_output,
             num_scheduled_tokens_np=num_scheduled_tokens_np,
@@ -7181,6 +8874,13 @@ class GPUModelRunner(
                 "max_num_scheduled_tokens": int(max_num_scheduled_tokens),
                 "use_spec_decode": bool(use_spec_decode),
                 "skip_compiled": bool(skip_compiled),
+                "force_xpu_spec_decode_eager": bool(
+                    force_xpu_spec_decode_eager
+                ),
+                "force_xpu_replacement_recovery_eager":
+                    bool(force_xpu_replacement_recovery_eager),
+                "force_xpu_draft_reject_recovery_eager":
+                    bool(force_xpu_draft_reject_recovery_eager),
             },
         )
 
@@ -7258,6 +8958,15 @@ class GPUModelRunner(
                 "num_tokens_across_dp": num_tokens_across_dp_metadata,
                 "skip_compiled": bool(skip_compiled),
                 "use_spec_decode": bool(use_spec_decode),
+                "force_xpu_spec_decode_eager": bool(
+                    force_xpu_spec_decode_eager
+                ),
+                "force_xpu_replacement_recovery_eager": bool(
+                    force_xpu_replacement_recovery_eager
+                ),
+                "force_xpu_draft_reject_recovery_eager": bool(
+                    force_xpu_draft_reject_recovery_eager
+                ),
                 "should_ubatch": bool(should_ubatch),
             }
         )
@@ -7268,8 +8977,14 @@ class GPUModelRunner(
                 _XPU_ASYNC_OUTPUT_DEVICE_TIMING
                 or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
                 or _XPU_FORWARD_BOUNDARY_SYNC
+                or _XPU_STAGE_BOUNDARY_SYNC
             )
-            and self.use_async_scheduling
+            and (
+                self.use_async_scheduling
+                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+                or _XPU_FORWARD_BOUNDARY_SYNC
+                or _XPU_STAGE_BOUNDARY_SYNC
+            )
         ):
             execute_device_timeline = {
                 "execute_entry_event": _xpu_async_output_record_timeline_event(
@@ -7804,8 +9519,16 @@ class GPUModelRunner(
 
         device_type = getattr(self.device, "type", "cuda")
         if (
-            (_XPU_ASYNC_OUTPUT_DEVICE_TIMING or _XPU_PRE_SAMPLER_BOUNDARY_TIMING)
-            and self.use_async_scheduling
+            (
+                _XPU_ASYNC_OUTPUT_DEVICE_TIMING
+                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+                or _XPU_STAGE_BOUNDARY_SYNC
+            )
+            and (
+                self.use_async_scheduling
+                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+                or _XPU_STAGE_BOUNDARY_SYNC
+            )
         ):
             if device_timeline is None:
                 device_timeline = {}
@@ -7845,6 +9568,8 @@ class GPUModelRunner(
                 strict_env_name="VLLM_XPU_SYNC_SAMPLER_TOKENS_STRICT",
             )
         )
+        self._xpu_clear_placeholder_only_replacement_suppression(
+            sampler_output, scheduler_output)
         self._trace_xpu_replay_microscope(
             stage="sampler_output",
             scheduler_output=scheduler_output,
@@ -7920,7 +9645,10 @@ class GPUModelRunner(
 
         def propose_draft_token_ids(sampled_token_ids):
             assert spec_decode_common_attn_metadata is not None
-            with record_function_or_nullcontext("gpu_model_runner: draft"):
+            with (
+                record_function_or_nullcontext("gpu_model_runner: draft"),
+                timed_region("gpu_model_runner.draft_total"),
+            ):
                 self._draft_token_ids = self.propose_draft_token_ids(
                     scheduler_output,
                     sampled_token_ids,
@@ -8039,6 +9767,14 @@ class GPUModelRunner(
                 ).expand(len(self.input_batch.req_ids), self.num_spec_tokens)
                 self._copy_draft_token_ids_to_cpu(scheduler_output, zeros_only=True)
 
+        if device_timeline is not None:
+            device_timeline["bookkeeping_start_event"] = (
+                _xpu_async_output_record_timeline_event(
+                    "bookkeeping_start_event", device_type
+                )
+            )
+            device_timeline["host_bookkeeping_start_ns"] = time.perf_counter_ns()
+
         with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
             with timed_region("gpu_model_runner.bookkeeping_sync"):
                 (
@@ -8056,6 +9792,16 @@ class GPUModelRunner(
                     hidden_states,
                     scheduler_output.total_num_scheduled_tokens,
                 )
+        self._dump_xpu_eagle_training_step(
+            sample_hidden_states=sample_hidden_states,
+            input_ids=input_ids,
+            positions=positions,
+            logits_indices=logits_indices,
+            valid_sampled_token_ids=valid_sampled_token_ids,
+            req_ids_output_copy=req_ids_output_copy,
+            req_id_to_index_output_copy=req_id_to_index_output_copy,
+            scheduler_output=scheduler_output,
+        )
         if device_timeline is not None:
             device_timeline["bookkeeping_end_event"] = (
                 _xpu_async_output_record_timeline_event(
@@ -8119,6 +9865,158 @@ class GPUModelRunner(
             )
             device_timeline["host_pre_async_wrap_ns"] = time.perf_counter_ns()
 
+        should_print_stage, stage_event_id, stage_rank = (
+            _xpu_stage_boundary_should_print()
+        )
+        if should_print_stage and device_timeline is not None:
+            stage_events = (
+                ("execute_entry_event", "execute_entry", "host_execute_entry_ns"),
+                ("forward_start_event", "forward_start", "host_forward_start_ns"),
+                ("forward_end_event", "forward_end", "host_forward_end_ns"),
+                (
+                    "select_sample_hidden_start_event",
+                    "select_sample_hidden_start",
+                    "host_select_sample_hidden_start_ns",
+                ),
+                (
+                    "select_sample_hidden_end_event",
+                    "select_sample_hidden_end",
+                    "host_select_sample_hidden_end_ns",
+                ),
+                (
+                    "compute_logits_start_event",
+                    "compute_logits_start",
+                    "host_compute_logits_start_ns",
+                ),
+                (
+                    "compute_logits_end_event",
+                    "compute_logits_end",
+                    "host_compute_logits_end_ns",
+                ),
+                (
+                    "execute_state_ready_event",
+                    "execute_state_ready",
+                    "host_execute_state_ready_ns",
+                ),
+                ("sample_start_event", "sample_start", "host_sample_start_ns"),
+                ("sample_end_event", "sample_end", "host_sample_end_ns"),
+                (
+                    "state_update_end_event",
+                    "state_update_end",
+                    "host_state_update_end_ns",
+                ),
+                (
+                    "bookkeeping_start_event",
+                    "bookkeeping_start",
+                    "host_bookkeeping_start_ns",
+                ),
+                (
+                    "bookkeeping_end_event",
+                    "bookkeeping_end",
+                    "host_bookkeeping_end_ns",
+                ),
+                (
+                    "pre_async_wrap_event",
+                    "pre_async_wrap",
+                    "host_pre_async_wrap_ns",
+                ),
+            )
+            stage_sync_ms: dict[str, float] = {}
+            host_since_execute_entry_ms: dict[str, float] = {}
+            host_delta_ms: dict[str, float] = {}
+            prev_host_ns: int | None = None
+            execute_entry_host_ns = device_timeline.get("host_execute_entry_ns")
+            for event_key, timing_key, host_key in stage_events:
+                event = device_timeline.get(event_key)
+                if event is not None:
+                    sync_start_ns = time.perf_counter_ns()
+                    event.synchronize()
+                    stage_sync_ms[timing_key] = _xpu_async_output_ms_since(
+                        sync_start_ns
+                    )
+                host_ns = device_timeline.get(host_key)
+                if isinstance(host_ns, int):
+                    if isinstance(execute_entry_host_ns, int):
+                        host_since_execute_entry_ms[timing_key] = (
+                            host_ns - execute_entry_host_ns
+                        ) / 1e6
+                    if prev_host_ns is not None:
+                        host_delta_ms[timing_key] = (host_ns - prev_host_ns) / 1e6
+                    prev_host_ns = host_ns
+            device_elapsed_ms: dict[str, float | None] = {}
+            if _XPU_STAGE_BOUNDARY_DEVICE_ELAPSED:
+                for start_key, end_key, timing_key in (
+                    (
+                        "execute_entry_event",
+                        "forward_start_event",
+                        "execute_to_forward_start",
+                    ),
+                    ("forward_start_event", "forward_end_event", "forward"),
+                    (
+                        "forward_end_event",
+                        "compute_logits_start_event",
+                        "forward_to_logits_start",
+                    ),
+                    (
+                        "compute_logits_start_event",
+                        "compute_logits_end_event",
+                        "compute_logits",
+                    ),
+                    (
+                        "compute_logits_end_event",
+                        "sample_start_event",
+                        "logits_to_sample_start",
+                    ),
+                    ("sample_start_event", "sample_end_event", "sample"),
+                    (
+                        "sample_end_event",
+                        "state_update_end_event",
+                        "sample_to_state_update_end",
+                    ),
+                    (
+                        "state_update_end_event",
+                        "bookkeeping_start_event",
+                        "state_update_to_bookkeeping_start",
+                    ),
+                    (
+                        "bookkeeping_start_event",
+                        "bookkeeping_end_event",
+                        "bookkeeping",
+                    ),
+                    (
+                        "bookkeeping_end_event",
+                        "pre_async_wrap_event",
+                        "bookkeeping_to_pre_async_wrap",
+                    ),
+                ):
+                    device_elapsed_ms[timing_key] = _xpu_async_output_elapsed_ms(
+                        device_timeline.get(start_key),
+                        device_timeline.get(end_key),
+                    )
+            _xpu_stage_boundary_print(
+                {
+                    "event_id": stage_event_id,
+                    "rank": stage_rank,
+                    "pid": os.getpid(),
+                    "device_type": device_type,
+                    "device": str(self.device),
+                    "local_rank": os.environ.get("LOCAL_RANK"),
+                    "global_rank": os.environ.get("RANK"),
+                    "num_reqs": int(self.input_batch.num_reqs),
+                    "num_tokens": int(scheduler_output.total_num_scheduled_tokens),
+                    "cudagraph_mode": str(cudagraph_mode),
+                    "batch_desc_num_tokens": int(batch_desc.num_tokens),
+                    "batch_desc_num_reqs": None
+                    if batch_desc.num_reqs is None
+                    else int(batch_desc.num_reqs),
+                    "use_async_scheduling": bool(self.use_async_scheduling),
+                    "stage_sync_ms": stage_sync_ms,
+                    "host_delta_ms": host_delta_ms,
+                    "host_since_execute_entry_ms": host_since_execute_entry_ms,
+                    "device_elapsed_ms": device_elapsed_ms,
+                }
+            )
+
         if not self.use_async_scheduling:
             self._finish_xpu_timing_step("ok")
             return output
@@ -8158,6 +10056,13 @@ class GPUModelRunner(
                 async_output.sampled_token_ids_cpu,
                 async_output.async_copy_ready_event,
             )
+
+        if (
+            self.device.type == "xpu"
+            and os.environ.get("VLLM_XPU_SYNC_BEFORE_ASYNC_OUTPUT_RETURN", "0")
+            == "1"
+        ):
+            torch.xpu.synchronize()
 
         self._finish_xpu_timing_step("ok")
         return async_output

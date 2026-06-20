@@ -110,6 +110,29 @@ def _tensor_digest(tensor: torch.Tensor, row: int) -> dict[str, object]:
     }
 
 
+def _trace_row_indices(tensor: torch.Tensor) -> list[int]:
+    raw = os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_ROW_INDICES", "")
+    if raw:
+        rows: list[int] = []
+        size = int(tensor.shape[0])
+        for part in raw.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                row = int(part)
+            except ValueError:
+                continue
+            normalized = size + row if row < 0 else row
+            if 0 <= normalized < size and normalized not in rows:
+                rows.append(normalized)
+        if rows:
+            return rows
+    limit = min(tensor.shape[0], _env_int("VLLM_XPU_QWEN_LAYER_TRACE_ROW_LIMIT",
+                                          4))
+    return list(range(limit))
+
+
 def _trace_qwen3_next_layer(
     *,
     stage: str,
@@ -120,9 +143,39 @@ def _trace_qwen3_next_layer(
     hidden_states: torch.Tensor,
     residual: torch.Tensor | None,
 ) -> None:
+    try:
+        if torch.compiler.is_compiling():
+            return
+    except Exception:
+        try:
+            if torch._dynamo.is_compiling():
+                return
+        except Exception:
+            pass
+
     trace_file = os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_FILE")
     if not trace_file:
         return
+
+    layer_filter = os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_LAYERS", "")
+    if layer_filter:
+        wanted_layers = {
+            item.strip()
+            for item in layer_filter.split(",")
+            if item.strip()
+        }
+        if str(layer_idx) not in wanted_layers:
+            return
+
+    stage_filter = os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_STAGES", "")
+    if stage_filter:
+        wanted_stages = {
+            item.strip()
+            for item in stage_filter.split(",")
+            if item.strip()
+        }
+        if stage not in wanted_stages:
+            return
 
     global _QWEN3_NEXT_LAYER_TRACE_LINES
     max_lines = _env_int("VLLM_XPU_QWEN_LAYER_TRACE_MAX_LINES", 0)
@@ -140,8 +193,11 @@ def _trace_qwen3_next_layer(
     pos_min = _env_int("VLLM_XPU_QWEN_LAYER_TRACE_POS_MIN", -1)
     pos_max = _env_int("VLLM_XPU_QWEN_LAYER_TRACE_POS_MAX", -1)
     try:
-        pos_cpu = positions.detach().to(torch.int64).cpu().flatten()
-        pos_list = [int(x) for x in pos_cpu.tolist()]
+        if positions is None:
+            pos_list = []
+        else:
+            pos_cpu = positions.detach().to(torch.int64).cpu().flatten()
+            pos_list = [int(x) for x in pos_cpu.tolist()]
     except Exception:
         pos_list = []
     if pos_min >= 0 or pos_max >= 0:
@@ -165,9 +221,7 @@ def _trace_qwen3_next_layer(
 
     rows: list[dict[str, object]] = []
     try:
-        limit = min(hidden_states.shape[0], _env_int(
-            "VLLM_XPU_QWEN_LAYER_TRACE_ROW_LIMIT", 4))
-        for row in range(limit):
+        for row in _trace_row_indices(hidden_states):
             rows.append(_tensor_digest(hidden_states, row))
     except Exception as exc:
         rows.append({"error": repr(exc)})
@@ -177,9 +231,7 @@ def _trace_qwen3_next_layer(
             "VLLM_XPU_QWEN_LAYER_TRACE_RESIDUAL", "").strip().lower() in (
                 "1", "true", "yes", "on"):
         try:
-            limit = min(residual.shape[0], _env_int(
-                "VLLM_XPU_QWEN_LAYER_TRACE_ROW_LIMIT", 4))
-            for row in range(limit):
+            for row in _trace_row_indices(residual):
                 residual_rows.append(_tensor_digest(residual, row))
         except Exception as exc:
             residual_rows.append({"error": repr(exc)})
@@ -211,6 +263,7 @@ class Qwen3NextSparseMoeBlock(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.prefix = prefix
+        self.layer_idx = extract_layer_index(prefix)
 
         config = vllm_config.model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
@@ -291,11 +344,24 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             is_sequence_parallel=self.is_sequence_parallel,
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        _trace_qwen3_next_layer(
+            stage="moe_input",
+            layer_idx=self.layer_idx,
+            layer_type="moe",
+            input_ids=None,
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=None,
+        )
 
         if self.is_sequence_parallel:
             with timed_region("qwen3_next.moe.sequence_parallel_chunk"):
@@ -311,6 +377,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             # router_logits: (num_tokens, n_experts)
             with timed_region("qwen3_next.moe.router_gate"):
                 router_logits, _ = self.gate(hidden_states)
+            _trace_qwen3_next_layer(
+                stage="moe_router_logits",
+                layer_idx=self.layer_idx,
+                layer_type="moe",
+                input_ids=None,
+                positions=positions,
+                hidden_states=router_logits,
+                residual=None,
+            )
             with timed_region("qwen3_next.moe.experts"):
                 final_hidden_states = self.experts(
                     hidden_states=hidden_states, router_logits=router_logits
@@ -323,6 +398,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 )
             final_hidden_states = final_hidden_states[:num_tokens]
 
+        _trace_qwen3_next_layer(
+            stage="moe_output",
+            layer_idx=self.layer_idx,
+            layer_type="moe",
+            input_ids=None,
+            positions=positions,
+            hidden_states=final_hidden_states,
+            residual=None,
+        )
         return final_hidden_states.view(orig_shape)
 
 
@@ -544,6 +628,15 @@ class Qwen3NextDecoderLayer(nn.Module):
                 hidden_states, residual = self.input_layernorm(
                     hidden_states, residual
                 )
+        _trace_qwen3_next_layer(
+            stage="input_norm_after",
+            layer_idx=self.layer_idx,
+            layer_type=self.layer_type,
+            input_ids=None,
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=residual,
+        )
 
         self_attention_output = torch.empty_like(hidden_states)
         if self.layer_type == "linear_attention":
@@ -562,6 +655,15 @@ class Qwen3NextDecoderLayer(nn.Module):
         else:
             raise ValueError("Invalid layer_type")
         hidden_states = self_attention_output
+        _trace_qwen3_next_layer(
+            stage="attention_after",
+            layer_idx=self.layer_idx,
+            layer_type=self.layer_type,
+            input_ids=None,
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=residual,
+        )
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
@@ -578,8 +680,29 @@ class Qwen3NextDecoderLayer(nn.Module):
             hidden_states, residual = self.post_attention_layernorm(
                 hidden_states, residual
             )
+        _trace_qwen3_next_layer(
+            stage="post_attention_norm_after",
+            layer_idx=self.layer_idx,
+            layer_type=self.layer_type,
+            input_ids=None,
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=residual,
+        )
         with timed_region("qwen3_next.layer.mlp"):
-            hidden_states = self.mlp(hidden_states)
+            if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
+                hidden_states = self.mlp(hidden_states, positions=positions)
+            else:
+                hidden_states = self.mlp(hidden_states)
+        _trace_qwen3_next_layer(
+            stage="mlp_after",
+            layer_idx=self.layer_idx,
+            layer_type=self.layer_type,
+            input_ids=None,
+            positions=positions,
+            hidden_states=hidden_states,
+            residual=residual,
+        )
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:

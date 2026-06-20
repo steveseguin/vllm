@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend for GatedDeltaNet attention."""
 
+import json
+import os
+import time
 from dataclasses import dataclass
 
 import torch
@@ -20,6 +23,59 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
+
+
+_GDN_METADATA_TRACE_LINES = 0
+
+
+def _tensor_head_for_trace(t: torch.Tensor | None,
+                           limit: int = 8) -> dict | None:
+    if t is None:
+        return None
+    try:
+        flat = t.detach().flatten()
+        return {
+            "shape": list(t.shape),
+            "dtype": str(t.dtype),
+            "device": str(t.device),
+            "head": flat[:limit].cpu().tolist(),
+        }
+    except Exception as exc:
+        return {"error": repr(exc)}
+
+
+def _gdn_metadata_trace(record: dict) -> None:
+    global _GDN_METADATA_TRACE_LINES
+    path = os.environ.get("VLLM_XPU_GDN_METADATA_TRACE_FILE")
+    if not path:
+        return
+    try:
+        max_lines = int(
+            os.environ.get("VLLM_XPU_GDN_METADATA_TRACE_MAX_LINES", "2000")
+            or "2000")
+    except ValueError:
+        max_lines = 2000
+    if max_lines > 0 and _GDN_METADATA_TRACE_LINES >= max_lines:
+        return
+    rank_filter = os.environ.get("VLLM_XPU_GDN_METADATA_TRACE_RANK", "")
+    if rank_filter:
+        try:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rank = get_tensor_model_parallel_rank()
+        except Exception:
+            rank = int(os.environ.get("RANK", "0") or "0")
+        if str(rank) != rank_filter:
+            return
+        record["tp_rank"] = rank
+    record.setdefault("ts", time.time())
+    record.setdefault("pid", os.getpid())
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+        _GDN_METADATA_TRACE_LINES += 1
+    except Exception:
+        return
 
 
 class GDNAttentionBackend(AttentionBackend):
@@ -57,6 +113,8 @@ class GDNAttentionMetadata:
     non_spec_state_indices_tensor: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes,]
     )
+    prefill_mirror_state_indices_tensor: torch.Tensor | None = None
+    running_state_source_indices_tensor: torch.Tensor | None = None
     spec_sequence_masks: torch.Tensor | None = None  # shape: [batch,]
     spec_token_indx: torch.Tensor | None = None
     non_spec_token_indx: torch.Tensor | None = None
@@ -122,6 +180,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             dtype=torch.int32,
             device=device,
         )
+        self.running_state_source_indices_tensor: torch.Tensor = torch.empty(
+            (self.decode_cudagraph_max_bs,),
+            dtype=torch.int32,
+            device=device,
+        )
         self.spec_sequence_masks: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs,),
             dtype=torch.bool,
@@ -175,18 +238,19 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         )
 
         spec_sequence_masks_cpu: torch.Tensor | None = None
+        active_spec_sequence_masks_cpu = (
+            None if num_decode_draft_tokens_cpu is None
+            else num_decode_draft_tokens_cpu > 0
+        )
         if (
             not self.use_spec_decode
-            or num_decode_draft_tokens_cpu is None
-            or num_decode_draft_tokens_cpu[num_decode_draft_tokens_cpu >= 0]
-            .sum()
-            .item()
-            == 0
+            or active_spec_sequence_masks_cpu is None
+            or active_spec_sequence_masks_cpu.sum().item() == 0
         ):
             spec_sequence_masks = None
             num_spec_decodes = 0
         else:
-            spec_sequence_masks_cpu = num_decode_draft_tokens_cpu >= 0
+            spec_sequence_masks_cpu = active_spec_sequence_masks_cpu
             num_spec_decodes = spec_sequence_masks_cpu.sum().item()
             if num_spec_decodes == 0:
                 spec_sequence_masks = None
@@ -205,6 +269,57 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_token_indx = None
             spec_state_indices_tensor = None
             non_spec_state_indices_tensor = block_table_tensor[:, 0]
+            prefill_mirror_state_indices_tensor = None
+            if (
+                self.use_spec_decode
+                and block_table_tensor.size(1) > 1
+            ):
+                prefill_mirror_state_indices_tensor = block_table_tensor[
+                    :, : self.num_spec + 1
+                ]
+            running_state_source_indices_tensor = None
+            if (
+                os.environ.get(
+                    "VLLM_XPU_GDN_PROMOTE_ACCEPTED_SPEC_STATE", ""
+                ).strip().lower()
+                in ("1", "true", "yes", "on")
+                and self.use_spec_decode
+                and num_accepted_tokens is not None
+                and block_table_tensor.size(1) > 1
+                and num_decodes > 0
+                and num_prefills == 0
+            ):
+                max_state_offset = min(
+                    self.num_spec, block_table_tensor.size(1) - 1)
+                accepted_offsets = num_accepted_tokens[
+                    :block_table_tensor.size(0)].to(torch.long)
+                zero_accept_uses_backup_state = (
+                    os.environ.get(
+                        "VLLM_XPU_GDN_ZERO_ACCEPT_USES_BACKUP_STATE", "")
+                    .strip()
+                    .lower()
+                    in ("1", "true", "yes", "on")
+                )
+                if (
+                    os.environ.get(
+                        "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", "0")
+                    .strip().lower() not in ("1", "true", "yes", "on")
+                ):
+                    accepted_offsets = accepted_offsets - 1
+                if zero_accept_uses_backup_state:
+                    accepted_offsets = torch.where(
+                        num_accepted_tokens[:block_table_tensor.size(0)].to(
+                            torch.long) <= 0,
+                        torch.full_like(accepted_offsets, max_state_offset),
+                        accepted_offsets,
+                    )
+                accepted_offsets = torch.clamp(
+                    accepted_offsets,
+                    min=0,
+                    max=max_state_offset,
+                )
+                running_state_source_indices_tensor = block_table_tensor.gather(
+                    1, accepted_offsets.unsqueeze(1)).squeeze(1)
             spec_query_start_loc = None
             non_spec_query_start_loc = query_start_loc
             non_spec_query_start_loc_cpu = query_start_loc_cpu
@@ -246,6 +361,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     spec_sequence_masks_cpu, : self.num_spec + 1
                 ]
                 non_spec_state_indices_tensor = None
+                prefill_mirror_state_indices_tensor = None
+                running_state_source_indices_tensor = None
                 # Padded sequences are always at the back, so the first
                 # num_spec_decodes + 1 entries of query_start_loc already
                 # contain the correct cumulative token counts.
@@ -269,6 +386,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 non_spec_state_indices_tensor = block_table_tensor[
                     ~spec_sequence_masks_cpu, 0
                 ]
+                prefill_mirror_state_indices_tensor = None
+                running_state_source_indices_tensor = None
 
                 spec_query_start_loc = torch.zeros(
                     num_spec_decodes + 1,
@@ -341,12 +460,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # Note: m.num_actual_tokens is already padded by the model runner for CUDAGraph
         batch_size = m.num_actual_tokens
 
+        disable_spec_static_graph_metadata = (
+            os.environ.get(
+                "VLLM_XPU_GDN_DISABLE_SPEC_STATIC_GRAPH_METADATA", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+
         if (
             self.use_full_cuda_graph
             and num_prefills == 0
             and num_decodes == 0
             and num_spec_decodes <= self.decode_cudagraph_max_bs
             and num_spec_decode_tokens <= self.decode_cudagraph_max_bs
+            and not disable_spec_static_graph_metadata
         ):
             assert spec_sequence_masks is not None
             self.spec_state_indices_tensor[:num_spec_decodes].copy_(
@@ -400,6 +528,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 :batch_size
             ]
             non_spec_state_indices_tensor[num_decodes:].fill_(NULL_BLOCK_ID)
+            if running_state_source_indices_tensor is not None:
+                self.running_state_source_indices_tensor[:num_decodes].copy_(
+                    running_state_source_indices_tensor, non_blocking=True
+                )
+                running_state_source_indices_tensor = (
+                    self.running_state_source_indices_tensor[:batch_size]
+                )
+                running_state_source_indices_tensor[num_decodes:].fill_(
+                    NULL_BLOCK_ID)
 
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc, non_blocking=True
@@ -423,6 +560,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_query_start_loc=non_spec_query_start_loc,
             spec_state_indices_tensor=spec_state_indices_tensor,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            prefill_mirror_state_indices_tensor=(
+                prefill_mirror_state_indices_tensor),
+            running_state_source_indices_tensor=running_state_source_indices_tensor,
             spec_sequence_masks=spec_sequence_masks,
             spec_token_indx=spec_token_indx,
             non_spec_token_indx=non_spec_token_indx,
@@ -431,6 +571,33 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
+        _gdn_metadata_trace({
+            "num_prefills": num_prefills,
+            "num_prefill_tokens": num_prefill_tokens,
+            "num_decodes": num_decodes,
+            "num_decode_tokens": num_decode_tokens,
+            "num_spec_decodes": num_spec_decodes,
+            "num_spec_decode_tokens": num_spec_decode_tokens,
+            "num_actual_tokens": m.num_actual_tokens,
+            "max_query_len": m.max_query_len,
+            "use_spec_decode": self.use_spec_decode,
+            "has_spec_sequence_masks": spec_sequence_masks is not None,
+            "has_running_state_source": (
+                running_state_source_indices_tensor is not None
+            ),
+            "num_decode_draft_tokens_cpu": _tensor_head_for_trace(
+                num_decode_draft_tokens_cpu),
+            "num_accepted_tokens": _tensor_head_for_trace(
+                num_accepted_tokens),
+            "block_table_tensor": _tensor_head_for_trace(block_table_tensor),
+            "non_spec_state_indices_tensor": _tensor_head_for_trace(
+                non_spec_state_indices_tensor),
+            "prefill_mirror_state_indices_tensor": _tensor_head_for_trace(
+                prefill_mirror_state_indices_tensor),
+            "running_state_source_indices_tensor": _tensor_head_for_trace(
+                running_state_source_indices_tensor),
+            "spec_sequence_masks": _tensor_head_for_trace(spec_sequence_masks),
+        })
         return attn_metadata
 
     def build_for_cudagraph_capture(

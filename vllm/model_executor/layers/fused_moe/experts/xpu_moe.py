@@ -362,6 +362,8 @@ class XPUExperts(mk.FusedMoEExpertsModular):
             torch.empty((self.moe_config.num_local_experts, ),
                         dtype=torch.int32,
                         device=device),
+            "active_expert_ids":
+            torch.empty((topk, ), dtype=torch.int32, device=device),
             "w8a8_offsets":
             w8a8_offsets,
             "unpermuted_row_to_permuted_row":
@@ -434,6 +436,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                     gemm2_a_scales = scratch["gemm2_a_scales"]
                     gemm2_output = scratch["gemm2_output"]
                     rows_per_expert = scratch["rows_per_expert"]
+                    active_expert_ids = scratch["active_expert_ids"]
                     w8a8_offsets = scratch["w8a8_offsets"]
                     unpermuted_row_to_permuted_row = scratch[
                         "unpermuted_row_to_permuted_row"]
@@ -457,6 +460,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                         gemm2_a_scales,
                         gemm2_output,
                         rows_per_expert,
+                        active_expert_ids,
                     ) = current_workspace_manager().get_simultaneous(
                         ((workspace_bytes,), torch.uint8),
                         ((num_moe_inputs, hidden_size), torch.int8),
@@ -470,6 +474,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                         ((num_moe_inputs, 1), torch.float32),
                         ((num_moe_inputs, hidden_size), hidden_states.dtype),
                         ((self.moe_config.num_local_experts,), torch.int32),
+                        ((topk,), torch.int32),
                     )
                     remapped_hidden_states = _workspace_view(
                         prologue_workspace,
@@ -503,6 +508,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                         gemm2_a_scales,
                         gemm2_output,
                         rows_per_expert,
+                        active_expert_ids,
                         w8a8_offsets,
                         unpermuted_row_to_permuted_row,
                     ) = current_workspace_manager().get_simultaneous(
@@ -518,6 +524,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                         ((num_moe_inputs, 1), torch.float32),
                         ((num_moe_inputs, hidden_size), hidden_states.dtype),
                         ((self.moe_config.num_local_experts,), torch.int32),
+                        ((topk,), torch.int32),
                         ((self.moe_config.num_local_experts + 1,),
                          torch.int64),
                         ((num_rows, topk), torch.int32),
@@ -532,6 +539,7 @@ class XPUExperts(mk.FusedMoEExpertsModular):
                     "gemm2_a_scales": gemm2_a_scales,
                     "gemm2_output": gemm2_output,
                     "rows_per_expert": rows_per_expert,
+                    "active_expert_ids": active_expert_ids,
                     "w8a8_offsets": w8a8_offsets,
                     "unpermuted_row_to_permuted_row":
                     unpermuted_row_to_permuted_row,

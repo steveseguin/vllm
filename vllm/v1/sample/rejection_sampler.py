@@ -61,6 +61,15 @@ def _xpu_spec_suppress_replacement_enabled() -> bool:
     )
 
 
+def _xpu_spec_decode_draft_only_enabled() -> bool:
+    return (
+        os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+
+
 class RejectionSampler(nn.Module):
     """
     The implementation strictly follows the algorithm described in
@@ -153,26 +162,33 @@ class RejectionSampler(nn.Module):
         bonus_logits_indices = metadata.bonus_logits_indices
         target_logits_indices = metadata.target_logits_indices
 
+        draft_only = _xpu_spec_decode_draft_only_enabled()
+
         # When indexing with a tensor (bonus_logits_indices), PyTorch
         # creates a new tensor with separate storage from the original
         # logits tensor. This means any in-place operations on bonus_logits
         # won't affect the original logits tensor.
         assert logits is not None
-        bonus_logits = logits[bonus_logits_indices]
-        bonus_sampler_output = self.sampler(
-            logits=bonus_logits,
-            sampling_metadata=replace(
-                sampling_metadata,
-                max_num_logprobs=-1,
-            ),
-            predict_bonus_token=True,
-            # Override the logprobs mode to return logits because they are
-            # needed later to compute the accepted token logprobs.
-            logprobs_mode_override="processed_logits"
-            if self.is_processed_logprobs_mode
-            else "raw_logits",
-        )
-        bonus_token_ids = bonus_sampler_output.sampled_token_ids
+        if draft_only:
+            bonus_logits = None
+            bonus_sampler_output = None
+            bonus_token_ids = None
+        else:
+            bonus_logits = logits[bonus_logits_indices]
+            bonus_sampler_output = self.sampler(
+                logits=bonus_logits,
+                sampling_metadata=replace(
+                    sampling_metadata,
+                    max_num_logprobs=-1,
+                ),
+                predict_bonus_token=True,
+                # Override the logprobs mode to return logits because they are
+                # needed later to compute the accepted token logprobs.
+                logprobs_mode_override="processed_logits"
+                if self.is_processed_logprobs_mode
+                else "raw_logits",
+            )
+            bonus_token_ids = bonus_sampler_output.sampled_token_ids
         xpu_suppressed_bonus_mask = None
         xpu_suppressed_replacement_mask = None
 
@@ -199,6 +215,42 @@ class RejectionSampler(nn.Module):
             metadata.cu_num_draft_tokens,
             sampling_metadata,
         )
+
+        if draft_only:
+            if not sampling_metadata.all_greedy or self.synthetic_mode:
+                # Quality-safe fallback for profiling or non-greedy requests:
+                # accept no speculative draft tokens, so the scheduler rolls
+                # the row back and computes the next token normally.
+                output_token_ids = torch.full(
+                    (len(metadata.num_draft_tokens),
+                     metadata.max_spec_len + 1),
+                    PLACEHOLDER_TOKEN_ID,
+                    dtype=torch.int32,
+                    device=target_logits.device,
+                )
+                return SamplerOutput(
+                    sampled_token_ids=output_token_ids,
+                    logprobs_tensors=None,
+                    xpu_suppressed_bonus_mask=None,
+                    xpu_suppressed_replacement_mask=None,
+                )
+            output_token_ids = draft_only_greedy_sample(
+                metadata.draft_token_ids,
+                metadata.num_draft_tokens,
+                metadata.max_spec_len,
+                metadata.cu_num_draft_tokens,
+                target_logits,
+            )
+            # This experimental XPU path is used only for deterministic
+            # throughput/parity work. Returning token IDs without logprobs keeps
+            # the verifier transaction target-owned and avoids the known-bad
+            # packed bonus/replacement row.
+            return SamplerOutput(
+                sampled_token_ids=output_token_ids,
+                logprobs_tensors=None,
+                xpu_suppressed_bonus_mask=None,
+                xpu_suppressed_replacement_mask=None,
+            )
 
         if _xpu_spec_margin_gate_enabled():
             (
@@ -735,6 +787,53 @@ def rejection_sample(
     return output_token_ids
 
 
+def draft_only_greedy_sample(
+    # [num_tokens]
+    draft_token_ids: torch.Tensor,
+    # [batch_size]
+    num_draft_tokens: list[int],
+    max_spec_len: int,
+    # [batch_size]
+    cu_num_draft_tokens: torch.Tensor,
+    # [num_tokens, vocab_size]
+    target_logits: torch.Tensor,
+) -> torch.Tensor:
+    """Verify draft tokens and emit only the accepted draft prefix.
+
+    This XPU diagnostic path deliberately never emits a target-owned bonus or
+    rejection replacement from the packed verifier row.  On rejection, the
+    scheduler rolls back the unaccepted draft positions and schedules a normal
+    target decode step for the replacement token.
+    """
+    assert draft_token_ids.ndim == 1
+    assert cu_num_draft_tokens.ndim == 1
+    assert target_logits.ndim == 2
+
+    batch_size = len(num_draft_tokens)
+    num_tokens = draft_token_ids.shape[0]
+    device = target_logits.device
+    assert target_logits.shape[0] == num_tokens
+
+    output_token_ids = torch.full(
+        (batch_size, max_spec_len + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+    if num_tokens == 0:
+        return output_token_ids
+
+    target_argmax = target_logits.argmax(dim=-1)
+    draft_only_greedy_sample_kernel[(batch_size,)](
+        output_token_ids,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        target_argmax,
+        max_spec_len,
+    )
+    return output_token_ids
+
+
 def apply_sampling_constraints(
     logits: torch.Tensor,  # [num_tokens, vocab_size]
     cu_num_draft_tokens: torch.Tensor,  # [batch_size]
@@ -987,6 +1086,33 @@ def rejection_greedy_sample_kernel(
             output_token_ids_ptr + req_idx * (max_spec_len + 1) + num_draft_tokens,
             bonus_token_id,
         )
+
+
+@triton.jit(do_not_specialize=["max_spec_len"])
+def draft_only_greedy_sample_kernel(
+    output_token_ids_ptr,  # [batch_size, max_spec_len + 1]
+    cu_num_draft_tokens_ptr,  # [batch_size]
+    draft_token_ids_ptr,  # [num_tokens]
+    target_argmax_ptr,  # [num_tokens]
+    max_spec_len,
+):
+    req_idx = tl.program_id(0)
+    start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
+    end_idx = tl.load(cu_num_draft_tokens_ptr + req_idx)
+    num_draft_tokens = end_idx - start_idx
+
+    rejected = False
+    for pos in range(num_draft_tokens):
+        if not rejected:
+            draft_token_id = tl.load(draft_token_ids_ptr + start_idx + pos)
+            target_argmax_id = tl.load(target_argmax_ptr + start_idx + pos).to(tl.int32)
+            accepted = draft_token_id == target_argmax_id
+            if accepted:
+                tl.store(
+                    output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
+                    draft_token_id,
+                )
+            rejected = not accepted
 
 
 # NOTE(woosuk): Avoid specialization to prevent unnecessary recompilation.

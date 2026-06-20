@@ -4,6 +4,7 @@
 # Copyright (c) 2024, Tri Dao.
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 
+import os
 
 import numpy as np
 import torch
@@ -788,6 +789,8 @@ def _causal_conv1d_update_kernel(
     IS_VARLEN: tl.constexpr,
     IS_APC_ENABLED: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
+    SPEC_INIT_FROM_FIRST_STATE: tl.constexpr,
+    SPEC_STATE_OFFSET_PLUS_ONE: tl.constexpr,
     NP2_STATELEN: tl.constexpr,
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -849,9 +852,15 @@ def _causal_conv1d_update_kernel(
         # - accept 1 tokens: [history2, ..., historyM, draft1]
         # - accept 2 tokens: [history3, ..., historyM, draft1, draft2]
         # - and so on.
-        conv_state_token_offset = (
-            tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
-        )
+        if SPEC_INIT_FROM_FIRST_STATE:
+            conv_state_token_offset = 0
+        elif SPEC_STATE_OFFSET_PLUS_ONE:
+            conv_state_token_offset = tl.load(num_accepted_tokens_ptr +
+                                              idx_seq).to(tl.int64)
+        else:
+            conv_state_token_offset = (
+                tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
+            )
     else:
         conv_state_token_offset = 0
 
@@ -1185,6 +1194,18 @@ def causal_conv1d_update(
     else:
         state_len = width - 1
     np2_statelen = triton.next_power_of_2(state_len)
+    spec_init_from_first_state = (
+        os.environ.get("VLLM_XPU_GDN_SPEC_INIT_FROM_FIRST_STATE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    spec_state_offset_plus_one = (
+        os.environ.get("VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
 
     def grid(META):
         return (
@@ -1232,6 +1253,8 @@ def causal_conv1d_update(
         IS_VARLEN=query_start_loc is not None,
         IS_APC_ENABLED=block_idx_last_scheduled_token is not None,
         IS_SPEC_DECODING=num_accepted_tokens is not None,
+        SPEC_INIT_FROM_FIRST_STATE=spec_init_from_first_state,
+        SPEC_STATE_OFFSET_PLUS_ONE=spec_state_offset_plus_one,
         NP2_STATELEN=np2_statelen,
         HAS_NULL_BLOCK=null_block_id is not None,
         BLOCK_N=256,

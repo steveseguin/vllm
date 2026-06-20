@@ -24,6 +24,10 @@
 from collections.abc import Iterable
 from functools import partial
 from itertools import islice
+import json
+import os
+import re
+import time
 
 import torch
 from einops import rearrange
@@ -104,6 +108,325 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+_XPU_GDN_SPEC_STATE_TRACE_LINES = 0
+_XPU_OLMO_LAYER_TRACE_LINES = 0
+
+
+def _xpu_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _xpu_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)) or default)
+    except Exception:
+        return default
+
+
+def _xpu_tensor_head(tensor: torch.Tensor | None,
+                     limit: int = 8) -> dict[str, object] | None:
+    if tensor is None:
+        return None
+    try:
+        flat = tensor.detach().reshape(-1)
+        return {
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "head": flat[:limit].to("cpu").tolist(),
+        }
+    except Exception as exc:
+        return {"error": repr(exc)}
+
+
+def _xpu_layer_trace_file() -> str:
+    return (
+        os.environ.get("VLLM_XPU_OLMO_LAYER_TRACE_FILE")
+        or os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_FILE")
+        or ""
+    )
+
+
+def _xpu_layer_trace_int_env(name: str, fallback: str, default: int) -> int:
+    if name in os.environ:
+        return _xpu_int_env(name, default)
+    return _xpu_int_env(fallback, default)
+
+
+def _xpu_layer_tensor_digest(tensor: torch.Tensor,
+                             row: int) -> dict[str, object]:
+    row_tensor = tensor[row].detach().reshape(-1).to(torch.float32)
+    row_cpu = row_tensor.cpu()
+    return {
+        "row": row,
+        "shape": list(tensor[row].shape),
+        "dtype": str(tensor.dtype),
+        "min": float(row_cpu.min().item()),
+        "max": float(row_cpu.max().item()),
+        "mean": float(row_cpu.mean().item()),
+        "sum": float(row_cpu.sum().item()),
+        "l2": float(torch.linalg.vector_norm(row_cpu).item()),
+        "head": [float(x) for x in row_cpu[:8].tolist()],
+    }
+
+
+def _trace_olmo_hybrid_layer(
+    *,
+    stage: str,
+    layer_idx: int,
+    layer_type: str | None,
+    input_ids: torch.Tensor | None,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> None:
+    trace_file = _xpu_layer_trace_file()
+    if not trace_file:
+        return
+
+    global _XPU_OLMO_LAYER_TRACE_LINES
+    max_lines = _xpu_layer_trace_int_env(
+        "VLLM_XPU_OLMO_LAYER_TRACE_MAX_LINES",
+        "VLLM_XPU_QWEN_LAYER_TRACE_MAX_LINES",
+        0,
+    )
+    if max_lines > 0 and _XPU_OLMO_LAYER_TRACE_LINES >= max_lines:
+        return
+
+    try:
+        tp_rank = get_tensor_model_parallel_rank()
+    except Exception:
+        tp_rank = int(os.environ.get("RANK", "0") or "0")
+    rank_filter = (
+        os.environ.get("VLLM_XPU_OLMO_LAYER_TRACE_RANK")
+        or os.environ.get("VLLM_XPU_QWEN_LAYER_TRACE_RANK")
+        or ""
+    )
+    if rank_filter and rank_filter not in ("*", "all") and str(
+            tp_rank) != rank_filter:
+        return
+
+    layer_filter = os.environ.get("VLLM_XPU_OLMO_LAYER_TRACE_LAYERS", "")
+    if layer_filter:
+        wanted = {item.strip() for item in layer_filter.split(",")
+                  if item.strip()}
+        if str(layer_idx) not in wanted:
+            return
+
+    try:
+        pos_list = [
+            int(x)
+            for x in positions.detach().to(torch.int64).cpu().flatten().tolist()
+        ]
+    except Exception:
+        pos_list = []
+    pos_min = _xpu_layer_trace_int_env(
+        "VLLM_XPU_OLMO_LAYER_TRACE_POS_MIN",
+        "VLLM_XPU_QWEN_LAYER_TRACE_POS_MIN",
+        -1,
+    )
+    pos_max = _xpu_layer_trace_int_env(
+        "VLLM_XPU_OLMO_LAYER_TRACE_POS_MAX",
+        "VLLM_XPU_QWEN_LAYER_TRACE_POS_MAX",
+        -1,
+    )
+    if pos_min >= 0 or pos_max >= 0:
+        keep = False
+        for pos in pos_list:
+            if (pos_min < 0 or pos >= pos_min) and (
+                    pos_max < 0 or pos <= pos_max):
+                keep = True
+                break
+        if not keep:
+            return
+
+    token_list: list[int] | None = None
+    if input_ids is not None:
+        try:
+            token_list = [
+                int(x)
+                for x in input_ids.detach().to(torch.int64).cpu().flatten().
+                tolist()
+            ]
+        except Exception:
+            token_list = None
+
+    rows: list[dict[str, object]] = []
+    try:
+        row_limit = min(
+            int(hidden_states.shape[0]),
+            _xpu_layer_trace_int_env(
+                "VLLM_XPU_OLMO_LAYER_TRACE_ROW_LIMIT",
+                "VLLM_XPU_QWEN_LAYER_TRACE_ROW_LIMIT",
+                4,
+            ),
+        )
+        for row in range(row_limit):
+            rows.append(_xpu_layer_tensor_digest(hidden_states, row))
+    except Exception as exc:
+        rows.append({"error": repr(exc)})
+
+    req_ids: list[str] = []
+    try:
+        forward_context = get_forward_context()
+        extra = getattr(forward_context, "additional_kwargs", {}) or {}
+        req_ids = [str(req_id) for req_id in extra.get("xpu_req_ids", [])]
+    except Exception:
+        pass
+
+    record = {
+        "ts": time.time(),
+        "pid": os.getpid(),
+        "tp_rank": tp_rank,
+        "stage": stage,
+        "layer_idx": layer_idx,
+        "layer_type": layer_type,
+        "shape": list(hidden_states.shape),
+        "positions": pos_list,
+        "input_ids": token_list,
+        "req_ids": req_ids,
+        "rows": rows,
+    }
+
+    try:
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        _XPU_OLMO_LAYER_TRACE_LINES += 1
+    except Exception:
+        logger.exception("Failed to write OLMo hybrid layer trace")
+
+
+def _xpu_selected_state_digest(
+    state: torch.Tensor | None,
+    indices: torch.Tensor | None,
+    *,
+    state_limit: int,
+    value_limit: int,
+) -> list[dict[str, object]] | None:
+    if state is None or indices is None:
+        return None
+    try:
+        flat_indices = indices.detach().reshape(-1).to("cpu").tolist()
+        records: list[dict[str, object]] = []
+        seen: set[int] = set()
+        for raw_idx in flat_indices:
+            idx = int(raw_idx)
+            if idx <= 0 or idx in seen:
+                continue
+            seen.add(idx)
+            values = state[idx].detach().reshape(-1)[:value_limit]
+            values_f32 = values.to(torch.float32)
+            records.append({
+                "index": idx,
+                "dtype": str(state.dtype),
+                "shape": list(state[idx].shape),
+                "sum": float(values_f32.sum().item()),
+                "mean": float(values_f32.mean().item()),
+                "head": values.to("cpu").tolist(),
+            })
+            if len(records) >= state_limit:
+                break
+        return records
+    except Exception as exc:
+        return [{"error": repr(exc)}]
+
+
+def _xpu_trace_gdn_spec_state(
+    *,
+    stage: str,
+    layer_name: str,
+    attn_metadata: GDNAttentionMetadata,
+    conv_state: torch.Tensor | None,
+    ssm_state: torch.Tensor | None,
+) -> None:
+    trace_file = os.environ.get("VLLM_XPU_GDN_SPEC_STATE_TRACE_FILE", "")
+    if not trace_file:
+        return
+
+    global _XPU_GDN_SPEC_STATE_TRACE_LINES
+    max_lines = _xpu_int_env("VLLM_XPU_GDN_SPEC_STATE_TRACE_MAX_LINES", 0)
+    if max_lines > 0 and _XPU_GDN_SPEC_STATE_TRACE_LINES >= max_lines:
+        return
+
+    rank = get_tensor_model_parallel_rank()
+    rank_filter = os.environ.get("VLLM_XPU_GDN_SPEC_STATE_TRACE_RANK", "")
+    if rank_filter and rank_filter not in ("*", "all") and str(rank) != rank_filter:
+        return
+
+    layer_regex = os.environ.get("VLLM_XPU_GDN_SPEC_STATE_TRACE_LAYER_REGEX", "")
+    if layer_regex:
+        try:
+            if not re.search(layer_regex, layer_name):
+                return
+        except re.error:
+            return
+
+    if (
+        _xpu_truthy_env("VLLM_XPU_GDN_SPEC_STATE_TRACE_SPEC_ONLY")
+        and attn_metadata.spec_sequence_masks is None
+    ):
+        return
+
+    value_limit = max(
+        1, _xpu_int_env("VLLM_XPU_GDN_SPEC_STATE_TRACE_TENSOR_LIMIT", 8))
+    state_limit = max(
+        1, _xpu_int_env("VLLM_XPU_GDN_SPEC_STATE_TRACE_STATE_LIMIT", 4))
+
+    forward_context = get_forward_context()
+    extra = getattr(forward_context, "additional_kwargs", {}) or {}
+    try:
+        spec_indices = attn_metadata.spec_state_indices_tensor
+        non_spec_indices = attn_metadata.non_spec_state_indices_tensor
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "stage": stage,
+            "tp_rank": rank,
+            "layer": layer_name,
+            "req_ids": [str(req_id) for req_id in extra.get("xpu_req_ids", [])],
+            "metadata": {
+                "num_prefills": int(attn_metadata.num_prefills),
+                "num_decodes": int(attn_metadata.num_decodes),
+                "num_spec_decodes": int(attn_metadata.num_spec_decodes),
+                "num_spec_decode_tokens": int(
+                    attn_metadata.num_spec_decode_tokens),
+                "num_actual_tokens": int(attn_metadata.num_actual_tokens),
+            },
+            "spec_sequence_masks": _xpu_tensor_head(
+                attn_metadata.spec_sequence_masks, value_limit),
+            "spec_query_start_loc": _xpu_tensor_head(
+                attn_metadata.spec_query_start_loc, value_limit),
+            "non_spec_query_start_loc": _xpu_tensor_head(
+                attn_metadata.non_spec_query_start_loc, value_limit),
+            "num_accepted_tokens": _xpu_tensor_head(
+                attn_metadata.num_accepted_tokens, value_limit),
+            "spec_state_indices_tensor": _xpu_tensor_head(
+                spec_indices, value_limit * state_limit),
+            "non_spec_state_indices_tensor": _xpu_tensor_head(
+                non_spec_indices, value_limit),
+            "conv_state_selected": _xpu_selected_state_digest(
+                conv_state,
+                spec_indices if spec_indices is not None else non_spec_indices,
+                state_limit=state_limit,
+                value_limit=value_limit,
+            ),
+            "ssm_state_selected": _xpu_selected_state_digest(
+                ssm_state,
+                spec_indices if spec_indices is not None else non_spec_indices,
+                state_limit=state_limit,
+                value_limit=value_limit,
+            ),
+        }
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        _XPU_GDN_SPEC_STATE_TRACE_LINES += 1
+    except Exception:
+        logger.exception("Failed to write XPU GDN spec state trace")
 
 
 def _make_fused_conv1d_weight_loader(dims, tp_size, tp_rank):
@@ -441,6 +764,14 @@ class OlmoHybridGatedDeltaNet(nn.Module, MambaBase):
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_accepted_tokens = attn_metadata.num_accepted_tokens
 
+        _xpu_trace_gdn_spec_state(
+            stage="pre_forward_core",
+            layer_name=self.prefix,
+            attn_metadata=attn_metadata,
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+        )
+
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
@@ -600,6 +931,14 @@ class OlmoHybridGatedDeltaNet(nn.Module, MambaBase):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+
+        _xpu_trace_gdn_spec_state(
+            stage="post_forward_core",
+            layer_name=self.prefix,
+            attn_metadata=attn_metadata,
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+        )
 
 
 class OlmoHybridAttention(nn.Module):
@@ -877,13 +1216,46 @@ class OlmoHybridModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             assert isinstance(hidden_states, torch.Tensor)
 
+        _trace_olmo_hybrid_layer(
+            stage="embedding_output",
+            layer_idx=-1,
+            layer_type="embedding",
+            input_ids=input_ids,
+            positions=positions,
+            hidden_states=hidden_states,
+        )
         for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer_idx = int(getattr(layer, "layer_idx", -1))
+            _trace_olmo_hybrid_layer(
+                stage="layer_input",
+                layer_idx=layer_idx,
+                layer_type=getattr(layer, "layer_type", None),
+                input_ids=input_ids,
+                positions=positions,
+                hidden_states=hidden_states,
+            )
             hidden_states = layer(positions, hidden_states)
+            _trace_olmo_hybrid_layer(
+                stage="layer_output",
+                layer_idx=layer_idx,
+                layer_type=getattr(layer, "layer_type", None),
+                input_ids=input_ids,
+                positions=positions,
+                hidden_states=hidden_states,
+            )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
 
         hidden_states = self.norm(hidden_states)
+        _trace_olmo_hybrid_layer(
+            stage="final_norm",
+            layer_idx=10_000,
+            layer_type="norm",
+            input_ids=input_ids,
+            positions=positions,
+            hidden_states=hidden_states,
+        )
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

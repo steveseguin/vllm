@@ -11,6 +11,12 @@ import torch
 from vllm_xpu_kernels.flash_attn_interface import flash_attn_varlen_func
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fla.ops import (
+    fused_recurrent_gated_delta_rule_packed_decode,
+)
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+    causal_conv1d_update,
+)
 from vllm.platforms import current_platform
 from vllm.utils.xpu_decode_timing import timed_region
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -299,6 +305,28 @@ def _xpu_gdn_selected_state_digest(
         return {"error": repr(exc)}
 
 
+def _xpu_gdn_index_digest(
+    tensor: torch.Tensor | None,
+    *,
+    head_limit: int,
+) -> dict[str, Any] | None:
+    if tensor is None:
+        return None
+    try:
+        flat = tensor.detach().reshape(-1)
+        return {
+            "shape": list(tensor.shape),
+            "dtype": str(tensor.dtype),
+            "device": str(tensor.device),
+            "head": [
+                _xpu_gdn_json_number(v)
+                for v in flat[:head_limit].to("cpu").tolist()
+            ],
+        }
+    except Exception as exc:
+        return {"error": repr(exc)}
+
+
 def _xpu_gdn_trace_enabled(
     forward_context: Any,
     layer_name: str,
@@ -392,6 +420,12 @@ def _xpu_gdn_trace_write(
             "metadata": {
                 "num_prefills": int(getattr(attn_metadata, "num_prefills", 0)),
                 "num_decodes": int(getattr(attn_metadata, "num_decodes", 0)),
+                "num_spec_decodes": int(
+                    getattr(attn_metadata, "num_spec_decodes", 0)
+                ),
+                "num_spec_decode_tokens": int(
+                    getattr(attn_metadata, "num_spec_decode_tokens", 0)
+                ),
                 "num_actual_tokens": int(
                     getattr(attn_metadata, "num_actual_tokens", 0)
                 ),
@@ -404,6 +438,42 @@ def _xpu_gdn_trace_write(
                     .to("cpu")
                     .tolist()
                 ],
+                "num_accepted_tokens": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "num_accepted_tokens", None),
+                    head_limit=head_limit,
+                ),
+                "spec_state_indices_tensor": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "spec_state_indices_tensor", None),
+                    head_limit=head_limit,
+                ),
+                "non_spec_state_indices_tensor": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "non_spec_state_indices_tensor", None),
+                    head_limit=head_limit,
+                ),
+                "running_state_source_indices_tensor": _xpu_gdn_index_digest(
+                    getattr(
+                        attn_metadata,
+                        "running_state_source_indices_tensor",
+                        None,
+                    ),
+                    head_limit=head_limit,
+                ),
+                "spec_query_start_loc": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "spec_query_start_loc", None),
+                    head_limit=head_limit,
+                ),
+                "non_spec_query_start_loc": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "non_spec_query_start_loc", None),
+                    head_limit=head_limit,
+                ),
+                "spec_token_indx": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "spec_token_indx", None),
+                    head_limit=head_limit,
+                ),
+                "non_spec_token_indx": _xpu_gdn_index_digest(
+                    getattr(attn_metadata, "non_spec_token_indx", None),
+                    head_limit=head_limit,
+                ),
             },
             "projected_states_qkvz": _xpu_gdn_tensor_digest(
                 projected_states_qkvz, head_limit=head_limit, include_head=True
@@ -437,6 +507,119 @@ def _xpu_gdn_trace_write(
         _XPU_GDN_TRACE_LINES += 1
     except Exception:
         logger.exception("Failed to write XPU GDN trace")
+
+
+def _xpu_gdn_mirror_prefill_spec_state_native(
+    *,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor | None,
+) -> None:
+    if state_indices is None or state_indices.ndim != 2:
+        return
+    if state_indices.size(1) <= 1:
+        return
+
+    src_all = state_indices[:, 0].to(torch.long)
+    for col in range(1, state_indices.size(1)):
+        dest_all = state_indices[:, col].to(torch.long)
+        mirror_mask = (src_all > 0) & (dest_all > 0) & (src_all != dest_all)
+        if not torch.any(mirror_mask):
+            continue
+        src = src_all[mirror_mask]
+        dest = dest_all[mirror_mask]
+        conv_state.index_copy_(0, dest,
+                               conv_state.index_select(0, src).clone())
+        ssm_state.index_copy_(0, dest,
+                              ssm_state.index_select(0, src).clone())
+
+
+def _xpu_gdn_copy_state_rows_native(
+    *,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    dest_indices: torch.Tensor,
+    src_indices: torch.Tensor,
+) -> None:
+    dest = dest_indices.to(torch.long)
+    src = src_indices.to(torch.long)
+    copy_mask = (dest > 0) & (src > 0) & (dest != src)
+    if not torch.any(copy_mask):
+        return
+    dest = dest[copy_mask]
+    src = src[copy_mask]
+    conv_state.index_copy_(0, dest,
+                           conv_state.index_select(0, src).clone())
+    ssm_state.index_copy_(0, dest,
+                          ssm_state.index_select(0, src).clone())
+
+
+def _xpu_gdn_promote_running_state_native(
+    *,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    dest_indices: torch.Tensor | None,
+    source_indices: torch.Tensor | None,
+    num_tokens: int,
+) -> None:
+    if source_indices is None or dest_indices is None or num_tokens <= 0:
+        return
+    n = min(num_tokens, int(dest_indices.numel()), int(source_indices.numel()))
+    if n <= 0:
+        return
+    _xpu_gdn_copy_state_rows_native(
+        conv_state=conv_state,
+        ssm_state=ssm_state,
+        dest_indices=dest_indices[:n],
+        src_indices=source_indices[:n],
+    )
+
+
+def _xpu_gdn_manual_conv1d_state_update(
+    mixed_qkv_step: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    conv_bias: torch.Tensor | None,
+    activation: str | None,
+    state_indices: torch.Tensor,
+) -> torch.Tensor:
+    state_indices = state_indices.to(torch.long)
+    raw_step = mixed_qkv_step.to(conv_state.dtype)
+    current = conv_state.index_select(0, state_indices).clone()
+    kernel_width = int(conv_weights.size(1))
+    history_len = max(0, kernel_width - 1)
+
+    if current.dim() != 3:
+        raise RuntimeError(
+            "manual GDN conv replay expects a 3D conv state tensor")
+
+    # SD layout: [block, state_len, dim]. DS layout: [block, dim, state_len].
+    if current.size(-1) == raw_step.size(-1):
+        history = current[:, -history_len:, :]
+        window = torch.cat((history, raw_step.unsqueeze(1)), dim=1)
+        weight = conv_weights.to(window.dtype).transpose(0, 1).unsqueeze(0)
+        conv_out = (window * weight).sum(dim=1)
+        if conv_bias is not None:
+            conv_out = conv_out + conv_bias.to(conv_out.dtype)
+        new_state = torch.cat((current[:, 1:, :], raw_step.unsqueeze(1)),
+                              dim=1)
+    elif current.size(1) == raw_step.size(-1):
+        history = current[:, :, -history_len:]
+        window = torch.cat((history, raw_step.unsqueeze(-1)), dim=-1)
+        weight = conv_weights.to(window.dtype).unsqueeze(0)
+        conv_out = (window * weight).sum(dim=-1)
+        if conv_bias is not None:
+            conv_out = conv_out + conv_bias.to(conv_out.dtype)
+        new_state = torch.cat((current[:, :, 1:], raw_step.unsqueeze(-1)),
+                              dim=-1)
+    else:
+        raise RuntimeError(
+            "manual GDN conv replay could not infer conv state layout")
+
+    if activation in ("silu", "swish", True):
+        conv_out = conv_out * torch.sigmoid(conv_out)
+    conv_state.index_copy_(0, state_indices, new_state.to(conv_state.dtype))
+    return conv_out.to(mixed_qkv_step.dtype)
 
 
 def _gdn_attention_core_xpu_impl(
@@ -602,7 +785,13 @@ def _gdn_attention_core_xpu_impl(
         )
         return
 
-    if attn_metadata.spec_sequence_masks is not None:  # type: ignore[attr-defined]
+    if (
+        attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
+        and not (
+            _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")
+            and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
+        )
+    ):
         mixed_qkv, z_generic, b, a = unpack_projected_states()
         z.copy_(z_generic)
         self._forward_core(
@@ -627,6 +816,750 @@ def _gdn_attention_core_xpu_impl(
 
     conv_state = self.kv_cache[0]
     ssm_state = self.kv_cache[1]
+
+    def run_native_decode(
+        *,
+        token_indices: torch.Tensor,
+        state_indices: torch.Tensor,
+        out_indices: torch.Tensor,
+        write_outputs: bool = True,
+    ) -> None:
+        num_rows = int(token_indices.numel())
+        if num_rows <= 0:
+            return
+        token_indices = token_indices.to(torch.long)
+        state_indices = state_indices.to(torch.int32).contiguous()
+        out_indices = out_indices.to(torch.long)
+        query_start_loc = torch.arange(
+            0,
+            num_rows + 1,
+            dtype=torch.int32,
+            device=projected_states_qkvz.device,
+        )
+        temp_core = torch.empty(
+            (num_rows, core_attn_out.size(1), core_attn_out.size(2)),
+            dtype=core_attn_out.dtype,
+            device=core_attn_out.device,
+        )
+        temp_z = torch.empty_like(temp_core)
+        torch.ops._xpu_C.gdn_attention(
+            temp_core,
+            temp_z,
+            projected_states_qkvz.index_select(0, token_indices).contiguous(),
+            projected_states_ba.index_select(0, token_indices).contiguous(),
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_k_dim,
+            self.head_v_dim,
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+            conv_weights=conv_weights,
+            conv_bias=self.conv1d.bias,
+            activation=self.activation,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_prefills=0,
+            num_decodes=num_rows,
+            has_initial_state=None,
+            non_spec_query_start_loc=query_start_loc,
+            non_spec_state_indices_tensor=state_indices,
+            num_actual_tokens=num_rows,
+            tp_size=self.tp_size,
+            reorder_input=not self.gqa_interleaved_layout,
+        )
+        if write_outputs:
+            core_attn_out.index_copy_(0, out_indices, temp_core)
+            z.index_copy_(0, out_indices, temp_z)
+
+    if (
+        _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")
+        and attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
+        and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
+    ):
+        spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # type: ignore[attr-defined]
+        spec_query_start_loc = attn_metadata.spec_query_start_loc  # type: ignore[attr-defined]
+        spec_token_indx = attn_metadata.spec_token_indx  # type: ignore[attr-defined]
+        if (
+            spec_state_indices_tensor is None
+            or spec_query_start_loc is None
+            or spec_token_indx is None
+        ):
+            mixed_qkv, z_generic, b, a = unpack_projected_states()
+            z.copy_(z_generic)
+            self._forward_core(
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+            )
+            return
+
+        num_spec_decodes = int(attn_metadata.num_spec_decodes)  # type: ignore[attr-defined]
+        max_query_len = int(spec_state_indices_tensor.size(1))
+        if num_spec_decodes > 0 and max_query_len > 0:
+            spec_state_indices_tensor = spec_state_indices_tensor.contiguous()
+            spec_token_count = int(spec_token_indx.numel())
+            # Draft-only verifier rows can carry fewer scheduled token rows than
+            # the speculative state table has columns. The state table still has
+            # num_spec + 1 entries, but only the scheduled token rows may be used
+            # to index projected_states/core outputs.
+            spec_loop_len = min(
+                max_query_len,
+                max(1, (spec_token_count + num_spec_decodes - 1)
+                    // num_spec_decodes),
+            )
+            query_starts = spec_query_start_loc[:num_spec_decodes].to(
+                torch.long)
+            initial_state_indices = spec_state_indices_tensor[
+                :num_spec_decodes, 0]
+            single_state_slot = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_SINGLE_STATE_SLOT")
+            replay_exact_serial_state = False
+            exact_serial_state_offset_plus_one = False
+            if _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_SEQUENCE"):
+                spec_token_count = min(
+                    spec_token_count,
+                    int(spec_query_start_loc[num_spec_decodes].item()))
+                token_indices = spec_token_indx[:spec_token_count].to(torch.long)
+                replay_decode_state = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_OUTPUT_DECODE_STATE")
+                replay_state_columns = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_OUTPUT_REPLAY_COLUMNS")
+                replay_state_prefixes = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_OUTPUT_REPLAY_PREFIXES")
+                replay_partial_prefix = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_REPLAY_PARTIAL_PREFIX")
+                replay_exact_serial_state = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_REPLAY_EXACT_SERIAL_STATE")
+                exact_serial_state_offset_plus_one = (
+                    replay_exact_serial_state
+                    and _xpu_gdn_truthy_env(
+                        "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_STATE_OFFSET_PLUS_ONE")
+                    and spec_state_indices_tensor.size(1) > spec_loop_len
+                )
+                initial_state_long = initial_state_indices.to(torch.long)
+                use_backup_state_column = (
+                    _xpu_gdn_truthy_env(
+                        "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_BACKUP_STATE_COLUMN")
+                    and spec_state_indices_tensor.size(1) > spec_loop_len
+                )
+                backup_state_indices = None
+                if use_backup_state_column:
+                    backup_state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, spec_loop_len]
+                if _xpu_gdn_truthy_env(
+                        "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_PREPROMOTE"):
+                    num_accepted_tokens = getattr(
+                        attn_metadata, "num_accepted_tokens", None)
+                    if num_accepted_tokens is not None:
+                        promote_offset_base = num_accepted_tokens[
+                            :num_spec_decodes].to(torch.long)
+                        promote_running_offset_plus_one = (
+                            _xpu_gdn_truthy_env(
+                                "VLLM_XPU_GDN_SPEC_PROMOTE_RUNNING_OFFSET_PLUS_ONE"
+                            )
+                            or _xpu_gdn_truthy_env(
+                                "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE")
+                        )
+                        if not promote_running_offset_plus_one:
+                            promote_offset_base = promote_offset_base - 1
+                        if (
+                            use_backup_state_column
+                            and backup_state_indices is not None
+                        ):
+                            promote_offset_base = torch.where(
+                                num_accepted_tokens[:num_spec_decodes].to(
+                                    torch.long) <= 0,
+                                torch.full_like(
+                                    promote_offset_base, spec_loop_len),
+                                promote_offset_base,
+                            )
+                        promote_offsets = torch.clamp(
+                            promote_offset_base,
+                            min=0,
+                            max=(
+                                spec_loop_len
+                                if use_backup_state_column
+                                else spec_loop_len - 1),
+                        )
+                        promote_source_indices = spec_state_indices_tensor[
+                            :num_spec_decodes
+                        ].gather(1, promote_offsets.unsqueeze(1)).squeeze(1)
+                        _xpu_gdn_promote_running_state_native(
+                            conv_state=conv_state,
+                            ssm_state=ssm_state,
+                            dest_indices=initial_state_indices,
+                            source_indices=promote_source_indices,
+                            num_tokens=num_spec_decodes,
+                        )
+                prefill_state_indices = (
+                    backup_state_indices
+                    if (
+                        use_backup_state_column
+                        and backup_state_indices is not None)
+                    else initial_state_indices)
+                if (
+                    use_backup_state_column
+                    and backup_state_indices is not None
+                ):
+                    # Preserve the current running state in the spare
+                    # speculative column before the native prefill kernel
+                    # mutates its state row. The replay below fills columns
+                    # 0..k-1 with accepted-token states; column k remains the
+                    # full-reject/base-state recovery source.
+                    _xpu_gdn_copy_state_rows_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=backup_state_indices,
+                        src_indices=initial_state_indices,
+                    )
+                save_initial_state = (
+                    replay_decode_state
+                    or replay_partial_prefix
+                    or replay_exact_serial_state)
+                if save_initial_state:
+                    initial_conv_state = conv_state.index_select(
+                        0, initial_state_long).clone()
+                    initial_ssm_state = ssm_state.index_select(
+                        0, initial_state_long).clone()
+                temp_core = torch.empty(
+                    (
+                        spec_token_count,
+                        core_attn_out.size(1),
+                        core_attn_out.size(2),
+                    ),
+                    dtype=core_attn_out.dtype,
+                    device=core_attn_out.device,
+                )
+                temp_z = torch.empty_like(temp_core)
+                has_initial_state = torch.ones(
+                    (num_spec_decodes,),
+                    dtype=torch.bool,
+                    device=projected_states_qkvz.device,
+                )
+                torch.ops._xpu_C.gdn_attention(
+                    temp_core,
+                    temp_z,
+                    projected_states_qkvz.index_select(
+                        0, token_indices).contiguous(),
+                    projected_states_ba.index_select(
+                        0, token_indices).contiguous(),
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                    conv_state=conv_state,
+                    ssm_state=ssm_state,
+                    conv_weights=conv_weights,
+                    conv_bias=self.conv1d.bias,
+                    activation=self.activation,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    num_prefills=num_spec_decodes,
+                    num_decodes=0,
+                    has_initial_state=has_initial_state,
+                    non_spec_query_start_loc=spec_query_start_loc[
+                        : num_spec_decodes + 1
+                    ].contiguous(),
+                    non_spec_state_indices_tensor=prefill_state_indices.to(
+                        torch.int32).contiguous(),
+                    num_actual_tokens=spec_token_count,
+                    tp_size=self.tp_size,
+                    reorder_input=not self.gqa_interleaved_layout,
+                )
+                core_attn_out.index_copy_(0, token_indices, temp_core)
+                z.index_copy_(0, token_indices, temp_z)
+                final_state_indices = spec_state_indices_tensor[
+                    :num_spec_decodes, spec_loop_len - 1]
+                if replay_decode_state:
+                    conv_state.index_copy_(0, initial_state_long,
+                                           initial_conv_state)
+                    ssm_state.index_copy_(0, initial_state_long,
+                                          initial_ssm_state)
+                    if replay_state_columns:
+                        if replay_state_prefixes:
+                            # The full native prefill-sequence call emits the
+                            # right verifier logits, but it leaves only the
+                            # final sequence state. Rebuild each speculative
+                            # state column from the original running state with
+                            # native prefill prefixes so scheduler promotion can
+                            # preserve the one-token-behind transaction.
+                            for spec_pos in range(spec_loop_len - 1, -1, -1):
+                                state_indices = spec_state_indices_tensor[
+                                    :num_spec_decodes, spec_pos
+                                ]
+                                conv_state.index_copy_(
+                                    0, initial_state_long, initial_conv_state)
+                                ssm_state.index_copy_(
+                                    0, initial_state_long, initial_ssm_state)
+                                _xpu_gdn_copy_state_rows_native(
+                                    conv_state=conv_state,
+                                    ssm_state=ssm_state,
+                                    dest_indices=state_indices,
+                                    src_indices=initial_state_indices,
+                                )
+                                prefix_len = spec_pos + 1
+                                prefix_offsets = torch.arange(
+                                    prefix_len,
+                                    dtype=torch.long,
+                                    device=projected_states_qkvz.device,
+                                )
+                                prefix_token_indices = (
+                                    query_starts.unsqueeze(1)
+                                    + prefix_offsets.unsqueeze(0)
+                                ).reshape(-1)
+                                prefix_input_indices = spec_token_indx.index_select(
+                                    0, prefix_token_indices)
+                                prefix_count = int(prefix_input_indices.numel())
+                                prefix_core = torch.empty(
+                                    (
+                                        prefix_count,
+                                        core_attn_out.size(1),
+                                        core_attn_out.size(2),
+                                    ),
+                                    dtype=core_attn_out.dtype,
+                                    device=core_attn_out.device,
+                                )
+                                prefix_z = torch.empty_like(prefix_core)
+                                prefix_query_start_loc = torch.arange(
+                                    0,
+                                    (num_spec_decodes + 1) * prefix_len,
+                                    prefix_len,
+                                    dtype=torch.int32,
+                                    device=projected_states_qkvz.device,
+                                )
+                                prefix_has_initial_state = torch.ones(
+                                    (num_spec_decodes,),
+                                    dtype=torch.bool,
+                                    device=projected_states_qkvz.device,
+                                )
+                                torch.ops._xpu_C.gdn_attention(
+                                    prefix_core,
+                                    prefix_z,
+                                    projected_states_qkvz.index_select(
+                                        0, prefix_input_indices).contiguous(),
+                                    projected_states_ba.index_select(
+                                        0, prefix_input_indices).contiguous(),
+                                    self.num_k_heads,
+                                    self.num_v_heads,
+                                    self.head_k_dim,
+                                    self.head_v_dim,
+                                    conv_state=conv_state,
+                                    ssm_state=ssm_state,
+                                    conv_weights=conv_weights,
+                                    conv_bias=self.conv1d.bias,
+                                    activation=self.activation,
+                                    A_log=self.A_log,
+                                    dt_bias=self.dt_bias,
+                                    num_prefills=num_spec_decodes,
+                                    num_decodes=0,
+                                    has_initial_state=prefix_has_initial_state,
+                                    non_spec_query_start_loc=(
+                                        prefix_query_start_loc),
+                                    non_spec_state_indices_tensor=(
+                                        state_indices.to(torch.int32)
+                                        .contiguous()),
+                                    num_actual_tokens=prefix_count,
+                                    tp_size=self.tp_size,
+                                    reorder_input=not self.gqa_interleaved_layout,
+                                )
+                        else:
+                            for spec_pos in range(spec_loop_len):
+                                state_indices = spec_state_indices_tensor[
+                                    :num_spec_decodes, spec_pos
+                                ]
+                                if spec_pos == 0:
+                                    _xpu_gdn_copy_state_rows_native(
+                                        conv_state=conv_state,
+                                        ssm_state=ssm_state,
+                                        dest_indices=state_indices,
+                                        src_indices=(
+                                            backup_state_indices
+                                            if (
+                                                use_backup_state_column
+                                                and backup_state_indices
+                                                is not None)
+                                            else initial_state_indices),
+                                    )
+                                else:
+                                    prev_state_indices = spec_state_indices_tensor[
+                                        :num_spec_decodes, spec_pos - 1
+                                    ]
+                                    _xpu_gdn_copy_state_rows_native(
+                                        conv_state=conv_state,
+                                        ssm_state=ssm_state,
+                                        dest_indices=state_indices,
+                                        src_indices=prev_state_indices,
+                                    )
+                                replay_token_indices = query_starts + spec_pos
+                                replay_input_indices = spec_token_indx.index_select(
+                                    0, replay_token_indices)
+                                run_native_decode(
+                                    token_indices=replay_input_indices,
+                                    state_indices=state_indices,
+                                    out_indices=replay_input_indices,
+                                    write_outputs=False,
+                                )
+                    else:
+                        for spec_pos in range(spec_loop_len):
+                            replay_token_indices = query_starts + spec_pos
+                            replay_input_indices = spec_token_indx.index_select(
+                                0, replay_token_indices)
+                            run_native_decode(
+                                token_indices=replay_input_indices,
+                                state_indices=prefill_state_indices,
+                                out_indices=replay_input_indices,
+                                write_outputs=False,
+                            )
+                if replay_partial_prefix:
+                    num_accepted_tokens = getattr(
+                        attn_metadata, "num_accepted_tokens", None)
+                    if num_accepted_tokens is not None:
+                        accepted_counts = torch.clamp(
+                            num_accepted_tokens[:num_spec_decodes].to(
+                                torch.long),
+                            min=0,
+                            max=spec_loop_len,
+                        )
+                        partial_mask = (
+                            (accepted_counts > 0)
+                            & (accepted_counts < spec_loop_len)
+                        )
+                        if torch.any(partial_mask):
+                            partial_rows = torch.nonzero(
+                                partial_mask, as_tuple=False).reshape(-1)
+                            partial_state_indices = initial_state_indices.index_select(
+                                0, partial_rows).to(torch.long)
+                            conv_state.index_copy_(
+                                0,
+                                partial_state_indices,
+                                initial_conv_state.index_select(
+                                    0, partial_rows),
+                            )
+                            ssm_state.index_copy_(
+                                0,
+                                partial_state_indices,
+                                initial_ssm_state.index_select(
+                                    0, partial_rows),
+                            )
+                            partial_counts = accepted_counts.index_select(
+                                0, partial_rows)
+                            max_partial = int(partial_counts.max().item())
+                            for spec_pos in range(max_partial):
+                                active_local = torch.nonzero(
+                                    partial_counts > spec_pos,
+                                    as_tuple=False,
+                                ).reshape(-1)
+                                if int(active_local.numel()) <= 0:
+                                    continue
+                                active_rows = partial_rows.index_select(
+                                    0, active_local)
+                                replay_token_indices = (
+                                    query_starts.index_select(0, active_rows)
+                                    + spec_pos
+                                )
+                                replay_input_indices = spec_token_indx.index_select(
+                                    0, replay_token_indices)
+                                replay_state_indices = initial_state_indices.index_select(
+                                    0, active_rows)
+                                run_native_decode(
+                                    token_indices=replay_input_indices,
+                                    state_indices=replay_state_indices,
+                                    out_indices=replay_input_indices,
+                                    write_outputs=False,
+                                )
+                if not replay_state_columns and not replay_exact_serial_state:
+                    _xpu_gdn_copy_state_rows_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=final_state_indices,
+                        src_indices=prefill_state_indices,
+                    )
+            else:
+                for spec_pos in range(spec_loop_len):
+                    state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, spec_pos
+                    ]
+                    work_state_indices = (
+                        initial_state_indices
+                        if single_state_slot else state_indices)
+                    if not single_state_slot:
+                        if spec_pos == 0:
+                            _xpu_gdn_copy_state_rows_native(
+                                conv_state=conv_state,
+                                ssm_state=ssm_state,
+                                dest_indices=state_indices,
+                                src_indices=initial_state_indices,
+                            )
+                        else:
+                            prev_state_indices = spec_state_indices_tensor[
+                                :num_spec_decodes, spec_pos - 1
+                            ]
+                            _xpu_gdn_copy_state_rows_native(
+                                conv_state=conv_state,
+                                ssm_state=ssm_state,
+                                dest_indices=state_indices,
+                                src_indices=prev_state_indices,
+                            )
+                    token_indices = query_starts + spec_pos
+                    input_indices = spec_token_indx.index_select(
+                        0, token_indices)
+                    run_native_decode(
+                        token_indices=input_indices,
+                        state_indices=work_state_indices,
+                        out_indices=input_indices,
+                    )
+                    if _xpu_gdn_truthy_env(
+                            "VLLM_XPU_GDN_NATIVE_SPEC_SYNC_STEPS"):
+                        try:
+                            torch.xpu.synchronize()
+                        except Exception:
+                            logger.exception(
+                                "Failed to synchronize native XPU GDN spec step")
+                    if single_state_slot and spec_pos > 0:
+                        _xpu_gdn_copy_state_rows_native(
+                            conv_state=conv_state,
+                            ssm_state=ssm_state,
+                            dest_indices=state_indices,
+                            src_indices=work_state_indices,
+                        )
+
+            if _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_SPEC_PROMOTE_RUNNING_AFTER_SPEC"):
+                num_accepted_tokens = getattr(
+                    attn_metadata, "num_accepted_tokens", None)
+                skip_native_final_promote = _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_SKIP_FINAL_PROMOTE")
+                if num_accepted_tokens is not None and not skip_native_final_promote:
+                    promote_accepted_counts = num_accepted_tokens[
+                        :num_spec_decodes].to(torch.long)
+                    if single_state_slot and spec_state_indices_tensor.size(1) > 1:
+                        promote_source_indices = torch.where(
+                            promote_accepted_counts > 0,
+                            spec_state_indices_tensor[
+                                :num_spec_decodes, 1].to(torch.long),
+                            spec_state_indices_tensor[
+                                :num_spec_decodes, 0].to(torch.long),
+                        )
+                    else:
+                        promote_offset_base = promote_accepted_counts
+                        promote_running_offset_plus_one = (
+                            _xpu_gdn_truthy_env(
+                                "VLLM_XPU_GDN_SPEC_PROMOTE_RUNNING_OFFSET_PLUS_ONE"
+                            )
+                            or _xpu_gdn_truthy_env(
+                                "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE")
+                        )
+                        if not promote_running_offset_plus_one:
+                            promote_offset_base = promote_offset_base - 1
+                        promote_offsets = torch.clamp(
+                            promote_offset_base,
+                            min=0,
+                            max=spec_loop_len - 1,
+                        )
+                        promote_source_indices = spec_state_indices_tensor[
+                            :num_spec_decodes
+                        ].gather(1, promote_offsets.unsqueeze(1)).squeeze(1)
+                    promote_dest_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, 0]
+                    _xpu_gdn_promote_running_state_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=promote_dest_indices,
+                        source_indices=promote_source_indices,
+                        num_tokens=num_spec_decodes,
+                    )
+
+        if (
+            attn_metadata.num_decodes > 0  # type: ignore[attr-defined]
+            and non_spec_state_indices_tensor is not None
+            and non_spec_query_start_loc is not None
+            and attn_metadata.non_spec_token_indx is not None  # type: ignore[attr-defined]
+        ):
+            non_spec_count = int(attn_metadata.num_decodes)  # type: ignore[attr-defined]
+            non_spec_token_indx = attn_metadata.non_spec_token_indx  # type: ignore[attr-defined]
+            _xpu_gdn_promote_running_state_native(
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                dest_indices=non_spec_state_indices_tensor,
+                source_indices=getattr(
+                    attn_metadata, "running_state_source_indices_tensor", None),
+                num_tokens=non_spec_count,
+            )
+            run_native_decode(
+                token_indices=non_spec_token_indx[:non_spec_count],
+                state_indices=non_spec_state_indices_tensor[:non_spec_count],
+                out_indices=non_spec_token_indx[:non_spec_count],
+            )
+
+        if replay_exact_serial_state:
+            if not save_initial_state:
+                raise RuntimeError(
+                    "exact serial state replay requires saved state")
+            skip_exact_replay_conv = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_SKIP_CONV")
+            skip_exact_replay_recurrent = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_SKIP_RECURRENT")
+            manual_exact_replay_conv = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_MANUAL_CONV")
+            trace_exact_replay_steps = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_TRACE_STEPS")
+            write_exact_replay_outputs = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_WRITE_OUTPUTS")
+            native_exact_replay_decode = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_EXACT_REPLAY_NATIVE_DECODE")
+            conv_state.index_copy_(0, initial_state_long,
+                                   initial_conv_state)
+            ssm_state.index_copy_(0, initial_state_long,
+                                  initial_ssm_state)
+            mixed_qkv, _, b_exact, a_exact = unpack_projected_states()
+            for spec_pos in range(spec_loop_len):
+                state_col = (
+                    spec_pos + 1
+                    if exact_serial_state_offset_plus_one
+                    else spec_pos)
+                state_indices = spec_state_indices_tensor[
+                    :num_spec_decodes, state_col
+                ].to(torch.long)
+                if spec_pos == 0:
+                    _xpu_gdn_copy_state_rows_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=state_indices,
+                        src_indices=initial_state_indices,
+                    )
+                else:
+                    prev_state_col = (
+                        spec_pos
+                        if exact_serial_state_offset_plus_one
+                        else spec_pos - 1)
+                    prev_state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes, prev_state_col
+                    ]
+                    _xpu_gdn_copy_state_rows_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=state_indices,
+                        src_indices=prev_state_indices,
+                    )
+
+                replay_token_indices = query_starts + spec_pos
+                replay_input_indices = spec_token_indx.index_select(
+                    0, replay_token_indices)
+                if native_exact_replay_decode:
+                    run_native_decode(
+                        token_indices=replay_input_indices,
+                        state_indices=state_indices,
+                        out_indices=replay_input_indices,
+                        write_outputs=write_exact_replay_outputs,
+                    )
+                    if trace_enabled and trace_exact_replay_steps:
+                        _xpu_gdn_trace_write(
+                            stage=f"exact_native_replay_post_step_{spec_pos}",
+                            trace_context=trace_context,
+                            layer_name=self.prefix,
+                            attn_metadata=attn_metadata,
+                            core_attn_out=core_attn_out.index_select(
+                                0, replay_input_indices),
+                            z=z.index_select(0, replay_input_indices),
+                            projected_states_qkvz=projected_states_qkvz.index_select(
+                                0, replay_input_indices),
+                            projected_states_ba=projected_states_ba.index_select(
+                                0, replay_input_indices),
+                            conv_state=conv_state,
+                            ssm_state=ssm_state,
+                            non_spec_state_indices_tensor=state_indices,
+                        )
+                    continue
+                mixed_qkv_step = mixed_qkv.index_select(
+                    0, replay_input_indices)
+                if manual_exact_replay_conv:
+                    mixed_qkv_step = _xpu_gdn_manual_conv1d_state_update(
+                        mixed_qkv_step=mixed_qkv_step,
+                        conv_state=conv_state,
+                        conv_weights=conv_weights,
+                        conv_bias=self.conv1d.bias,
+                        activation=self.activation,
+                        state_indices=state_indices,
+                    )
+                elif not skip_exact_replay_conv:
+                    mixed_qkv_step = causal_conv1d_update(
+                        mixed_qkv_step,
+                        conv_state,
+                        conv_weights,
+                        self.conv1d.bias,
+                        self.activation,
+                        conv_state_indices=state_indices,
+                        num_accepted_tokens=None,
+                        block_idx_last_scheduled_token=None,
+                        initial_state_idx=None,
+                        validate_data=False,
+                    )
+                a_step = a_exact.index_select(0, replay_input_indices)
+                b_step = b_exact.index_select(0, replay_input_indices)
+                if not skip_exact_replay_recurrent:
+                    core_attn_out_step_3d = torch.empty(
+                        (
+                            num_spec_decodes,
+                            self.num_v_heads // self.tp_size,
+                            self.head_v_dim,
+                        ),
+                        dtype=core_attn_out.dtype,
+                        device=core_attn_out.device,
+                    )
+                    fused_recurrent_gated_delta_rule_packed_decode(
+                        mixed_qkv=mixed_qkv_step,
+                        a=a_step,
+                        b=b_step,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        scale=self.head_k_dim**-0.5,
+                        initial_state=ssm_state,
+                        out=core_attn_out_step_3d.unsqueeze(1),
+                        ssm_state_indices=state_indices,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+                    if write_exact_replay_outputs:
+                        core_attn_out.index_copy_(
+                            0,
+                            replay_input_indices,
+                            core_attn_out_step_3d,
+                        )
+                if trace_enabled and trace_exact_replay_steps:
+                    _xpu_gdn_trace_write(
+                        stage=f"exact_replay_post_step_{spec_pos}",
+                        trace_context=trace_context,
+                        layer_name=self.prefix,
+                        attn_metadata=attn_metadata,
+                        core_attn_out=(
+                            None if skip_exact_replay_recurrent
+                            else core_attn_out_step_3d),
+                        z=None,
+                        projected_states_qkvz=mixed_qkv_step,
+                        projected_states_ba=torch.cat((b_step, a_step), dim=-1),
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        non_spec_state_indices_tensor=state_indices,
+                    )
+
+        if trace_enabled:
+            _xpu_gdn_trace_write(
+                stage="post_native_spec_decode",
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                core_attn_out=core_attn_out,
+                z=z,
+                projected_states_qkvz=projected_states_qkvz,
+                projected_states_ba=projected_states_ba,
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=(
+                    spec_state_indices_tensor),
+            )
+        return
+
     if trace_enabled:
         _xpu_gdn_trace_write(
             stage="pre_native",
@@ -641,6 +1574,35 @@ def _gdn_attention_core_xpu_impl(
             ssm_state=ssm_state,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
         )
+
+    if decode_without_spec:
+        _xpu_gdn_promote_running_state_native(
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+            dest_indices=non_spec_state_indices_tensor,
+            source_indices=getattr(
+                attn_metadata, "running_state_source_indices_tensor", None),
+            num_tokens=int(attn_metadata.num_decodes),  # type: ignore[attr-defined]
+        )
+        if (
+            trace_enabled
+            and getattr(
+                attn_metadata, "running_state_source_indices_tensor", None)
+            is not None
+        ):
+            _xpu_gdn_trace_write(
+                stage="post_native_running_state_promote",
+                trace_context=trace_context,
+                layer_name=self.prefix,
+                attn_metadata=attn_metadata,
+                core_attn_out=core_attn_out,
+                z=z,
+                projected_states_qkvz=projected_states_qkvz,
+                projected_states_ba=projected_states_ba,
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            )
 
     if (
         decode_without_spec
@@ -727,9 +1689,30 @@ def _gdn_attention_core_xpu_impl(
             tp_size=self.tp_size,
             reorder_input=not self.gqa_interleaved_layout,
         )
+    if (
+        _xpu_gdn_truthy_env("VLLM_XPU_GDN_SYNC_AFTER_NATIVE")
+        or _xpu_gdn_layer_list_match(
+            self.prefix, "VLLM_XPU_GDN_SYNC_AFTER_NATIVE_LAYERS"
+        )
+    ):
+        try:
+            torch.xpu.synchronize()
+        except Exception:
+            logger.exception("Failed to synchronize after native XPU GDN")
+    if prefill_without_spec:
+        try:
+            _xpu_gdn_mirror_prefill_spec_state_native(
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                state_indices=getattr(
+                    attn_metadata, "prefill_mirror_state_indices_tensor", None),
+            )
+        except Exception:
+            logger.exception("Failed to mirror native XPU GDN prefill state")
     if trace_enabled:
         _xpu_gdn_trace_write(
-            stage="post_native",
+            stage="post_native_prefill_mirror"
+            if prefill_without_spec else "post_native",
             trace_context=trace_context,
             layer_name=self.prefix,
             attn_metadata=attn_metadata,
@@ -739,7 +1722,15 @@ def _gdn_attention_core_xpu_impl(
             projected_states_ba=projected_states_ba,
             conv_state=conv_state,
             ssm_state=ssm_state,
-            non_spec_state_indices_tensor=non_spec_state_indices_tensor,
+            non_spec_state_indices_tensor=(
+                getattr(
+                    attn_metadata,
+                    "prefill_mirror_state_indices_tensor",
+                    None,
+                )
+                if prefill_without_spec
+                else non_spec_state_indices_tensor
+            ),
         )
 
 

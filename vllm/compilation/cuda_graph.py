@@ -31,6 +31,7 @@ from vllm.forward_context import (
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
+from vllm.utils.xpu_cudagraph_context import xpu_cudagraph_scratch_context
 from vllm.utils.torch_utils import current_stream, weak_ref_tensors
 
 logger = init_logger(__name__)
@@ -298,6 +299,14 @@ class CUDAGraphWrapper:
                 f"{identity.get('total_piecewise_compiles')}"
             )
         return " ".join(fields)
+
+    def _xpu_scratch_context(
+        self,
+        batch_descriptor: BatchDescriptor | None,
+        phase: str,
+    ):
+        return xpu_cudagraph_scratch_context(
+            self._xpu_cudagraph_identity(), batch_descriptor, phase)
 
     def _xpu_cudagraph_disabled_by_regex(self) -> bool:
         pattern = os.environ.get("VLLM_XPU_CUDAGRAPH_DISABLE_SUBMOD_REGEX", "")
@@ -1432,7 +1441,8 @@ class CUDAGraphWrapper:
             # No forward context means we are outside the normal
             # inference path (e.g. a vision encoder forward pass).
             # Just run the underlying function without cudagraphs.
-            return self.runnable(*args, **kwargs)
+            with self._xpu_scratch_context(None, "direct_no_forward_context"):
+                return self.runnable(*args, **kwargs)
 
         forward_context = get_forward_context()
         batch_descriptor = forward_context.batch_descriptor
@@ -1476,7 +1486,9 @@ class CUDAGraphWrapper:
                         f"wrapper_mode={self.runtime_mode.name}"
                     ),
                 )
-            output = self.runnable(*args, **kwargs)
+            with self._xpu_scratch_context(batch_descriptor,
+                                           "direct_runtime_mismatch"):
+                output = self.runnable(*args, **kwargs)
             direct_reason = (
                 f"runtime_mode={cudagraph_runtime_mode.name} "
                 f"wrapper_mode={self.runtime_mode.name}"
@@ -1530,7 +1542,8 @@ class CUDAGraphWrapper:
                     args=args,
                     reason=disabled_reason,
                 )
-            output = self.runnable(*args, **kwargs)
+            with self._xpu_scratch_context(batch_descriptor, "direct_disabled"):
+                output = self.runnable(*args, **kwargs)
             self._xpu_cudagraph_sync_direct_if_enabled(
                 trace_enabled,
                 trace_context,
@@ -1654,7 +1667,9 @@ class CUDAGraphWrapper:
                     stream=current_stream(),
                 ):
                     # `output` is managed by pytorch's cudagraph pool
-                    output = self.runnable(*graph_args, **kwargs)
+                    with self._xpu_scratch_context(batch_descriptor,
+                                                   "graph_capture"):
+                        output = self.runnable(*graph_args, **kwargs)
                     # Join offloader's copy stream after forward to avoid
                     # unjoined stream error. The last layer's start_prefetch
                     # forks copy_stream, but wait_prefetch only happens in
@@ -1832,7 +1847,8 @@ class CUDAGraphWrapper:
                 reason=replay_reason,
             )
         if compare_direct:
-            direct_output = self.runnable(*args, **kwargs)
+            with self._xpu_scratch_context(batch_descriptor, "compare_direct"):
+                direct_output = self.runnable(*args, **kwargs)
             comparison = self._xpu_cudagraph_compare_outputs(
                 replay_output_snapshot, direct_output
             )
