@@ -116,6 +116,11 @@ def _xpu_gdn_replayssm_spec_enabled() -> bool:
     return _gdn_row_trace_bool_env("VLLM_XPU_GDN_REPLAYSSM_SPEC", False)
 
 
+def _xpu_gdn_replayssm_commit_in_forward_enabled() -> bool:
+    return _gdn_row_trace_bool_env(
+        "VLLM_XPU_GDN_REPLAYSSM_COMMIT_IN_FORWARD", False)
+
+
 def _xpu_gdn_replayssm_cache_len(max_spec_len: int) -> int:
     raw = (
         os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC_CACHE_LEN")
@@ -1761,6 +1766,47 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             device=conv_state.device,
         )
 
+    def _copy_gdn_replayssm_spec_slot(
+        self,
+        src_state_index: int,
+        dst_state_index: int,
+    ) -> None:
+        if src_state_index == dst_state_index:
+            return
+        if (
+            self._gdn_replayssm_d_cache is None
+            or self._gdn_replayssm_k_cache is None
+            or self._gdn_replayssm_g_cache is None
+            or self._gdn_replayssm_write_pos is None
+            or self._gdn_replayssm_cache_base is None
+            or self._gdn_replayssm_is_flush is None
+            or self._gdn_replayssm_pending is None
+            or self._gdn_replayssm_pending_len is None
+            or self._gdn_replayssm_conv_pending is None
+        ):
+            return
+        device = self._gdn_replayssm_write_pos.device
+        src = torch.tensor([src_state_index], dtype=torch.long, device=device)
+        dst = torch.tensor([dst_state_index], dtype=torch.long, device=device)
+        self._gdn_replayssm_d_cache.index_copy_(
+            0, dst, self._gdn_replayssm_d_cache.index_select(0, src))
+        self._gdn_replayssm_k_cache.index_copy_(
+            0, dst, self._gdn_replayssm_k_cache.index_select(0, src))
+        self._gdn_replayssm_g_cache.index_copy_(
+            0, dst, self._gdn_replayssm_g_cache.index_select(0, src))
+        self._gdn_replayssm_write_pos.index_copy_(
+            0, dst, self._gdn_replayssm_write_pos.index_select(0, src))
+        self._gdn_replayssm_cache_base.index_copy_(
+            0, dst, self._gdn_replayssm_cache_base.index_select(0, src))
+        self._gdn_replayssm_is_flush.index_copy_(
+            0, dst, self._gdn_replayssm_is_flush.index_select(0, src))
+        self._gdn_replayssm_pending.index_copy_(
+            0, dst, self._gdn_replayssm_pending.index_select(0, src))
+        self._gdn_replayssm_pending_len.index_copy_(
+            0, dst, self._gdn_replayssm_pending_len.index_select(0, src))
+        self._gdn_replayssm_conv_pending.index_copy_(
+            0, dst, self._gdn_replayssm_conv_pending.index_select(0, src))
+
     def _reset_gdn_replayssm_spec_slots(
         self,
         state_indices: torch.Tensor | None,
@@ -2705,11 +2751,12 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 if xpu_replayssm_spec_decode:
                     self._ensure_gdn_replayssm_spec_state(
                         conv_state, ssm_state, spec_sequence_max_query_len)
-                    self._commit_gdn_replayssm_pending(
-                        conv_state,
-                        num_accepted_tokens,
-                        spec_sequence_running_state_indices,
-                    )
+                    if _xpu_gdn_replayssm_commit_in_forward_enabled():
+                        self._commit_gdn_replayssm_pending(
+                            conv_state,
+                            num_accepted_tokens,
+                            spec_sequence_running_state_indices,
+                        )
                     assert self._gdn_replayssm_conv_pending is not None
                     use_native_stage = (
                         not _gdn_row_trace_bool_env(

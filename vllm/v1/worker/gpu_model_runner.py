@@ -2108,6 +2108,38 @@ class GPUModelRunner(
             )
         return self._mamba_copy_bufs
 
+    def _initialize_gdn_replayssm_spec_state(self) -> None:
+        if (
+            os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
+            .strip()
+            .lower()
+            not in ("1", "true", "yes", "on")
+        ):
+            return
+        if self.num_spec_tokens <= 0:
+            return
+        max_spec_len = int(self.num_spec_tokens) + 1
+        num_initialized = 0
+        for layer in self.compilation_config.static_forward_context.values():
+            ensure = getattr(layer, "_ensure_gdn_replayssm_spec_state", None)
+            if ensure is None:
+                continue
+            kv_caches = getattr(layer, "kv_cache", None)
+            if not kv_caches or len(kv_caches) < 2:
+                continue
+            conv_state = kv_caches[0]
+            if not mamba_utils.is_conv_state_dim_first():
+                conv_state = conv_state.transpose(-1, -2)
+            ensure(conv_state, kv_caches[1], max_spec_len)
+            num_initialized += 1
+        if num_initialized > 0:
+            logger.info_once(
+                "Preallocated ReplaySSM spec rings for %d GDN layers "
+                "(max_spec_len=%d)",
+                num_initialized,
+                max_spec_len,
+            )
+
     def _init_model_kwargs(self):
         model_kwargs = dict[str, Any]()
 
@@ -3551,6 +3583,22 @@ class GPUModelRunner(
                         )
                 accepted_token_counts = corrected_counts
         self.num_accepted_tokens.gpu[:num_reqs] = accepted_token_counts
+        skip_replayssm_commit_req_ids: set[str] | None = None
+        if draft_partial_restore_req_ids or draft_full_accept_restore_req_ids:
+            skip_replayssm_commit_req_ids = set(draft_partial_restore_req_ids)
+            skip_replayssm_commit_req_ids.update(
+                draft_full_accept_restore_req_ids)
+        mamba_utils.commit_gdn_replayssm_after_verify(
+            scheduler_output,
+            self.kv_cache_config,
+            self.input_batch,
+            self.requests,
+            self.mamba_state_idx,
+            self.compilation_config.static_forward_context,
+            self.num_accepted_tokens.gpu[:num_reqs],
+            num_reqs,
+            skip_req_ids=skip_replayssm_commit_req_ids,
+        )
 
         if self.cache_config.mamba_cache_mode == "align":
             for i, num_tokens in enumerate(
@@ -12627,6 +12675,7 @@ class GPUModelRunner(
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config, kernel_block_sizes
         )
+        self._initialize_gdn_replayssm_spec_state()
 
         if (
             self.speculative_config

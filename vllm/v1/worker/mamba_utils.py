@@ -13,6 +13,7 @@ import torch
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
+    is_conv_state_dim_first,
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -107,6 +108,58 @@ def _reset_gdn_replayssm_cow_slot(
             "stage": "replayssm_cow_reset_failed",
             "req_id": req_id,
             "layer_name": layer_name,
+            "dest_block_id": int(dest_block_id),
+        })
+
+
+def _copy_gdn_replayssm_cow_slot(
+    attention: Any,
+    src_block_id: int | None,
+    dest_block_id: int,
+    *,
+    req_id: str | None,
+    layer_name: str,
+) -> None:
+    if not _xpu_gdn_replayssm_spec_enabled():
+        return
+    if src_block_id is None:
+        _reset_gdn_replayssm_cow_slot(
+            attention,
+            dest_block_id,
+            req_id=req_id,
+            layer_name=layer_name,
+        )
+        return
+    copy_slot = getattr(attention, "_copy_gdn_replayssm_spec_slot", None)
+    if copy_slot is None:
+        _reset_gdn_replayssm_cow_slot(
+            attention,
+            dest_block_id,
+            req_id=req_id,
+            layer_name=layer_name,
+        )
+        return
+    try:
+        copy_slot(int(src_block_id), int(dest_block_id))
+        _xpu_mamba_copy_trace({
+            "stage": "replayssm_cow_copy",
+            "req_id": req_id,
+            "layer_name": layer_name,
+            "src_block_id": int(src_block_id),
+            "dest_block_id": int(dest_block_id),
+        })
+    except Exception:
+        _reset_gdn_replayssm_cow_slot(
+            attention,
+            dest_block_id,
+            req_id=req_id,
+            layer_name=layer_name,
+        )
+        _xpu_mamba_copy_trace({
+            "stage": "replayssm_cow_copy_failed",
+            "req_id": req_id,
+            "layer_name": layer_name,
+            "src_block_id": int(src_block_id),
             "dest_block_id": int(dest_block_id),
         })
 
@@ -226,6 +279,10 @@ def collect_mamba_copy_meta(
     for mamba_group_id in mamba_group_ids:
         block_ids = req_state.block_ids[mamba_group_id]
         dest_block_id = block_ids[dest_block_idx]
+        try:
+            replayssm_src_block_id = block_ids[src_block_idx]
+        except Exception:
+            replayssm_src_block_id = None
         layer_names = kv_cache_config.kv_cache_groups[mamba_group_id].layer_names
         for layer_name in layer_names:
             attention = forward_context[layer_name]
@@ -268,14 +325,99 @@ def collect_mamba_copy_meta(
                     "dst_ptr": int(state[dest_block_id].data_ptr()),
                 })
                 offset += 1
-            _reset_gdn_replayssm_cow_slot(
+            _copy_gdn_replayssm_cow_slot(
                 attention,
+                None if replayssm_src_block_id is None else int(
+                    replayssm_src_block_id),
                 dest_block_id,
                 req_id=trace_req_id,
                 layer_name=layer_name,
             )
 
     copy_bufs.offset = offset
+
+
+def commit_gdn_replayssm_after_verify(
+    scheduler_output: SchedulerOutput,
+    kv_cache_config: KVCacheConfig,
+    input_batch: GPUInputBatch,
+    requests: dict[str, CachedRequestState],
+    mamba_state_idx: dict[str, int],
+    forward_context: dict[str, Any],
+    num_accepted_tokens_gpu: torch.Tensor,
+    num_reqs: int,
+    skip_req_ids: set[str] | None = None,
+) -> None:
+    if not _xpu_gdn_replayssm_spec_enabled():
+        return
+    scheduled_spec_decode_tokens_dict = (
+        scheduler_output.scheduled_spec_decode_tokens)
+    if not scheduled_spec_decode_tokens_dict:
+        return
+    try:
+        mamba_group_ids, _ = get_mamba_groups(kv_cache_config)
+    except AssertionError:
+        return
+
+    active_rows: list[int] = []
+    active_req_ids: list[str] = []
+    for row, req_id in enumerate(input_batch.req_ids[:num_reqs]):
+        if req_id is None or not scheduled_spec_decode_tokens_dict.get(req_id):
+            continue
+        if skip_req_ids is not None and str(req_id) in skip_req_ids:
+            continue
+        if req_id not in requests:
+            continue
+        active_rows.append(row)
+        active_req_ids.append(req_id)
+    if not active_rows:
+        return
+
+    device = num_accepted_tokens_gpu.device
+    for mamba_group_id in mamba_group_ids:
+        state_slots: list[int] = []
+        valid_rows: list[int] = []
+        for row, req_id in zip(active_rows, active_req_ids):
+            req_state = requests[req_id]
+            block_idx = (
+                mamba_state_idx.get(req_id)
+                if req_id in mamba_state_idx
+                else 0
+            )
+            if block_idx is None:
+                continue
+            block_ids = req_state.block_ids[mamba_group_id]
+            if block_idx < 0 or block_idx >= len(block_ids):
+                continue
+            valid_rows.append(row)
+            state_slots.append(int(block_ids[block_idx]))
+        if not state_slots:
+            continue
+
+        row_indices = torch.tensor(valid_rows, dtype=torch.long, device=device)
+        state_indices = torch.tensor(
+            state_slots, dtype=torch.long, device=device)
+        accepted = num_accepted_tokens_gpu.index_select(
+            0, row_indices).to(torch.int32).contiguous()
+        layer_names = kv_cache_config.kv_cache_groups[mamba_group_id].layer_names
+        for layer_name in layer_names:
+            attention = forward_context[layer_name]
+            commit = getattr(attention, "_commit_gdn_replayssm_pending", None)
+            if commit is None:
+                continue
+            kv_caches = getattr(attention, "kv_cache", None)
+            if not kv_caches or len(kv_caches) < 2:
+                continue
+            conv_state = kv_caches[0]
+            if not is_conv_state_dim_first():
+                conv_state = conv_state.transpose(-1, -2)
+            commit(conv_state, accepted, state_indices)
+        _xpu_mamba_copy_trace({
+            "stage": "replayssm_post_verify_commit",
+            "mamba_group_id": int(mamba_group_id),
+            "num_rows": int(len(state_slots)),
+            "state_slots": [int(slot) for slot in state_slots[:8]],
+        })
 
 
 def do_mamba_copy_block(copy_bufs: MambaCopyBuffers):
