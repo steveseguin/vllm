@@ -41,6 +41,7 @@ def _create_vllm_config(
     compilation_config: CompilationConfig,
     max_num_seqs: int = 8,
     lora_config: bool = False,
+    num_speculative_tokens: int | None = None,
 ) -> MagicMock:
     mock_config = MagicMock(spec=VllmConfig)
     mock_config.compilation_config = compilation_config
@@ -48,7 +49,11 @@ def _create_vllm_config(
         max_num_seqs=max_num_seqs,
     )
     mock_config.parallel_config = ParallelConfig()
-    mock_config.speculative_config = None  # No speculative decoding
+    if num_speculative_tokens is None:
+        mock_config.speculative_config = None
+    else:
+        mock_config.speculative_config = MagicMock()
+        mock_config.speculative_config.num_speculative_tokens = num_speculative_tokens
     if not lora_config:
         mock_config.lora_config = None
     else:
@@ -265,6 +270,91 @@ class TestCudagraphDispatcher:
         # Don't initialize keys
 
         assert dispatcher.get_capture_descs() == []
+
+    def test_piecewise_spec_decode_uses_uniform_capture_key(self):
+        comp_config = CompilationConfig(
+            cudagraph_mode="PIECEWISE",
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_capture_sizes=[1, 2, 4, 8],
+        )
+        config = _create_vllm_config(
+            comp_config,
+            max_num_seqs=8,
+            num_speculative_tokens=1,
+        )
+        dispatcher = CudagraphDispatcher(config)
+        dispatcher.initialize_cudagraph_keys(
+            cudagraph_mode=comp_config.cudagraph_mode,
+            uniform_decode_query_len=2,
+        )
+
+        assert (
+            BatchDescriptor(num_tokens=8, num_reqs=None, uniform=True)
+            in dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE]
+        )
+        assert (
+            BatchDescriptor(num_tokens=8, num_reqs=None, uniform=False)
+            in dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE]
+        )
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=6,
+            uniform_decode=True,
+            has_lora=False,
+        )
+        assert rt_mode == CUDAGraphMode.PIECEWISE
+        assert key == BatchDescriptor(num_tokens=8, num_reqs=None, uniform=True)
+
+        rt_mode, key = dispatcher.dispatch(
+            num_tokens=6,
+            uniform_decode=False,
+            has_lora=False,
+        )
+        assert rt_mode == CUDAGraphMode.PIECEWISE
+        assert key == BatchDescriptor(num_tokens=8, num_reqs=None, uniform=False)
+
+        capture_descs = dispatcher.get_capture_descs()
+        assert [mode for mode, _ in capture_descs] == [
+            CUDAGraphMode.PIECEWISE,
+            CUDAGraphMode.PIECEWISE,
+        ]
+        assert [desc.uniform for desc in capture_descs[0][1]] == [
+            False,
+            False,
+            False,
+            False,
+        ]
+        assert [desc.uniform for desc in capture_descs[1][1]] == [
+            True,
+            True,
+            True,
+        ]
+
+    def test_piecewise_spec_decode_uniform_key_respects_max_num_seqs(self):
+        comp_config = CompilationConfig(
+            cudagraph_mode="PIECEWISE",
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_capture_sizes=[1, 2, 4, 8],
+        )
+        config = _create_vllm_config(
+            comp_config,
+            max_num_seqs=3,
+            num_speculative_tokens=1,
+        )
+        dispatcher = CudagraphDispatcher(config)
+        dispatcher.initialize_cudagraph_keys(
+            cudagraph_mode=comp_config.cudagraph_mode,
+            uniform_decode_query_len=2,
+        )
+
+        assert (
+            BatchDescriptor(num_tokens=4, num_reqs=None, uniform=True)
+            in dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE]
+        )
+        assert (
+            BatchDescriptor(num_tokens=8, num_reqs=None, uniform=True)
+            not in dispatcher.cudagraph_keys[CUDAGraphMode.PIECEWISE]
+        )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Skip if not cuda")

@@ -2140,6 +2140,30 @@ class GPUModelRunner(
                 max_spec_len,
             )
 
+    def _clear_gdn_replayssm_spec_dummy_state(self, reason: str) -> None:
+        if (
+            os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
+            .strip()
+            .lower()
+            not in ("1", "true", "yes", "on")
+        ):
+            return
+        if self.num_spec_tokens <= 0:
+            return
+        num_cleared = 0
+        for layer in self.compilation_config.static_forward_context.values():
+            clear = getattr(layer, "_clear_gdn_replayssm_spec_state", None)
+            if clear is None:
+                continue
+            clear()
+            num_cleared += 1
+        if num_cleared > 0:
+            logger.info_once(
+                "Cleared ReplaySSM spec dummy state for %d GDN layers (%s)",
+                num_cleared,
+                reason,
+            )
+
     def _init_model_kwargs(self):
         model_kwargs = dict[str, Any]()
 
@@ -11184,6 +11208,17 @@ class GPUModelRunner(
             for sm in slot_mappings_by_group.values():
                 sm.fill_(-1)
 
+        spec_decode_capture_shape = (
+            self.speculative_config is not None
+            and self.num_spec_tokens > 0
+            and uniform_decode
+            and max_query_len == self.uniform_decode_query_len
+            and cudagraph_runtime_mode in (
+                CUDAGraphMode.NONE,
+                CUDAGraphMode.PIECEWISE,
+            )
+        )
+
         # _dummy_run shares pinned CPU buffers (seq_lens, query_start_loc,
         # etc.) with execute_model.  It must participate in the same event
         # protocol so that back-to-back dummy/real steps don't overwrite
@@ -11191,7 +11226,11 @@ class GPUModelRunner(
         with self.synchronize_input_prep():
             # If force_attention is True, we always capture attention.
             # Otherwise, it only happens for cudagraph_runtime_mode=FULL.
-            if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            if (
+                force_attention
+                or cudagraph_runtime_mode == CUDAGraphMode.FULL
+                or spec_decode_capture_shape
+            ):
                 if profile_seq_lens is not None:
                     seq_lens = profile_seq_lens  # type: ignore[assignment]
                 elif create_mixed_batch:
@@ -11227,7 +11266,9 @@ class GPUModelRunner(
                     num_reqs=num_reqs_padded,
                     max_query_len=max_query_len,
                     ubatch_slices=(ubatch_slices_padded if pad_attn else ubatch_slices),
-                    for_cudagraph_capture=is_graph_capturing,
+                    for_cudagraph_capture=(
+                        is_graph_capturing or spec_decode_capture_shape
+                    ),
                     slot_mappings=slot_mappings_by_group,
                     use_spec_decode=self.speculative_config is not None,
                 )
@@ -11418,6 +11459,80 @@ class GPUModelRunner(
             )
         return hidden_states, hidden_states[logit_indices_device]
 
+    def _dummy_greedy_sampling_metadata(self, num_reqs: int) -> SamplingMetadata:
+        zeros = torch.zeros((num_reqs,), device=self.device)
+        return SamplingMetadata(
+            temperature=zeros,
+            all_greedy=True,
+            all_random=False,
+            top_p=None,
+            top_k=None,
+            generators={},
+            max_num_logprobs=None,
+            logprob_token_ids=None,
+            no_penalties=True,
+            prompt_token_ids=None,
+            frequency_penalties=zeros,
+            presence_penalties=zeros,
+            repetition_penalties=torch.ones((num_reqs,), device=self.device),
+            output_token_ids=[[] for _ in range(num_reqs)],
+            spec_token_ids=[[] for _ in range(num_reqs)],
+            allowed_token_ids_mask=None,
+            bad_words_token_ids={},
+            logitsprocs=LogitsProcessors(),
+        )
+
+    def _dummy_spec_decode_metadata(
+        self,
+        num_reqs: int,
+        num_spec_tokens: int | None = None,
+    ) -> SpecDecodeMetadata:
+        num_spec_tokens = int(num_spec_tokens or self.num_spec_tokens or 1)
+        num_draft = num_reqs * num_spec_tokens
+        num_sampled_tokens = num_spec_tokens + 1
+        num_sampled = num_reqs * num_sampled_tokens
+
+        group_starts = torch.arange(
+            0,
+            num_sampled,
+            num_sampled_tokens,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        offsets = torch.arange(
+            num_spec_tokens, dtype=torch.int32, device=self.device
+        )
+        target_logits_indices = (
+            group_starts.unsqueeze(1) + offsets.unsqueeze(0)
+        ).reshape(-1)
+        bonus_logits_indices = group_starts + num_spec_tokens
+
+        return SpecDecodeMetadata(
+            draft_token_ids=torch.zeros(
+                (num_draft,), dtype=torch.int32, device=self.device
+            ),
+            num_draft_tokens=[num_spec_tokens] * num_reqs,
+            cu_num_draft_tokens=torch.arange(
+                num_spec_tokens,
+                num_draft + 1,
+                num_spec_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            ),
+            cu_num_sampled_tokens=torch.arange(
+                num_sampled_tokens,
+                num_sampled + 1,
+                num_sampled_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            ),
+            target_logits_indices=target_logits_indices.contiguous(),
+            bonus_logits_indices=bonus_logits_indices.contiguous(),
+            logits_indices=torch.arange(
+                num_sampled, dtype=torch.int32, device=self.device
+            ),
+        )
+
     @torch.inference_mode()
     def _dummy_sampler_run(
         self,
@@ -11494,18 +11609,20 @@ class GPUModelRunner(
             else:
                 raise e
         if self.speculative_config:
-            draft_token_ids = [[0] for _ in range(num_reqs)]
-            dummy_spec_decode_metadata = SpecDecodeMetadata.make_dummy(
-                draft_token_ids, self.device
+            # Touch only sampler-side speculative kernels with one realistic
+            # packed verifier row. The target/draft forward path is captured by
+            # the normal PIECEWISE cudagraph sweep.
+            spec_num_reqs = 1
+            dummy_spec_decode_metadata = self._dummy_spec_decode_metadata(
+                spec_num_reqs
             )
-
-            num_tokens = sum(len(ids) for ids in draft_token_ids)
+            num_logits = int(dummy_spec_decode_metadata.logits_indices.numel())
             # draft_probs = torch.randn(
             #     num_tokens, logits.shape[-1], device=self.device,
             #     dtype=logits.dtype)
             draft_probs = None
-            logits = torch.randn(
-                num_tokens + num_reqs,
+            spec_logits = torch.randn(
+                num_logits,
                 logits.shape[-1],
                 device=self.device,
                 dtype=logits.dtype,
@@ -11513,8 +11630,8 @@ class GPUModelRunner(
             self.rejection_sampler(
                 dummy_spec_decode_metadata,
                 draft_probs,
-                logits,
-                dummy_metadata,
+                spec_logits,
+                self._dummy_greedy_sampling_metadata(spec_num_reqs),
             )
         return sampler_output
 
@@ -11675,6 +11792,7 @@ class GPUModelRunner(
                 output = self._dummy_sampler_run(last_hidden_states)
         else:
             output = None
+        self._clear_gdn_replayssm_spec_dummy_state("profile run")
         self._sync_device()
         del hidden_states, output
         self.encoder_cache.clear()
@@ -11953,6 +12071,8 @@ class GPUModelRunner(
 
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
+        self._clear_gdn_replayssm_spec_dummy_state("graph capture")
+        torch.accelerator.synchronize()
 
         # Lock workspace to prevent resizing during execution.
         # Max workspace sizes should have been captured during warmup/profiling.
@@ -12219,11 +12339,15 @@ class GPUModelRunner(
         # Initialize drafter's cudagraph dispatcher if using spec decode.
         if self.speculative_config and (
             self.speculative_config.use_eagle()
+            or self.speculative_config.uses_draft_model()
             or self.speculative_config.uses_extract_hidden_states()
         ):
             assert isinstance(
                 self.drafter,
-                EagleProposer | DFlashProposer | ExtractHiddenStatesProposer,
+                EagleProposer
+                | DFlashProposer
+                | DraftModelProposer
+                | ExtractHiddenStatesProposer,
             )
             self.drafter.initialize_cudagraph_keys(cudagraph_mode)
 

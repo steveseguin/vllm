@@ -1836,6 +1836,59 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         self._gdn_replayssm_pending.index_fill_(0, slots, 0)
         self._gdn_replayssm_pending_len.index_fill_(0, slots, 0)
 
+    def _clear_gdn_replayssm_spec_state(
+        self,
+        state_indices: torch.Tensor | None = None,
+    ) -> None:
+        if (
+            self._gdn_replayssm_d_cache is None
+            or self._gdn_replayssm_k_cache is None
+            or self._gdn_replayssm_g_cache is None
+            or self._gdn_replayssm_write_pos is None
+            or self._gdn_replayssm_cache_base is None
+            or self._gdn_replayssm_is_flush is None
+            or self._gdn_replayssm_pending is None
+            or self._gdn_replayssm_pending_len is None
+            or self._gdn_replayssm_conv_pending is None
+        ):
+            return
+        init_flush = (
+            1
+            if 2 * self._gdn_replayssm_spec_max_spec_len
+            > self._gdn_replayssm_spec_cache_len
+            else 0
+        )
+        if state_indices is None:
+            self._gdn_replayssm_d_cache.zero_()
+            self._gdn_replayssm_k_cache.zero_()
+            self._gdn_replayssm_g_cache.zero_()
+            self._gdn_replayssm_write_pos.zero_()
+            self._gdn_replayssm_cache_base.zero_()
+            self._gdn_replayssm_is_flush.fill_(init_flush)
+            self._gdn_replayssm_pending.zero_()
+            self._gdn_replayssm_pending_len.zero_()
+            self._gdn_replayssm_conv_pending.zero_()
+            return
+        else:
+            slots = state_indices.reshape(-1).to(
+                device=self._gdn_replayssm_write_pos.device,
+                dtype=torch.long,
+            )
+            slots = slots[
+                (slots >= 0) & (slots < self._gdn_replayssm_write_pos.numel())
+            ]
+        if int(slots.numel()) == 0:
+            return
+        self._gdn_replayssm_d_cache.index_fill_(0, slots, 0)
+        self._gdn_replayssm_k_cache.index_fill_(0, slots, 0)
+        self._gdn_replayssm_g_cache.index_fill_(0, slots, 0)
+        self._gdn_replayssm_write_pos.index_fill_(0, slots, 0)
+        self._gdn_replayssm_cache_base.index_fill_(0, slots, 0)
+        self._gdn_replayssm_is_flush.index_fill_(0, slots, init_flush)
+        self._gdn_replayssm_pending.index_fill_(0, slots, 0)
+        self._gdn_replayssm_pending_len.index_fill_(0, slots, 0)
+        self._gdn_replayssm_conv_pending.index_fill_(0, slots, 0)
+
     def _commit_gdn_replayssm_pending(
         self,
         conv_state: torch.Tensor,
