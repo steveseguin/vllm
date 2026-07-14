@@ -69,6 +69,9 @@ USE_TP4_RING_MHC_POST_PRE = (
 USE_MHC_PRE_M1_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_PRE_M1_SINGLE_KERNEL", "0") == "1"
 )
+USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
+    os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_SINGLE_KERNEL", "0") == "1"
+)
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
     or USE_TP4_RING_MHC_POST_PRE
@@ -894,6 +897,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             tuple[tuple[int, ...], torch.dtype, torch.device],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
+        self._mhc_post_pre_m1_buffers: dict[
+            tuple[tuple[int, ...], torch.dtype, torch.device],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        if USE_MHC_POST_PRE_M1_SINGLE_KERNEL and not hasattr(
+            torch.ops._xpu_C, "mhc_post_pre_m1_out"
+        ):
+            raise RuntimeError(
+                "Single-kernel M=1 MHC post/pre requires the custom "
+                "mhc_post_pre_m1_out XPU operator"
+            )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -1102,6 +1116,84 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         return residual_cur, post_cur, comb_cur, layer_input
 
+    def _mhc_post_pre(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            USE_MHC_POST_PRE_M1_SINGLE_KERNEL
+            and norm_weight is None
+            and x.shape == (1, self.hidden_size)
+            and residual.shape == (1, self.hc_mult, self.hidden_size)
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and fn.dtype == torch.float32
+            and hc_scale.dtype == torch.float32
+            and hc_base.dtype == torch.float32
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and post.is_contiguous()
+            and comb.is_contiguous()
+            and fn.is_contiguous()
+            and hc_scale.is_contiguous()
+            and hc_base.is_contiguous()
+        ):
+            key = (tuple(residual.shape), residual.dtype, residual.device)
+            buffers = self._mhc_post_pre_m1_buffers.get(key)
+            if buffers is None:
+                buffers = (
+                    torch.empty_like(residual),
+                    torch.empty_like(post),
+                    torch.empty_like(comb),
+                    torch.empty_like(x),
+                )
+                self._mhc_post_pre_m1_buffers[key] = buffers
+            residual_cur, post_cur, comb_cur, layer_input = buffers
+            torch.ops._xpu_C.mhc_post_pre_m1_out(
+                x,
+                residual,
+                post,
+                comb,
+                fn,
+                hc_scale,
+                hc_base,
+                residual_cur,
+                post_cur,
+                comb_cur,
+                layer_input,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+            )
+            return residual_cur, post_cur, comb_cur, layer_input
+
+        return self.mhc_fused_post_pre(
+            x,
+            residual,
+            post,
+            comb,
+            fn,
+            hc_scale,
+            hc_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -1164,7 +1256,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_attn_base,
                 )
             else:
-                residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
+                residual, post_mix, res_mix, x = self._mhc_post_pre(
                     x,
                     residual,
                     post_mix,
@@ -1172,11 +1264,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_attn_fn,
                     self.hc_attn_scale,
                     self.hc_attn_base,
-                    self.rms_norm_eps,
-                    self.hc_eps,
-                    self.hc_eps,
-                    self.hc_post_alpha,
-                    self.hc_sinkhorn_iters,
                     norm_weight=self.attn_norm.weight.data
                     if use_mhc_norm_fusion
                     else None,
@@ -1198,7 +1285,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_ffn_base,
             )
         else:
-            residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
+            residual, post_mix, res_mix, x = self._mhc_post_pre(
                 x,
                 residual,
                 post_mix,
@@ -1206,11 +1293,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_ffn_fn,
                 self.hc_ffn_scale,
                 self.hc_ffn_base,
-                self.rms_norm_eps,
-                self.hc_eps,
-                self.hc_eps,
-                self.hc_post_alpha,
-                self.hc_sinkhorn_iters,
                 norm_weight=self.ffn_norm.weight.data if use_mhc_norm_fusion else None,
                 norm_eps=self.ffn_norm.variance_epsilon,
             )
