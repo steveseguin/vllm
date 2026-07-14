@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Sequence
 
 import torch
@@ -17,6 +18,11 @@ from vllm.platforms import current_platform
 
 from .BlockScaledMMLinearKernel import Fp8BlockScaledMMLinearKernel
 from .ScaledMMLinearKernel import FP8ScaledMMLinearKernel, FP8ScaledMMLinearLayerConfig
+
+
+_USE_BLOCK_FP8_W8A16_SMALL_M = os.getenv(
+    "VLLM_XPU_V4_BLOCK_FP8_W8A16", "0"
+) == "1"
 
 
 class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
@@ -212,6 +218,32 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
         weight_scale = getattr(layer, scale_name)
         replace_parameter(layer, scale_name, weight_scale.t().contiguous().data)
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        input_2d = x.view(-1, x.shape[-1])
+        if _USE_BLOCK_FP8_W8A16_SMALL_M and input_2d.shape[0] <= 2:
+            params = self._get_layer_params(layer)
+            weight_scale = (
+                params.weight_scale
+                if params.weight_scale_inv is None
+                else params.weight_scale_inv
+            )
+            output = torch.ops._xpu_C.fp8_gemm_w8a16(
+                input_2d,
+                params.weight.t(),
+                weight_scale,
+                bias,
+            )
+            output_shape = [*x.shape[:-1], params.weight.shape[0]]
+            return output.to(dtype=self.config.out_dtype).view(*output_shape)
+
+        return super().apply_weights(layer, x, bias, **kwargs)
 
     def apply_block_scaled_mm(
         self,
