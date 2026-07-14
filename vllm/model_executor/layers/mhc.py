@@ -8,7 +8,6 @@ import torch
 # import vllm.model_executor.kernels.mhc  # noqa: F401
 import vllm.model_executor.kernels.mhc as mhc_kernels
 from vllm._aiter_ops import is_aiter_found_and_supported
-from vllm.compilation.breakable_cudagraph import eager_break_during_full_capture
 from vllm.model_executor.custom_op import CustomOp
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_tilelang
@@ -59,7 +58,6 @@ def _persistent_xpu_mhc_buffer(
     return out
 
 
-@eager_break_during_full_capture
 def _xpu_native_mhc_pre_into(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -91,7 +89,6 @@ def _xpu_native_mhc_pre_into(
     return post_mix_out, comb_mix_out, layer_input_out
 
 
-@eager_break_during_full_capture
 def _xpu_native_mhc_post_into(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -105,7 +102,6 @@ def _xpu_native_mhc_post_into(
     return out
 
 
-@eager_break_during_full_capture
 def _xpu_native_hc_head_into(
     hs_flat: torch.Tensor,
     fn: torch.Tensor,
@@ -121,7 +117,6 @@ def _xpu_native_hc_head_into(
     return out
 
 
-@eager_break_during_full_capture
 def _xpu_native_mhc_fused_post_pre_into(
     x: torch.Tensor,
     residual: torch.Tensor,
