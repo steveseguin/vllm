@@ -25,6 +25,7 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
 import weakref
 from collections import namedtuple
@@ -121,6 +122,9 @@ def _get_unique_name(name: str) -> str:
 
 
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
+_USE_XPU_V4_INPLACE_ALLREDUCE = (
+    os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") == "1"
+)
 
 
 def _register_group(group: "GroupCoordinator") -> None:
@@ -137,6 +141,18 @@ def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
 
 def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return torch.empty_like(tensor)
+
+
+def all_reduce_inplace(tensor: torch.Tensor, group_name: str) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._all_reduce_inplace(tensor)
+
+
+def all_reduce_inplace_fake(tensor: torch.Tensor, group_name: str) -> None:
+    return None
 
 
 def reduce_scatter(
@@ -331,6 +347,13 @@ direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,
     fake_impl=all_reduce_fake,
+)
+
+direct_register_custom_op(
+    op_name="all_reduce_inplace",
+    op_func=all_reduce_inplace,
+    fake_impl=all_reduce_inplace_fake,
+    mutates_args=["tensor"],
 )
 
 direct_register_custom_op(
@@ -658,6 +681,20 @@ class GroupCoordinator:
             return input_
 
         if self.use_custom_op_call:
+            use_v4_inplace = (
+                _USE_XPU_V4_INPLACE_ALLREDUCE
+                and self.unique_name.startswith("tp:")
+                and input_.device.type == "xpu"
+                and input_.dtype == torch.bfloat16
+                and input_.numel() == 4096
+                and input_.is_contiguous()
+                and not torch.compiler.is_compiling()
+            )
+            if use_v4_inplace:
+                torch.ops.vllm.all_reduce_inplace(
+                    input_, group_name=self.unique_name
+                )
+                return input_
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
             return self._all_reduce_out_place(input_)
@@ -666,6 +703,11 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_reduce(input_)
+
+    def _all_reduce_inplace(self, input_: torch.Tensor) -> None:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        self.device_communicator.all_reduce_inplace(input_)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size

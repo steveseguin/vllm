@@ -191,6 +191,9 @@ class DeviceCommunicatorBase:
         dist.all_reduce(input_, group=self.device_group)
         return input_
 
+    def all_reduce_inplace(self, input_: torch.Tensor) -> None:
+        dist.all_reduce(input_, group=self.device_group)
+
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             # Convert negative dim to positive.
