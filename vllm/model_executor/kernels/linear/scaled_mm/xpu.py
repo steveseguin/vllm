@@ -25,6 +25,36 @@ _USE_BLOCK_FP8_W8A16_SMALL_M = os.getenv(
 ) == "1"
 
 
+def _parse_w8a16_shapes(value: str) -> frozenset[tuple[int, int]]:
+    """Parse an optional comma-separated N x K allowlist.
+
+    An empty value preserves the original all-shapes experiment.  The
+    allowlist exists to isolate numerically sensitive DeepSeek V4 projection
+    families without changing checkpoint weights or prefill behavior.
+    """
+    shapes: set[tuple[int, int]] = set()
+    for item in value.split(","):
+        item = item.strip().lower()
+        if not item:
+            continue
+        try:
+            n_text, k_text = item.split("x", 1)
+            n, k = int(n_text), int(k_text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "VLLM_XPU_V4_BLOCK_FP8_W8A16_SHAPES entries must be NxK"
+            ) from exc
+        if n <= 0 or k <= 0:
+            raise ValueError("W8A16 shape dimensions must be positive")
+        shapes.add((n, k))
+    return frozenset(shapes)
+
+
+_BLOCK_FP8_W8A16_SHAPES = _parse_w8a16_shapes(
+    os.getenv("VLLM_XPU_V4_BLOCK_FP8_W8A16_SHAPES", "")
+)
+
+
 class XPUW8A8FP8LinearKernel(FP8ScaledMMLinearKernel):
     _SUPPORTED_ACT_QUANT_KEYS = {
         kFp8DynamicTensorSym,
@@ -244,8 +274,16 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             "[K/128,N/128] scales"
         )
         input_2d = x.view(-1, x.shape[-1])
-        if _USE_BLOCK_FP8_W8A16_SMALL_M and input_2d.shape[0] == 1:
-            params = self._get_layer_params(layer)
+        params = self._get_layer_params(layer)
+        shape_nk = (params.weight.shape[0], params.weight.shape[1])
+        use_w8a16_shape = (
+            not _BLOCK_FP8_W8A16_SHAPES or shape_nk in _BLOCK_FP8_W8A16_SHAPES
+        )
+        if (
+            _USE_BLOCK_FP8_W8A16_SMALL_M
+            and input_2d.shape[0] == 1
+            and use_w8a16_shape
+        ):
             weight_scale = (
                 params.weight_scale
                 if params.weight_scale_inv is None
