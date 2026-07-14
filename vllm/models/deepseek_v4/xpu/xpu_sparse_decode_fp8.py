@@ -24,6 +24,8 @@ QUANT_BLOCK_SIZE = 64  # Elements per quant block
 OUTPUT_DIM = 512  # = TOKEN_FP8_DIM + TOKEN_BF16_DIM after dequant
 TOKEN_DATA_SIZE = TOKEN_FP8_DIM + TOKEN_BF16_DIM * 2  # 576 bytes per token
 USE_DIRECT_FP8_ATTENTION = os.getenv("VLLM_XPU_V4_DIRECT_FP8_ATTN", "0") == "1"
+DIRECT_FP8_BLOCK_H = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_BLOCK_H", "16"))
+DIRECT_FP8_NUM_WARPS = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_NUM_WARPS", "8"))
 
 
 @triton.jit
@@ -244,6 +246,8 @@ def direct_fp8_sparse_attention(
     attn_sink: torch.Tensor,
     sm_scale: float,
     out: torch.Tensor,
+    block_h: int | None = None,
+    num_warps: int | None = None,
 ) -> None:
     """Run sparse MLA directly from FP8 caches without a BF16 workspace."""
     assert q.ndim == 3 and q.shape[-1] == OUTPUT_DIM
@@ -270,7 +274,10 @@ def direct_fp8_sparse_attention(
     assert compressed_cache is not None
     assert compressed_indices is not None
     assert compressed_lens is not None
-    block_h = 16
+    block_h = DIRECT_FP8_BLOCK_H if block_h is None else block_h
+    num_warps = DIRECT_FP8_NUM_WARPS if num_warps is None else num_warps
+    assert block_h in (4, 8, 16)
+    assert num_warps in (4, 8, 16)
     block_k = 16
     _fp8_sparse_attn_decode_kernel[(q.shape[0], triton.cdiv(q.shape[1], block_h))](
         q,
@@ -301,7 +308,7 @@ def direct_fp8_sparse_attention(
         HAS_COMPRESSED=has_compressed,
         BLOCK_H=block_h,
         BLOCK_K=block_k,
-        num_warps=8,
+        num_warps=num_warps,
     )
 
 

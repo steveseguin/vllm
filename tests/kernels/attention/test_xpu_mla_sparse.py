@@ -341,6 +341,8 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
             attn_sink,
             512**-0.5,
             out,
+            block_h=4,
+            num_warps=4,
         )
     q.copy_(torch.randn_like(q))
     compressed_indices.copy_(
