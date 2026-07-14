@@ -25,11 +25,52 @@ from vllm.models.deepseek_v4.sparse_mla import (
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     xpu_sparse_decode_fp8,
 )
+from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+@triton.jit
+def _build_full_compressed_indices_kernel(
+    out_ptr,
+    out_stride,
+    positions_ptr,
+    compress_ratio: tl.constexpr,
+    width: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    token_idx = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    position = tl.load(positions_ptr + token_idx)
+    num_compressed = (position + 1) // compress_ratio
+    values = tl.where(offsets < num_compressed, offsets, -1)
+    tl.store(
+        out_ptr + token_idx * out_stride + offsets,
+        values,
+        mask=offsets < width,
+    )
+
+
+def _build_full_compressed_indices(
+    out: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
+) -> None:
+    """Select every compressed token when configured top-k covers the context."""
+    assert out.shape[0] == positions.shape[0]
+    width = out.shape[1]
+    block_size = triton.next_power_of_2(width)
+    _build_full_compressed_indices_kernel[(positions.shape[0],)](
+        out,
+        out.stride(0),
+        positions,
+        compress_ratio=compress_ratio,
+        width=width,
+        BLOCK_SIZE=block_size,
+    )
 
 
 class DeepseekV4XPUSparseBackend(DeepseekV4FlashMLABackend):
@@ -168,6 +209,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         if num_decodes > 0:
             self._forward_decode(
                 q=q[:num_decode_tokens],
+                positions=positions[:num_decode_tokens],
                 kv_cache=self_kv_cache,
                 swa_metadata=swa_metadata,
                 attn_metadata=flashmla_metadata,
@@ -178,6 +220,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     def _forward_decode(
         self,
         q: torch.Tensor,
+        positions: torch.Tensor,
         kv_cache: torch.Tensor | None,
         swa_metadata: "DeepseekSparseSWAMetadata",
         attn_metadata: DeepseekV4FlashMLAMetadata | None,
@@ -198,10 +241,15 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 # C4A: local indices differ per layer (filled by Indexer).
                 assert self.topk_indices_buffer is not None
                 assert self.indexer is not None
+                local_indices = self.topk_indices_buffer[
+                    :num_decode_tokens, : self.indexer.topk_tokens
+                ]
+                if self.xpu_c4a_full_selection:
+                    _build_full_compressed_indices(
+                        local_indices, positions, self.compress_ratio
+                    )
                 global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                    self.topk_indices_buffer[
-                        :num_decode_tokens, : self.indexer.topk_tokens
-                    ],
+                    local_indices,
                     swa_metadata.token_to_req_indices,
                     attn_metadata.block_table[:num_decodes],
                     block_size,
@@ -275,6 +323,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                     num_decode_tokens:, : self.indexer.topk_tokens
                 ]
                 topk_indices = topk_indices[:num_prefill_tokens]
+                if self.xpu_c4a_full_selection:
+                    _build_full_compressed_indices(
+                        topk_indices, positions, self.compress_ratio
+                    )
             else:
                 # C128A: pre-computed during metadata build.
                 assert attn_metadata is not None

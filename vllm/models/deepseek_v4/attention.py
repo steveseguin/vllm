@@ -249,6 +249,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.indexer_rotary_emb = self.rotary_emb
         self.topk_indices_buffer = topk_indices_buffer
+        self.xpu_c4a_full_selection = (
+            current_platform.is_xpu()
+            and self.compress_ratio == 4
+            and vllm_config.model_config.max_model_len // self.compress_ratio
+            <= config.index_topk
+        )
 
         self.indexer = None
         if self.compress_ratio == 4:
@@ -395,7 +401,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
             aux_fns[0] = compressor_kv_score
 
-        if self.indexer is not None:
+        if self.indexer is not None and not self.xpu_c4a_full_selection:
             indexer = self.indexer
 
             def indexer_weights_proj() -> torch.Tensor:
@@ -449,7 +455,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # on the default stream so q stays on its consumer stream (forward_mqa
         # downstream reads q on default). Indexer/compressor go on aux for
         # overlap with default's GEMM + cache write.
-        if self.indexer is not None:
+        if self.indexer is not None and not self.xpu_c4a_full_selection:
             aux_streams = self.aux_stream_list
             indexer = self.indexer
             # Local ref so the closure keeps a non-None type for mypy.
