@@ -197,6 +197,22 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
             return False, "XPUFp8BlockScaledMM only support on XPU"
         return True, None
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+
+        # oneDNN consumes block scales in [K / block_k, N / block_n]
+        # order.  The checkpoint/vLLM canonical layout is the transpose of
+        # that.  This tensor is static, so materialize the oneDNN layout once
+        # at load time instead of launching a transpose copy before every
+        # decode GEMM.
+        scale_name = (
+            "weight_scale_inv"
+            if getattr(layer, "weight_scale_inv", None) is not None
+            else "weight_scale"
+        )
+        weight_scale = getattr(layer, scale_name)
+        replace_parameter(layer, scale_name, weight_scale.t().contiguous().data)
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,
@@ -205,12 +221,12 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         Bs: torch.Tensor,
     ) -> torch.Tensor:
         # Weight is [N, K]. Use .t() to create a [K, N] view without copying.
-        # Bs is [N/128, K/128] — transpose to [K/128, N/128] for oneDNN.
+        # Bs was prepacked to [K/128, N/128] during model loading.
         return torch.ops._xpu_C.fp8_gemm(
             A,
             B.t(),
             self.config.out_dtype,
             As,
-            Bs.t().contiguous(),
+            Bs,
             torch.Tensor(),
         )
