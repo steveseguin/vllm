@@ -210,7 +210,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 topk_indices = global_indices.view(num_decode_tokens, 1, -1)
             else:
                 # C128A: pre-computed during metadata build.
-                topk_indices = attn_metadata.c128a_global_decode_topk_indices
+                c128a_indices = attn_metadata.c128a_global_decode_topk_indices
+                assert c128a_indices is not None
+                max_compressed = self.max_model_len // self.compress_ratio
+                topk_indices = c128a_indices[..., :max_compressed]
                 topk_lens = attn_metadata.c128a_decode_topk_lens
 
         swa_indices = swa_metadata.decode_swa_indices
@@ -275,7 +278,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             else:
                 # C128A: pre-computed during metadata build.
                 assert attn_metadata is not None
-                topk_indices = attn_metadata.c128a_prefill_topk_indices
+                c128a_indices = attn_metadata.c128a_prefill_topk_indices
+                assert c128a_indices is not None
+                max_compressed = self.max_model_len // self.compress_ratio
+                topk_indices = c128a_indices[..., :max_compressed]
             top_k = topk_indices.shape[-1]
             N = (self.max_model_len + self.compress_ratio - 1) // self.compress_ratio
         else:
