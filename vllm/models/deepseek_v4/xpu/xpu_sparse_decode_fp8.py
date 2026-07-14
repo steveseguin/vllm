@@ -38,6 +38,8 @@ def _dequant_gather_slots_kernel(
     out_slot_stride: tl.int64,
     slots_per_token: tl.constexpr,
     out_slot_offset: tl.constexpr,
+    indices_token_stride: tl.int64,
+    indices_slot_stride: tl.int64,
     # Cache geometry
     cache_block_size: tl.constexpr,
     token_data_size: tl.constexpr,  # 576
@@ -58,12 +60,16 @@ def _dequant_gather_slots_kernel(
       [block_size*576, block_size*576 + block_size*8): Scales
     """
     pid = tl.program_id(0)
-
-    # Load global slot index
-    slot_idx = tl.load(indices_ptr + pid).to(tl.int64)
-
     token_idx = pid // slots_per_token
     slot_in_token = pid % slots_per_token
+
+    # Load global slot index
+    slot_idx = tl.load(
+        indices_ptr
+        + token_idx * indices_token_stride
+        + slot_in_token * indices_slot_stride
+    ).to(tl.int64)
+
     out_row_ptr = (
         out_ptr
         + token_idx * out_token_stride
@@ -145,6 +151,8 @@ def dequant_gather_slots(
         out_slot_stride=out.stride(0),
         slots_per_token=total_slots,
         out_slot_offset=0,
+        indices_token_stride=indices.stride(0) * total_slots,
+        indices_slot_stride=indices.stride(0),
         cache_block_size=cache_block_size,
         token_data_size=TOKEN_DATA_SIZE,
         block_stride=block_stride,
@@ -165,8 +173,13 @@ def dequant_gather_slots_into_workspace(
     out_slot_offset: int,
 ) -> None:
     """Dequantize scattered cache slots directly into a workspace subrange."""
-    assert workspace.dim() == 3 and workspace.shape[-1] == OUTPUT_DIM
+    assert (
+        workspace.dim() == 3
+        and workspace.shape[-1] == OUTPUT_DIM
+        and workspace.stride(-1) == 1
+    )
     assert indices.dim() == 2 and indices.shape[0] == workspace.shape[0]
+    assert indices.dtype == torch.int32
     slots_per_token = indices.shape[1]
     total_slots = indices.numel()
     if total_slots == 0:
@@ -181,6 +194,8 @@ def dequant_gather_slots_into_workspace(
         out_slot_stride=workspace.stride(1),
         slots_per_token=slots_per_token,
         out_slot_offset=out_slot_offset,
+        indices_token_stride=indices.stride(0),
+        indices_slot_stride=indices.stride(1),
         cache_block_size=cache_block_size,
         token_data_size=TOKEN_DATA_SIZE,
         block_stride=cache.stride(0),

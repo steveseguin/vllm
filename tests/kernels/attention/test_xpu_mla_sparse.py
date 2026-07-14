@@ -161,10 +161,18 @@ def test_dequant_gather_writes_workspace_subranges_and_replays():
         dtype=torch.uint8,
         device=device,
     )
-    topk_indices = torch.tensor(
-        [[0, 5, -1], [7, 2, 9]], dtype=torch.int32, device=device
+    # Mirror the C128A narrowed decode view: logical rows are short slices of
+    # wider persistent buffers and therefore are not row-contiguous.
+    topk_backing = torch.full((num_tokens, 128), -1, dtype=torch.int32, device=device)
+    topk_indices = topk_backing[:, :topk_width]
+    topk_indices.copy_(
+        torch.tensor([[0, 5, -1], [7, 2, 9]], dtype=torch.int32, device=device)
     )
-    swa_indices = torch.tensor([[3, 8], [-1, 4]], dtype=torch.int32, device=device)
+    swa_backing = torch.full((num_tokens, 128), -1, dtype=torch.int32, device=device)
+    swa_indices = swa_backing[:, :swa_width]
+    swa_indices.copy_(
+        torch.tensor([[3, 8], [-1, 4]], dtype=torch.int32, device=device)
+    )
 
     expected_topk = torch.empty(
         (num_tokens * topk_width, 512), dtype=torch.bfloat16, device=device
