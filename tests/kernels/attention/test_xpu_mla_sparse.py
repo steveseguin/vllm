@@ -6,6 +6,8 @@ import torch
 
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     _pack_workspace_indices,
+    dequant_gather_slots,
+    dequant_gather_slots_into_workspace,
 )
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
 
@@ -140,6 +142,93 @@ def test_pack_sparse_decode_workspace_indices():
         [11, 12, 13], dtype=torch.int32, device=device
     )
     torch.testing.assert_close(captured, expected_captured)
+    graph.reset()
+    torch.xpu.synchronize()
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")
+def test_dequant_gather_writes_workspace_subranges_and_replays():
+    device = torch.device("xpu")
+    num_tokens = 2
+    topk_width = 3
+    swa_width = 2
+    block_size = 4
+    # FP8-DS-MLA cache block: 4 * (576 data + 8 scale) bytes.
+    cache = torch.randint(
+        0,
+        255,
+        (3, block_size, 584),
+        dtype=torch.uint8,
+        device=device,
+    )
+    topk_indices = torch.tensor(
+        [[0, 5, -1], [7, 2, 9]], dtype=torch.int32, device=device
+    )
+    swa_indices = torch.tensor([[3, 8], [-1, 4]], dtype=torch.int32, device=device)
+
+    expected_topk = torch.empty(
+        (num_tokens * topk_width, 512), dtype=torch.bfloat16, device=device
+    )
+    expected_swa = torch.empty(
+        (num_tokens * swa_width, 512), dtype=torch.bfloat16, device=device
+    )
+    dequant_gather_slots(
+        expected_topk, cache, topk_indices.flatten(), block_size
+    )
+    dequant_gather_slots(expected_swa, cache, swa_indices.flatten(), block_size)
+
+    workspace = torch.empty(
+        (num_tokens, topk_width + swa_width, 512),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    dequant_gather_slots_into_workspace(
+        workspace, cache, topk_indices, block_size, out_slot_offset=0
+    )
+    dequant_gather_slots_into_workspace(
+        workspace, cache, swa_indices, block_size, out_slot_offset=topk_width
+    )
+    torch.testing.assert_close(
+        workspace[:, :topk_width],
+        expected_topk.view(num_tokens, topk_width, 512),
+        equal_nan=True,
+    )
+    torch.testing.assert_close(
+        workspace[:, topk_width:],
+        expected_swa.view(num_tokens, swa_width, 512),
+        equal_nan=True,
+    )
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        dequant_gather_slots_into_workspace(
+            workspace, cache, topk_indices, block_size, out_slot_offset=0
+        )
+        dequant_gather_slots_into_workspace(
+            workspace, cache, swa_indices, block_size, out_slot_offset=topk_width
+        )
+    topk_indices.copy_(
+        torch.tensor([[1, -1, 6], [8, 0, 3]], dtype=torch.int32, device=device)
+    )
+    swa_indices.copy_(
+        torch.tensor([[2, 7], [5, -1]], dtype=torch.int32, device=device)
+    )
+    graph.replay()
+    torch.xpu.synchronize()
+    dequant_gather_slots(
+        expected_topk, cache, topk_indices.flatten(), block_size
+    )
+    dequant_gather_slots(expected_swa, cache, swa_indices.flatten(), block_size)
+    torch.testing.assert_close(
+        workspace[:, :topk_width],
+        expected_topk.view(num_tokens, topk_width, 512),
+        equal_nan=True,
+    )
+    torch.testing.assert_close(
+        workspace[:, topk_width:],
+        expected_swa.view(num_tokens, swa_width, 512),
+        equal_nan=True,
+    )
     graph.reset()
     torch.xpu.synchronize()
 

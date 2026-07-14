@@ -31,6 +31,13 @@ def _dequant_gather_slots_kernel(
     cache_ptr,
     # Global slot indices: [total_slots] int32
     indices_ptr,
+    # Output layout in BF16 elements. Programs are logically arranged as
+    # [num_tokens, slots_per_token] and may write into a subrange of a wider
+    # per-token workspace.
+    out_token_stride: tl.int64,
+    out_slot_stride: tl.int64,
+    slots_per_token: tl.constexpr,
+    out_slot_offset: tl.constexpr,
     # Cache geometry
     cache_block_size: tl.constexpr,
     token_data_size: tl.constexpr,  # 576
@@ -55,8 +62,13 @@ def _dequant_gather_slots_kernel(
     # Load global slot index
     slot_idx = tl.load(indices_ptr + pid).to(tl.int64)
 
-    # Output pointer for this slot
-    out_row_ptr = out_ptr + pid * output_dim
+    token_idx = pid // slots_per_token
+    slot_in_token = pid % slots_per_token
+    out_row_ptr = (
+        out_ptr
+        + token_idx * out_token_stride
+        + (out_slot_offset + slot_in_token) * out_slot_stride
+    )
 
     # Handle invalid slots (index < 0): write zeros
     if slot_idx < 0:
@@ -129,9 +141,49 @@ def dequant_gather_slots(
         out,
         cache,
         indices,
+        out_token_stride=out.stride(0) * total_slots,
+        out_slot_stride=out.stride(0),
+        slots_per_token=total_slots,
+        out_slot_offset=0,
         cache_block_size=cache_block_size,
         token_data_size=TOKEN_DATA_SIZE,
         block_stride=block_stride,
+        fp8_dim=TOKEN_FP8_DIM,
+        bf16_dim=TOKEN_BF16_DIM,
+        scale_dim=TOKEN_SCALE_DIM,
+        quant_block=QUANT_BLOCK_SIZE,
+        output_dim=OUTPUT_DIM,
+        n_quant_blocks=7,
+    )
+
+
+def dequant_gather_slots_into_workspace(
+    workspace: torch.Tensor,  # [num_tokens, total_width, 512] bf16
+    cache: torch.Tensor,
+    indices: torch.Tensor,  # [num_tokens, slots_per_token] int32
+    cache_block_size: int,
+    out_slot_offset: int,
+) -> None:
+    """Dequantize scattered cache slots directly into a workspace subrange."""
+    assert workspace.dim() == 3 and workspace.shape[-1] == OUTPUT_DIM
+    assert indices.dim() == 2 and indices.shape[0] == workspace.shape[0]
+    slots_per_token = indices.shape[1]
+    total_slots = indices.numel()
+    if total_slots == 0:
+        return
+    assert out_slot_offset + slots_per_token <= workspace.shape[1]
+
+    _dequant_gather_slots_kernel[(total_slots,)](
+        workspace,
+        cache,
+        indices,
+        out_token_stride=workspace.stride(0),
+        out_slot_stride=workspace.stride(1),
+        slots_per_token=slots_per_token,
+        out_slot_offset=out_slot_offset,
+        cache_block_size=cache_block_size,
+        token_data_size=TOKEN_DATA_SIZE,
+        block_stride=cache.stride(0),
         fp8_dim=TOKEN_FP8_DIM,
         bf16_dim=TOKEN_BF16_DIM,
         scale_dim=TOKEN_SCALE_DIM,
@@ -234,23 +286,26 @@ def xpu_sparse_decode_fp8(
 
     # Dequant+gather topk slots from compressed cache
     if not swa_only and topk_idx_2d is not None and kv_cache is not None:
-        topk_flat = topk_idx_2d.reshape(-1).to(torch.int32)
-        topk_buf = torch.empty(
-            (num_tokens * max_topk, OUTPUT_DIM), dtype=torch.bfloat16, device=device
-        )
+        topk_indices_i32 = topk_idx_2d.to(torch.int32)
         compressed_block_size = kv_cache.shape[1]
-        dequant_gather_slots(topk_buf, kv_cache, topk_flat, compressed_block_size)
-        ws_3d[:, :max_topk, :] = topk_buf.view(num_tokens, max_topk, OUTPUT_DIM)
+        dequant_gather_slots_into_workspace(
+            ws_3d,
+            kv_cache,
+            topk_indices_i32,
+            compressed_block_size,
+            out_slot_offset=0,
+        )
 
     # Dequant+gather SWA slots
-    swa_flat = swa_idx_2d.reshape(-1).to(torch.int32)
-    swa_buf = torch.empty(
-        (num_tokens * max_swa, OUTPUT_DIM), dtype=torch.bfloat16, device=device
-    )
+    swa_indices_i32 = swa_idx_2d.to(torch.int32)
     swa_block_size = swa_kv_cache.shape[1]
-    dequant_gather_slots(swa_buf, swa_kv_cache, swa_flat, swa_block_size)
-
-    ws_3d[:, max_topk:, :] = swa_buf.view(num_tokens, max_swa, OUTPUT_DIM)
+    dequant_gather_slots_into_workspace(
+        ws_3d,
+        swa_kv_cache,
+        swa_indices_i32,
+        swa_block_size,
+        out_slot_offset=max_topk,
+    )
 
     # Build combined indices into the flat workspace.
     # Workspace layout per token t: [topk_0..topk_{max_topk-1}, swa_0..swa_{max_swa-1}]
