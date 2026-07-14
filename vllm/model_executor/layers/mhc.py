@@ -39,6 +39,26 @@ def _use_xpu_native_mhc(op_name: str) -> bool:
     )
 
 
+def _persistent_xpu_mhc_buffer(
+    owner: CustomOp,
+    name: str,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a strong-reference output buffer for segmented graph replay."""
+    buffers = getattr(owner, "_xpu_native_mhc_buffers", None)
+    if buffers is None:
+        buffers = {}
+        owner._xpu_native_mhc_buffers = buffers
+    key = (name, shape, dtype, device)
+    out = buffers.get(key)
+    if out is None:
+        out = torch.empty(shape, dtype=dtype, device=device)
+        buffers[key] = out
+    return out
+
+
 @eager_break_during_full_capture
 def _xpu_native_mhc_pre_into(
     residual: torch.Tensor,
@@ -291,16 +311,26 @@ class MHCPreOp(CustomOp):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if _use_xpu_native_mhc("mhc_pre"):
             num_tokens, _, hidden_size = residual.shape
-            post_mix_out = torch.empty(
-                (num_tokens, 4, 1), dtype=torch.float32, device=residual.device
+            post_mix_out = _persistent_xpu_mhc_buffer(
+                self,
+                "post_mix",
+                (num_tokens, 4, 1),
+                torch.float32,
+                residual.device,
             )
-            comb_mix_out = torch.empty(
-                (num_tokens, 4, 4), dtype=torch.float32, device=residual.device
+            comb_mix_out = _persistent_xpu_mhc_buffer(
+                self,
+                "comb_mix",
+                (num_tokens, 4, 4),
+                torch.float32,
+                residual.device,
             )
-            layer_input_out = torch.empty(
+            layer_input_out = _persistent_xpu_mhc_buffer(
+                self,
+                "layer_input",
                 (num_tokens, hidden_size),
-                dtype=torch.bfloat16,
-                device=residual.device,
+                torch.bfloat16,
+                residual.device,
             )
             return _xpu_native_mhc_pre_into(
                 residual,
@@ -402,7 +432,13 @@ class MHCPostOp(CustomOp):
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
         if _use_xpu_native_mhc("mhc_post"):
-            out = torch.empty_like(residual)
+            out = _persistent_xpu_mhc_buffer(
+                self,
+                "residual",
+                tuple(residual.shape),
+                residual.dtype,
+                residual.device,
+            )
             return _xpu_native_mhc_post_into(
                 x, residual, post_layer_mix, comb_res_mix, out
             )
@@ -512,10 +548,14 @@ class HCHeadOp(CustomOp):
         hs_flat = hidden_states.view(-1, hc_mult, hidden_size)
         num_tokens = hs_flat.shape[0]
 
-        out = torch.empty(
-            num_tokens, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
-        )
         if _use_xpu_native_mhc("hc_head_fused"):
+            out = _persistent_xpu_mhc_buffer(
+                self,
+                "head",
+                (num_tokens, hidden_size),
+                torch.bfloat16,
+                hidden_states.device,
+            )
             _xpu_native_hc_head_into(
                 hs_flat,
                 hc_fn,
@@ -526,6 +566,12 @@ class HCHeadOp(CustomOp):
                 hc_eps,
             )
         else:
+            out = torch.empty(
+                num_tokens,
+                hidden_size,
+                dtype=torch.bfloat16,
+                device=hidden_states.device,
+            )
             torch.ops.vllm.hc_head_triton(
                 hs_flat,
                 hc_fn,
@@ -707,17 +753,33 @@ class MHCFusedPostPreOp(CustomOp):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if _use_xpu_native_mhc("mhc_fused_post_pre"):
             num_tokens, _, hidden_size = residual.shape
-            residual_out = torch.empty_like(residual)
-            post_mix_out = torch.empty(
-                (num_tokens, 4, 1), dtype=torch.float32, device=residual.device
+            residual_out = _persistent_xpu_mhc_buffer(
+                self,
+                "residual",
+                tuple(residual.shape),
+                residual.dtype,
+                residual.device,
             )
-            comb_mix_out = torch.empty(
-                (num_tokens, 4, 4), dtype=torch.float32, device=residual.device
+            post_mix_out = _persistent_xpu_mhc_buffer(
+                self,
+                "post_mix",
+                (num_tokens, 4, 1),
+                torch.float32,
+                residual.device,
             )
-            layer_input_out = torch.empty(
+            comb_mix_out = _persistent_xpu_mhc_buffer(
+                self,
+                "comb_mix",
+                (num_tokens, 4, 4),
+                torch.float32,
+                residual.device,
+            )
+            layer_input_out = _persistent_xpu_mhc_buffer(
+                self,
+                "layer_input",
                 (num_tokens, hidden_size),
-                dtype=torch.bfloat16,
-                device=residual.device,
+                torch.bfloat16,
+                residual.device,
             )
             return _xpu_native_mhc_fused_post_pre_into(
                 x,
