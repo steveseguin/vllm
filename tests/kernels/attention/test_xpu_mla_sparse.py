@@ -4,10 +4,14 @@
 import pytest
 import torch
 
+from vllm.models.deepseek_v4.common.ops.cache_utils import (
+    quantize_and_insert_k_cache,
+)
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     _pack_workspace_indices,
     dequant_gather_slots,
     dequant_gather_slots_into_workspace,
+    direct_fp8_sparse_attention,
 )
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
 
@@ -170,9 +174,7 @@ def test_dequant_gather_writes_workspace_subranges_and_replays():
     )
     swa_backing = torch.full((num_tokens, 128), -1, dtype=torch.int32, device=device)
     swa_indices = swa_backing[:, :swa_width]
-    swa_indices.copy_(
-        torch.tensor([[3, 8], [-1, 4]], dtype=torch.int32, device=device)
-    )
+    swa_indices.copy_(torch.tensor([[3, 8], [-1, 4]], dtype=torch.int32, device=device))
 
     expected_topk = torch.empty(
         (num_tokens * topk_width, 512), dtype=torch.bfloat16, device=device
@@ -180,9 +182,7 @@ def test_dequant_gather_writes_workspace_subranges_and_replays():
     expected_swa = torch.empty(
         (num_tokens * swa_width, 512), dtype=torch.bfloat16, device=device
     )
-    dequant_gather_slots(
-        expected_topk, cache, topk_indices.flatten(), block_size
-    )
+    dequant_gather_slots(expected_topk, cache, topk_indices.flatten(), block_size)
     dequant_gather_slots(expected_swa, cache, swa_indices.flatten(), block_size)
 
     workspace = torch.empty(
@@ -218,14 +218,10 @@ def test_dequant_gather_writes_workspace_subranges_and_replays():
     topk_indices.copy_(
         torch.tensor([[1, -1, 6], [8, 0, 3]], dtype=torch.int32, device=device)
     )
-    swa_indices.copy_(
-        torch.tensor([[2, 7], [5, -1]], dtype=torch.int32, device=device)
-    )
+    swa_indices.copy_(torch.tensor([[2, 7], [5, -1]], dtype=torch.int32, device=device))
     graph.replay()
     torch.xpu.synchronize()
-    dequant_gather_slots(
-        expected_topk, cache, topk_indices.flatten(), block_size
-    )
+    dequant_gather_slots(expected_topk, cache, topk_indices.flatten(), block_size)
     dequant_gather_slots(expected_swa, cache, swa_indices.flatten(), block_size)
     torch.testing.assert_close(
         workspace[:, :topk_width],
@@ -239,6 +235,165 @@ def test_dequant_gather_writes_workspace_subranges_and_replays():
     )
     graph.reset()
     torch.xpu.synchronize()
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")
+def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
+    device = torch.device("xpu")
+    torch.manual_seed(1234)
+    num_tokens = 2
+    num_heads = 64
+    block_size = 4
+    num_rows = 12
+    num_blocks = num_rows // block_size
+
+    compressed_values = torch.randn(
+        (num_rows, 512), dtype=torch.bfloat16, device=device
+    )
+    swa_values = torch.randn((num_rows, 512), dtype=torch.bfloat16, device=device)
+    compressed_cache = torch.zeros(
+        (num_blocks, block_size, 584), dtype=torch.uint8, device=device
+    )
+    swa_cache = torch.zeros_like(compressed_cache)
+    slots = torch.arange(num_rows, dtype=torch.int64, device=device)
+    quantize_and_insert_k_cache(
+        compressed_values, compressed_cache.view(num_blocks, -1), slots, block_size
+    )
+    quantize_and_insert_k_cache(
+        swa_values, swa_cache.view(num_blocks, -1), slots, block_size
+    )
+
+    # Match production's short logical views into wider persistent buffers.
+    compressed_backing = torch.full(
+        (num_tokens, 128), -1, dtype=torch.int32, device=device
+    )
+    compressed_indices = compressed_backing[:, :3]
+    compressed_indices.copy_(
+        torch.tensor([[1, 7, 5], [10, 3, 8]], dtype=torch.int32, device=device)
+    )
+    swa_backing = torch.full((num_tokens, 128), -1, dtype=torch.int32, device=device)
+    swa_indices = swa_backing[:, :4]
+    swa_indices.copy_(
+        torch.tensor([[2, 9, 4, 6], [11, 0, 5, 7]], dtype=torch.int32, device=device)
+    )
+    compressed_lens = torch.tensor([2, 3], dtype=torch.int32, device=device)
+    swa_lens = torch.tensor([3, 2], dtype=torch.int32, device=device)
+    q = torch.randn((num_tokens, num_heads, 512), dtype=torch.bfloat16, device=device)
+    attn_sink = torch.linspace(-1.0, 1.0, num_heads, dtype=torch.float32, device=device)
+    out = torch.empty_like(q)
+
+    def reference() -> torch.Tensor:
+        workspace = torch.empty(
+            (num_tokens, 7, 512), dtype=torch.bfloat16, device=device
+        )
+        dequant_gather_slots_into_workspace(
+            workspace,
+            compressed_cache,
+            compressed_indices,
+            block_size,
+            out_slot_offset=0,
+        )
+        dequant_gather_slots_into_workspace(
+            workspace,
+            swa_cache,
+            swa_indices,
+            block_size,
+            out_slot_offset=3,
+        )
+        packed = _pack_workspace_indices(num_tokens, 3, 4, compressed_lens, swa_lens)
+        ref, _, lse = triton_bf16_mla_sparse_interface(
+            q,
+            workspace.view(-1, 1, 512),
+            packed.unsqueeze(1),
+            512**-0.5,
+            d_v=512,
+            block_dpe=0,
+        )
+        return (ref * torch.sigmoid(lse - attn_sink.unsqueeze(0)).unsqueeze(-1)).to(
+            ref.dtype
+        )
+
+    direct_fp8_sparse_attention(
+        q,
+        compressed_cache,
+        compressed_indices,
+        compressed_lens,
+        swa_cache,
+        swa_indices,
+        swa_lens,
+        attn_sink,
+        512**-0.5,
+        out,
+    )
+    expected = reference()
+    torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        direct_fp8_sparse_attention(
+            q,
+            compressed_cache,
+            compressed_indices,
+            compressed_lens,
+            swa_cache,
+            swa_indices,
+            swa_lens,
+            attn_sink,
+            512**-0.5,
+            out,
+        )
+    q.copy_(torch.randn_like(q))
+    compressed_indices.copy_(
+        torch.tensor([[4, 0, 6], [2, 9, 1]], dtype=torch.int32, device=device)
+    )
+    swa_indices.copy_(
+        torch.tensor([[8, 3, 10, 1], [7, 5, 0, 11]], dtype=torch.int32, device=device)
+    )
+    compressed_lens.copy_(torch.tensor([3, 1], dtype=torch.int32, device=device))
+    swa_lens.copy_(torch.tensor([2, 4], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.xpu.synchronize()
+    expected = reference()
+    torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
+    graph.reset()
+    torch.xpu.synchronize()
+
+    swa_only_lens = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    swa_only_out = torch.empty_like(q)
+    direct_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        swa_indices,
+        swa_only_lens,
+        attn_sink,
+        512**-0.5,
+        swa_only_out,
+    )
+    assert torch.isfinite(swa_only_out).all()
+    torch.testing.assert_close(swa_only_out[0], torch.zeros_like(swa_only_out[0]))
+
+    swa_workspace = torch.empty(
+        (num_tokens, 4, 512), dtype=torch.bfloat16, device=device
+    )
+    dequant_gather_slots_into_workspace(
+        swa_workspace, swa_cache, swa_indices, block_size, out_slot_offset=0
+    )
+    swa_packed = _pack_workspace_indices(num_tokens, 0, 4, None, swa_only_lens)
+    swa_ref, _, swa_lse = triton_bf16_mla_sparse_interface(
+        q,
+        swa_workspace.view(-1, 1, 512),
+        swa_packed.unsqueeze(1),
+        512**-0.5,
+        d_v=512,
+        block_dpe=0,
+    )
+    swa_ref = (
+        swa_ref * torch.sigmoid(swa_lse - attn_sink.unsqueeze(0)).unsqueeze(-1)
+    ).to(swa_ref.dtype)
+    torch.testing.assert_close(swa_only_out[1], swa_ref[1], atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")

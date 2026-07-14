@@ -7,6 +7,8 @@ then reuse the BF16 sparse MLA attention kernel (xpu_sparse_mla_bf16).
 This keeps the external KV cache layout identical to CUDA/ROCm.
 """
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -21,6 +23,286 @@ TOKEN_SCALE_DIM = 8  # UE8M0 scales per token
 QUANT_BLOCK_SIZE = 64  # Elements per quant block
 OUTPUT_DIM = 512  # = TOKEN_FP8_DIM + TOKEN_BF16_DIM after dequant
 TOKEN_DATA_SIZE = TOKEN_FP8_DIM + TOKEN_BF16_DIM * 2  # 576 bytes per token
+USE_DIRECT_FP8_ATTENTION = os.getenv("VLLM_XPU_V4_DIRECT_FP8_ATTN", "0") == "1"
+
+
+@triton.jit
+def _fp8_sparse_attn_decode_kernel(
+    q_ptr,
+    compressed_cache_ptr,
+    compressed_indices_ptr,
+    compressed_lens_ptr,
+    swa_cache_ptr,
+    swa_indices_ptr,
+    swa_lens_ptr,
+    attn_sink_ptr,
+    out_ptr,
+    q_token_stride: tl.int64,
+    q_head_stride: tl.int64,
+    compressed_cache_block_stride: tl.int64,
+    compressed_indices_token_stride: tl.int64,
+    compressed_indices_slot_stride: tl.int64,
+    swa_cache_block_stride: tl.int64,
+    swa_indices_token_stride: tl.int64,
+    swa_indices_slot_stride: tl.int64,
+    out_token_stride: tl.int64,
+    out_head_stride: tl.int64,
+    compressed_num_rows,
+    swa_num_rows,
+    compressed_block_size,
+    swa_block_size,
+    sm_scale,
+    num_heads,
+    HAS_COMPRESSED: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Decode directly from paged UE8M0 FP8 caches at runtime valid lengths."""
+    token_idx = tl.program_id(0)
+    head_block = tl.program_id(1)
+
+    head_offsets = head_block * BLOCK_H + tl.arange(0, BLOCK_H)
+    head_mask = head_offsets < num_heads
+    nope_offsets = tl.arange(0, 512)
+    nope_mask = nope_offsets < 448
+    rope_offsets = tl.arange(0, 64)
+
+    q_row_ptr = (
+        q_ptr + token_idx * q_token_stride + head_offsets[:, None] * q_head_stride
+    )
+    q_nope = tl.load(
+        q_row_ptr + nope_offsets[None, :],
+        mask=head_mask[:, None] & nope_mask[None, :],
+        other=0.0,
+    )
+    q_rope = tl.load(
+        q_row_ptr + 448 + rope_offsets[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    )
+
+    neg_large = -1.0e30
+    m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    acc_nope = tl.zeros((BLOCK_H, 512), dtype=tl.float32)
+    acc_rope = tl.zeros((BLOCK_H, 64), dtype=tl.float32)
+    k_offsets = tl.arange(0, BLOCK_K)
+    zero_nope = tl.zeros((BLOCK_K, 512), dtype=tl.bfloat16)
+    zero_rope = tl.zeros((BLOCK_K, 64), dtype=tl.bfloat16)
+
+    swa_len = tl.load(swa_lens_ptr + token_idx)
+    for k_start in tl.range(0, swa_len, BLOCK_K):
+        k_pos = k_start + k_offsets
+        in_range = k_pos < swa_len
+        slots = tl.load(
+            swa_indices_ptr
+            + token_idx * swa_indices_token_stride
+            + k_pos * swa_indices_slot_stride,
+            mask=in_range,
+            other=-1,
+        )
+        valid = in_range & (slots >= 0) & (slots < swa_num_rows)
+        safe_slots = tl.where(valid, slots, 0).to(tl.int64)
+        block_idx = safe_slots // swa_block_size
+        pos_in_block = safe_slots % swa_block_size
+        cache_block_ptr = swa_cache_ptr + block_idx * swa_cache_block_stride
+        token_data_ptr = cache_block_ptr + pos_in_block * 576
+        token_scale_ptr = cache_block_ptr + swa_block_size * 576 + pos_in_block * 8
+
+        x_uint8 = tl.load(
+            token_data_ptr[:, None] + nope_offsets[None, :],
+            mask=valid[:, None] & nope_mask[None, :],
+            other=0,
+        )
+        x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
+        encoded_scales = tl.load(
+            token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
+            mask=valid[:, None] & nope_mask[None, :],
+            other=127,
+        )
+        scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
+        k_nope = x_fp8.to(tl.bfloat16) * scales.to(tl.bfloat16)
+        k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
+        k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
+
+        rope_ptr = (token_data_ptr + 448).to(tl.pointer_type(tl.bfloat16))
+        k_rope = tl.load(
+            rope_ptr[:, None] + rope_offsets[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        k_rope = tl.where(valid[:, None], k_rope, zero_rope)
+        k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
+
+        scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(q_rope, tl.trans(k_rope))
+        scores *= sm_scale * 1.4426950408889634
+        scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
+        m_block = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_block)
+        alpha = tl.exp2(m_i - m_new)
+        p = tl.exp2(scores - m_new[:, None])
+        p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc_nope = acc_nope * alpha[:, None] + tl.dot(p.to(k_nope.dtype), k_nope)
+        acc_rope = acc_rope * alpha[:, None] + tl.dot(p.to(k_rope.dtype), k_rope)
+        m_i = m_new
+
+    if HAS_COMPRESSED:
+        compressed_len = tl.load(compressed_lens_ptr + token_idx)
+        for k_start in tl.range(0, compressed_len, BLOCK_K):
+            k_pos = k_start + k_offsets
+            in_range = k_pos < compressed_len
+            slots = tl.load(
+                compressed_indices_ptr
+                + token_idx * compressed_indices_token_stride
+                + k_pos * compressed_indices_slot_stride,
+                mask=in_range,
+                other=-1,
+            )
+            valid = in_range & (slots >= 0) & (slots < compressed_num_rows)
+            safe_slots = tl.where(valid, slots, 0).to(tl.int64)
+            block_idx = safe_slots // compressed_block_size
+            pos_in_block = safe_slots % compressed_block_size
+            cache_block_ptr = (
+                compressed_cache_ptr + block_idx * compressed_cache_block_stride
+            )
+            token_data_ptr = cache_block_ptr + pos_in_block * 576
+            token_scale_ptr = (
+                cache_block_ptr + compressed_block_size * 576 + pos_in_block * 8
+            )
+
+            x_uint8 = tl.load(
+                token_data_ptr[:, None] + nope_offsets[None, :],
+                mask=valid[:, None] & nope_mask[None, :],
+                other=0,
+            )
+            x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
+            encoded_scales = tl.load(
+                token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
+                mask=valid[:, None] & nope_mask[None, :],
+                other=127,
+            )
+            scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
+            k_nope = x_fp8.to(tl.bfloat16) * scales.to(tl.bfloat16)
+            k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
+            k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
+
+            rope_ptr = (token_data_ptr + 448).to(tl.pointer_type(tl.bfloat16))
+            k_rope = tl.load(
+                rope_ptr[:, None] + rope_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            k_rope = tl.where(valid[:, None], k_rope, zero_rope)
+            k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
+
+            scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(q_rope, tl.trans(k_rope))
+            scores *= sm_scale * 1.4426950408889634
+            scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
+            m_block = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_block)
+            alpha = tl.exp2(m_i - m_new)
+            p = tl.exp2(scores - m_new[:, None])
+            p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc_nope = acc_nope * alpha[:, None] + tl.dot(p.to(k_nope.dtype), k_nope)
+            acc_rope = acc_rope * alpha[:, None] + tl.dot(p.to(k_rope.dtype), k_rope)
+            m_i = m_new
+
+    sink = tl.load(attn_sink_ptr + head_offsets, mask=head_mask, other=neg_large)
+    sink = sink.to(tl.float32) * 1.4426950408889634
+    m_final = tl.maximum(m_i, sink)
+    alpha = tl.exp2(m_i - m_final)
+    l_final = l_i * alpha + tl.exp2(sink - m_final)
+    denom = tl.maximum(l_final, 1.0e-30)
+    out_nope = (acc_nope * alpha[:, None]) / denom[:, None]
+    out_rope = (acc_rope * alpha[:, None]) / denom[:, None]
+
+    out_row_ptr = (
+        out_ptr + token_idx * out_token_stride + head_offsets[:, None] * out_head_stride
+    )
+    tl.store(
+        out_row_ptr + nope_offsets[None, :],
+        out_nope,
+        mask=head_mask[:, None] & nope_mask[None, :],
+    )
+    tl.store(
+        out_row_ptr + 448 + rope_offsets[None, :],
+        out_rope,
+        mask=head_mask[:, None],
+    )
+
+
+def direct_fp8_sparse_attention(
+    q: torch.Tensor,
+    compressed_cache: torch.Tensor | None,
+    compressed_indices: torch.Tensor | None,
+    compressed_lens: torch.Tensor | None,
+    swa_cache: torch.Tensor,
+    swa_indices: torch.Tensor,
+    swa_lens: torch.Tensor,
+    attn_sink: torch.Tensor,
+    sm_scale: float,
+    out: torch.Tensor,
+) -> None:
+    """Run sparse MLA directly from FP8 caches without a BF16 workspace."""
+    assert q.ndim == 3 and q.shape[-1] == OUTPUT_DIM
+    assert out.shape == q.shape and out.dtype == torch.bfloat16
+    assert swa_indices.ndim == 2 and swa_indices.shape[0] == q.shape[0]
+    assert swa_indices.dtype == torch.int32
+    assert swa_lens.ndim == 1 and swa_lens.shape[0] == q.shape[0]
+    assert attn_sink.ndim == 1 and attn_sink.shape[0] >= q.shape[1]
+    assert attn_sink.is_contiguous()
+
+    has_compressed = compressed_cache is not None
+    if has_compressed:
+        assert compressed_indices is not None and compressed_lens is not None
+        assert compressed_indices.ndim == 2
+        assert compressed_indices.shape[0] == q.shape[0]
+        assert compressed_indices.dtype == torch.int32
+        assert compressed_lens.ndim == 1
+        assert compressed_lens.shape[0] == q.shape[0]
+    else:
+        compressed_cache = swa_cache
+        compressed_indices = swa_indices
+        compressed_lens = swa_lens
+
+    assert compressed_cache is not None
+    assert compressed_indices is not None
+    assert compressed_lens is not None
+    block_h = 16
+    block_k = 16
+    _fp8_sparse_attn_decode_kernel[(q.shape[0], triton.cdiv(q.shape[1], block_h))](
+        q,
+        compressed_cache,
+        compressed_indices,
+        compressed_lens,
+        swa_cache,
+        swa_indices,
+        swa_lens,
+        attn_sink,
+        out,
+        q_token_stride=q.stride(0),
+        q_head_stride=q.stride(1),
+        compressed_cache_block_stride=compressed_cache.stride(0),
+        compressed_indices_token_stride=compressed_indices.stride(0),
+        compressed_indices_slot_stride=compressed_indices.stride(1),
+        swa_cache_block_stride=swa_cache.stride(0),
+        swa_indices_token_stride=swa_indices.stride(0),
+        swa_indices_slot_stride=swa_indices.stride(1),
+        out_token_stride=out.stride(0),
+        out_head_stride=out.stride(1),
+        compressed_num_rows=compressed_cache.shape[0] * compressed_cache.shape[1],
+        swa_num_rows=swa_cache.shape[0] * swa_cache.shape[1],
+        compressed_block_size=compressed_cache.shape[1],
+        swa_block_size=swa_cache.shape[1],
+        sm_scale=sm_scale,
+        num_heads=q.shape[1],
+        HAS_COMPRESSED=has_compressed,
+        BLOCK_H=block_h,
+        BLOCK_K=block_k,
+        num_warps=8,
+    )
 
 
 @triton.jit
@@ -290,6 +572,23 @@ def xpu_sparse_decode_fp8(
 
     swa_idx_2d = swa_indices.squeeze(1) if swa_indices.dim() == 3 else swa_indices
     max_swa = swa_idx_2d.shape[1]
+
+    if USE_DIRECT_FP8_ATTENTION:
+        topk_indices_i32 = None if topk_idx_2d is None else topk_idx_2d.to(torch.int32)
+        swa_indices_i32 = swa_idx_2d.to(torch.int32)
+        direct_fp8_sparse_attention(
+            q=q,
+            compressed_cache=kv_cache if not swa_only else None,
+            compressed_indices=topk_indices_i32,
+            compressed_lens=topk_lens if not swa_only else None,
+            swa_cache=swa_kv_cache,
+            swa_indices=swa_indices_i32,
+            swa_lens=swa_lens,
+            attn_sink=attn_sink,
+            sm_scale=softmax_scale,
+            out=out,
+        )
+        return
 
     K_total = max_topk + max_swa
 
