@@ -73,7 +73,7 @@ def _bf16_mla_sparse_kernel(
             q_buffer + off_qpe, mask=(mask_h[:, None]) & (mask_dpe[None, :]), other=0.0
         )
 
-    e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
+    e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - 1.0e30
     e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
     acc = tl.zeros([BLOCK_H, BLOCK_DV], dtype=tl.float32)
 
@@ -122,7 +122,7 @@ def _bf16_mla_sparse_kernel(
 
         # apply scaling
         qk *= sm_scale
-        qk = tl.where((mask_h[:, None]) & (mask_kv[None, :]), qk, -float("inf"))
+        qk = tl.where((mask_h[:, None]) & (mask_kv[None, :]), qk, -1.0e30)
 
         # load v
         mask_v_d = offs_dv < dim_v

@@ -4,6 +4,9 @@
 import pytest
 import torch
 
+from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
+    _pack_workspace_indices,
+)
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
 
 
@@ -73,6 +76,91 @@ def reference_mla_sparse_prefill(
     lonely_q_mask = orig_lse == float("-inf")  # [s_q, h_q]
     orig_lse[lonely_q_mask] = float("+inf")
     return (out.to(kv.dtype), out, max_logits, orig_lse)
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")
+def test_pack_sparse_decode_workspace_indices():
+    device = torch.device("xpu")
+    topk_lens = torch.tensor([2, 0, 3], dtype=torch.int32, device=device)
+    swa_lens = torch.tensor([1, 2, 0], dtype=torch.int32, device=device)
+
+    actual = _pack_workspace_indices(
+        num_tokens=3,
+        max_topk=4,
+        max_swa=3,
+        topk_lens=topk_lens,
+        swa_lens=swa_lens,
+    )
+
+    expected = torch.full((3, 16), -1, dtype=torch.int32, device=device)
+    expected[0, :3] = torch.tensor([0, 1, 4], dtype=torch.int32, device=device)
+    expected[1, :2] = torch.tensor([11, 12], dtype=torch.int32, device=device)
+    expected[2, :3] = torch.tensor([14, 15, 16], dtype=torch.int32, device=device)
+    torch.testing.assert_close(actual, expected)
+
+    swa_only = _pack_workspace_indices(
+        num_tokens=3,
+        max_topk=0,
+        max_swa=3,
+        topk_lens=None,
+        swa_lens=torch.tensor([1, 3, 0], dtype=torch.int32, device=device),
+    )
+    expected_swa_only = torch.full((3, 16), -1, dtype=torch.int32, device=device)
+    expected_swa_only[0, 0] = 0
+    expected_swa_only[1, :3] = torch.tensor([3, 4, 5], dtype=torch.int32, device=device)
+    torch.testing.assert_close(swa_only, expected_swa_only)
+
+    # Command graph replay must read the current device-side lengths instead
+    # of retaining the dummy values used during capture.
+    graph_topk_lens = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    graph_swa_lens = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    _pack_workspace_indices(2, 4, 3, graph_topk_lens, graph_swa_lens)  # warmup
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        captured = _pack_workspace_indices(2, 4, 3, graph_topk_lens, graph_swa_lens)
+    graph.replay()
+    torch.xpu.synchronize()
+
+    expected_captured = torch.full((2, 16), -1, dtype=torch.int32, device=device)
+    expected_captured[1, :3] = torch.tensor(
+        [7, 11, 12], dtype=torch.int32, device=device
+    )
+    torch.testing.assert_close(captured, expected_captured)
+
+    graph_topk_lens.copy_(torch.tensor([3, 0], dtype=torch.int32, device=device))
+    graph_swa_lens.copy_(torch.tensor([1, 3], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.xpu.synchronize()
+    expected_captured.fill_(-1)
+    expected_captured[0, :4] = torch.tensor(
+        [0, 1, 2, 4], dtype=torch.int32, device=device
+    )
+    expected_captured[1, :3] = torch.tensor(
+        [11, 12, 13], dtype=torch.int32, device=device
+    )
+    torch.testing.assert_close(captured, expected_captured)
+    graph.reset()
+    torch.xpu.synchronize()
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")
+def test_bf16_triton_sparse_mla_masked_chunks():
+    device = torch.device("xpu")
+    dtype = torch.bfloat16
+    q = torch.randn((2, 64, 576), dtype=dtype, device=device)
+    kv = torch.randn((4, 1, 576), dtype=dtype, device=device)
+    indices = torch.full((2, 1, 32), -1, dtype=torch.int32, device=device)
+    indices[0, 0, 16:18] = torch.tensor([1, 3], dtype=torch.int32, device=device)
+
+    out, _, _ = triton_bf16_mla_sparse_interface(q, kv, indices, 576**-0.5, d_v=512)
+    reference, _, _, _ = reference_mla_sparse_prefill(
+        q, kv, indices, 576**-0.5, d_v=512
+    )
+
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out[0], reference[0], atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out[1], torch.zeros_like(out[1]))
 
 
 @pytest.mark.parametrize("device_str", ["xpu"])
