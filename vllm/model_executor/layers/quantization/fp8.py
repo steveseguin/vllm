@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -90,6 +91,11 @@ if TYPE_CHECKING:
 ACTIVATION_SCHEMES = ["static", "dynamic"]
 
 logger = init_logger(__name__)
+
+_LOG_XPU_FP8_LINEAR_SHAPES = os.getenv(
+    "VLLM_XPU_LOG_FP8_LINEAR_SHAPES", "0"
+) == "1"
+_logged_xpu_fp8_linear_shapes: set[tuple[Any, ...]] = set()
 
 
 class Fp8Config(QuantizationConfig):
@@ -449,6 +455,32 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if _LOG_XPU_FP8_LINEAR_SHAPES and current_platform.is_xpu():
+            weight = layer.weight
+            weight_scale = getattr(
+                layer,
+                "weight_scale_inv",
+                getattr(layer, "weight_scale", None),
+            )
+            trace_key = (
+                getattr(layer, "prefix", ""),
+                tuple(x.shape),
+                tuple(weight.shape),
+                None if weight_scale is None else tuple(weight_scale.shape),
+                type(self.fp8_linear).__name__,
+            )
+            if trace_key not in _logged_xpu_fp8_linear_shapes:
+                _logged_xpu_fp8_linear_shapes.add(trace_key)
+                logger.info(
+                    "XPU FP8 linear shape: prefix=%s x=%s weight=%s "
+                    "weight_scale=%s backend=%s",
+                    trace_key[0],
+                    trace_key[1],
+                    trace_key[2],
+                    trace_key[3],
+                    trace_key[4],
+                )
+
         # if batch invariant mode is enabled, prefer direct FP8 path
         # we will use BF16 dequant when direct FP8 is not supported.
         if envs.VLLM_BATCH_INVARIANT:
