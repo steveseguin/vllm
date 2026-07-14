@@ -197,8 +197,11 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             if self.compress_ratio == 4:
                 # C4A: local indices differ per layer (filled by Indexer).
                 assert self.topk_indices_buffer is not None
+                assert self.indexer is not None
                 global_indices, topk_lens = compute_global_topk_indices_and_lens(
-                    self.topk_indices_buffer[:num_decode_tokens],
+                    self.topk_indices_buffer[
+                        :num_decode_tokens, : self.indexer.topk_tokens
+                    ],
                     swa_metadata.token_to_req_indices,
                     attn_metadata.block_table[:num_decodes],
                     block_size,
@@ -264,7 +267,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         if not swa_only:
             if self.compress_ratio == 4:
                 assert self.topk_indices_buffer is not None
-                topk_indices = self.topk_indices_buffer[num_decode_tokens:]
+                assert self.indexer is not None
+                topk_indices = self.topk_indices_buffer[
+                    num_decode_tokens:, : self.indexer.topk_tokens
+                ]
                 topk_indices = topk_indices[:num_prefill_tokens]
             else:
                 # C128A: pre-computed during metadata build.

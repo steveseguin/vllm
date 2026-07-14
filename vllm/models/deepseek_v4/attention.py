@@ -46,6 +46,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.compressor import DeepseekCompressor
+from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
     maybe_execute_in_parallel,
@@ -720,6 +721,14 @@ class DeepseekV4Indexer(nn.Module):
         self.max_model_len = (
             vllm_config.model_config.max_model_len // self.compress_ratio
         )
+        if current_platform.is_xpu():
+            # C4A cannot select more compressed tokens than can exist in the
+            # configured context.  Keeping config.index_topk=512 for a 1,024
+            # token context made the XPU decode path dequantize and attend 256
+            # sentinel slots in every C4A layer (max compressed length is 256).
+            # Bound only the XPU implementation here; longer contexts retain
+            # the checkpoint's requested top-k unchanged.
+            self.topk_tokens = min(self.topk_tokens, self.max_model_len)
         self.prefix = prefix
 
         self.max_total_seq_len = (
