@@ -16,6 +16,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -61,6 +62,8 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+
+USE_TP4_RING_MHC_POST = os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
 
 
 class DeepseekV4MLP(nn.Module):
@@ -611,6 +614,10 @@ class DeepseekV4MoE(nn.Module):
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         )
+        if USE_TP4_RING_MHC_POST and self.use_mega_moe:
+            raise RuntimeError(
+                "TP4 ring/MHC-post fusion currently requires the XPU fused-MoE path"
+            )
         if self.use_mega_moe and not vllm_config.parallel_config.enable_expert_parallel:
             raise NotImplementedError(
                 "DeepSeek V4 MegaMoE currently requires expert parallel. "
@@ -743,7 +750,12 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=self.gate.tid2eid,
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
+            reduce_results=not USE_TP4_RING_MHC_POST,
         )
+        if USE_TP4_RING_MHC_POST and not self.experts.moe_config.skip_final_all_reduce:
+            raise RuntimeError(
+                "TP4 ring/MHC-post fusion requires an unreduced fused-MoE output"
+            )
 
     def forward(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
@@ -836,6 +848,21 @@ class DeepseekV4DecoderLayer(nn.Module):
             aux_stream_list=aux_stream_list,
         )
         self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
+        self.use_tp4_ring_mhc_post = USE_TP4_RING_MHC_POST
+        if self.use_tp4_ring_mhc_post:
+            if not hasattr(torch.ops._xpu_C, "tp4_oneccl_allreduce_mhc_post_out"):
+                raise RuntimeError(
+                    "TP4 ring/MHC-post fusion requires the custom "
+                    "tp4_oneccl_allreduce_mhc_post_out XPU operator"
+                )
+            if get_tensor_model_parallel_world_size() != 4:
+                raise RuntimeError(
+                    "TP4 ring/MHC-post fusion requires tensor parallel size 4"
+                )
+            self.attn.wo_b.reduce_results = False
+        self._tp4_ring_mhc_buffers: dict[
+            tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor
+        ] = {}
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -893,7 +920,66 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.use_mhc_norm_fusion = (
             os.environ.get("VLLM_XPU_V4_MHC_NORM_FUSION", "0") == "1"
             and hasattr(torch.ops._xpu_C, "mhc_fused_post_pre_norm")
+            and not self.use_tp4_ring_mhc_post
         )
+
+    def _tp4_ring_mhc_buffer(self, residual: torch.Tensor) -> torch.Tensor:
+        key = (tuple(residual.shape), residual.dtype, residual.device)
+        out = self._tp4_ring_mhc_buffers.get(key)
+        if out is None:
+            out = torch.empty_like(residual)
+            self._tp4_ring_mhc_buffers[key] = out
+        return out
+
+    def _tp4_ring_post(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            x.shape == (1, self.hidden_size)
+            and residual.shape == (1, self.hc_mult, self.hidden_size)
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and post.is_contiguous()
+            and comb.is_contiguous()
+        ):
+            out = self._tp4_ring_mhc_buffer(residual)
+            torch.ops._xpu_C.tp4_oneccl_allreduce_mhc_post_out(
+                x, residual, post, comb, out
+            )
+            return out
+
+        reduced = tensor_model_parallel_all_reduce(x)
+        return self.mhc_post(reduced, residual, post, comb)
+
+    def _tp4_ring_post_pre(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        residual_cur = self._tp4_ring_post(x, residual, post, comb)
+        post_cur, comb_cur, layer_input = self.mhc_pre(
+            residual_cur,
+            fn,
+            hc_scale,
+            hc_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+        )
+        return residual_cur, post_cur, comb_cur, layer_input
 
     def hc_pre(
         self,
@@ -922,6 +1008,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
+        if self.use_tp4_ring_mhc_post:
+            return self._tp4_ring_post(x, residual, post, comb)
         return self.mhc_post(x, residual, post, comb)
 
     def forward(
@@ -944,45 +1032,67 @@ class DeepseekV4DecoderLayer(nn.Module):
                 x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
             )
         else:
-            residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
-                x,
-                residual,
-                post_mix,
-                res_mix,
-                self.hc_attn_fn,
-                self.hc_attn_scale,
-                self.hc_attn_base,
-                self.rms_norm_eps,
-                self.hc_eps,
-                self.hc_eps,
-                self.hc_post_alpha,
-                self.hc_sinkhorn_iters,
-                norm_weight=self.attn_norm.weight.data
-                if use_mhc_norm_fusion
-                else None,
-                norm_eps=self.attn_norm.variance_epsilon,
-            )
+            if self.use_tp4_ring_mhc_post:
+                residual, post_mix, res_mix, x = self._tp4_ring_post_pre(
+                    x,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                )
+            else:
+                residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
+                    x,
+                    residual,
+                    post_mix,
+                    res_mix,
+                    self.hc_attn_fn,
+                    self.hc_attn_scale,
+                    self.hc_attn_base,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    norm_weight=self.attn_norm.weight.data
+                    if use_mhc_norm_fusion
+                    else None,
+                    norm_eps=self.attn_norm.variance_epsilon,
+                )
 
         if not attn_norm_fused:
             x = self.attn_norm(x)
         x = self.attn(positions, x, None)
 
-        residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
-            x,
-            residual,
-            post_mix,
-            res_mix,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            self.rms_norm_eps,
-            self.hc_eps,
-            self.hc_eps,
-            self.hc_post_alpha,
-            self.hc_sinkhorn_iters,
-            norm_weight=self.ffn_norm.weight.data if use_mhc_norm_fusion else None,
-            norm_eps=self.ffn_norm.variance_epsilon,
-        )
+        if self.use_tp4_ring_mhc_post:
+            residual, post_mix, res_mix, x = self._tp4_ring_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+            )
+        else:
+            residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                norm_weight=self.ffn_norm.weight.data if use_mhc_norm_fusion else None,
+                norm_eps=self.ffn_norm.variance_epsilon,
+            )
         if not use_mhc_norm_fusion:
             x = self.ffn_norm(x)
         x = self.ffn(x, input_ids)
@@ -1073,10 +1183,7 @@ class DeepseekV4Model(nn.Module):
         # Pre-hc_head residual stream buffer for speculative drafts. Keep a
         # stable address across captured shapes, but do not allocate or refresh
         # it for ordinary target-only decode.
-        if (
-            get_pp_group().is_last_rank
-            and vllm_config.speculative_config is not None
-        ):
+        if get_pp_group().is_last_rank and vllm_config.speculative_config is not None:
             self._mtp_hidden_buffer = torch.empty(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
