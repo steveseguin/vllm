@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 import torch
 
 # this import will also register the custom ops
@@ -27,6 +29,13 @@ def _has_tilelang_mhc() -> bool:
 
 HAS_TILELANG_MHC = _has_tilelang_mhc()
 HAS_AITER_MHC = is_aiter_found_and_supported()
+
+
+def _use_xpu_native_mhc(op_name: str) -> bool:
+    """Keep the new Xe2 MHC path opt-in until model-level parity is proven."""
+    return os.environ.get("VLLM_XPU_NATIVE_MHC", "0") == "1" and hasattr(
+        torch.ops._xpu_C, op_name
+    )
 
 
 # --8<-- [start:mhc_pre]
@@ -175,6 +184,18 @@ class MHCPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _use_xpu_native_mhc("mhc_pre"):
+            return torch.ops._xpu_C.mhc_pre(
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+            )
         return self.forward_native(
             residual,
             fn,
@@ -260,6 +281,10 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
+        if _use_xpu_native_mhc("mhc_post"):
+            return torch.ops._xpu_C.mhc_post(
+                x, residual, post_layer_mix, comb_res_mix
+            )
         return self.forward_native(
             x,
             residual,
@@ -369,17 +394,28 @@ class HCHeadOp(CustomOp):
         out = torch.empty(
             num_tokens, hidden_size, dtype=torch.bfloat16, device=hidden_states.device
         )
-        torch.ops.vllm.hc_head_triton(
-            hs_flat,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            out,
-            hidden_size,
-            rms_norm_eps,
-            hc_eps,
-            hc_mult,
-        )
+        if _use_xpu_native_mhc("hc_head_fused"):
+            torch.ops._xpu_C.hc_head_fused(
+                hs_flat,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                out,
+                rms_norm_eps,
+                hc_eps,
+            )
+        else:
+            torch.ops.vllm.hc_head_triton(
+                hs_flat,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                out,
+                hidden_size,
+                rms_norm_eps,
+                hc_eps,
+                hc_mult,
+            )
         return out.view(*outer_shape, hidden_size)
 
 
@@ -548,6 +584,21 @@ class MHCFusedPostPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _use_xpu_native_mhc("mhc_fused_post_pre"):
+            return torch.ops._xpu_C.mhc_fused_post_pre(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+            )
         return self.forward_native(
             x,
             residual,
