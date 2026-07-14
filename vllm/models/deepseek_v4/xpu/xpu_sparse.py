@@ -7,6 +7,7 @@ Triton kernels for decode (FP8 dequant + BF16 attention) and prefill
 (BF16 gathered KV + sparse attention).
 """
 
+import os
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -31,6 +32,85 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+
+USE_FP8_WO_A = os.getenv("VLLM_XPU_V4_FP8_WO_A", "0") == "1"
+
+
+def _xpu_fp8_wo_a(
+    o: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    n_local_groups: int,
+    o_lora_rank: int,
+    nope_head_dim: int,
+    rope_head_dim: int,
+    wo_a: torch.nn.Module,
+) -> torch.Tensor:
+    """Run inverse RoPE and grouped WO_A without BF16 weight expansion.
+
+    The checkpoint stores WO_A as 128x128 block-scaled FP8.  The former XPU
+    path cached a BF16 expansion and reread twice as many weight bytes during
+    every decode step.  The XPU extension already provides both halves of the
+    native path: fused inverse-RoPE/UE8M0 activation quantization and block-FP8
+    batched matmul.  Keep cached weight/scale views address-stable for XPU graph
+    replay.
+    """
+    if not hasattr(wo_a, "weight_scale_inv"):
+        raise ValueError("FP8 WO_A requires block scale tensor weight_scale_inv")
+
+    num_tokens, num_heads, head_dim = o.shape
+    assert num_heads % n_local_groups == 0
+    heads_per_group = num_heads // n_local_groups
+    hidden_dim = heads_per_group * head_dim
+    assert hidden_dim % 128 == 0 and o_lora_rank % 128 == 0
+
+    cached = getattr(wo_a, "_dsv4_xpu_fp8_bmm", None)
+    if cached is None:
+        weight = wo_a.weight
+        weight_scale = wo_a.weight_scale_inv
+        assert weight.shape == (n_local_groups * o_lora_rank, hidden_dim)
+        assert weight_scale.shape == (
+            n_local_groups * o_lora_rank // 128,
+            hidden_dim // 128,
+        )
+        # fp8_bmm consumes [G,K,N] weights and [G,K/128,N/128] scales.
+        # Weight remains an NT view; only the tiny scale table is materialized.
+        weight_bmm = weight.view(
+            n_local_groups, o_lora_rank, hidden_dim
+        ).transpose(1, 2)
+        weight_scale_bmm = (
+            weight_scale.view(
+                n_local_groups, o_lora_rank // 128, hidden_dim // 128
+            )
+            .transpose(1, 2)
+            .contiguous()
+        )
+        cached = (weight_bmm, weight_scale_bmm)
+        wo_a._dsv4_xpu_fp8_bmm = cached
+
+    o_fp8, o_scale = torch.ops._xpu_C.deepseek_inv_rope_fp8_quant(
+        o,
+        positions,
+        cos_sin_cache,
+        n_local_groups,
+        heads_per_group,
+        nope_head_dim,
+        rope_head_dim,
+    )
+    z_grouped = torch.ops._xpu_C.fp8_bmm(
+        o_fp8,
+        cached[0],
+        torch.bfloat16,
+        o_scale,
+        cached[1],
+        None,
+    )
+    # [G,T,R] is already the desired flattened order when T=1.  Multi-token
+    # prefill/verifier shapes need the explicit [T,G,R] transform.
+    if num_tokens == 1:
+        return z_grouped.view(1, n_local_groups * o_lora_rank)
+    return z_grouped.permute(1, 0, 2).contiguous().view(num_tokens, -1)
 
 
 @triton.jit
@@ -130,6 +210,19 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         return num_heads
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        if USE_FP8_WO_A:
+            z = _xpu_fp8_wo_a(
+                o,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.n_local_groups,
+                self.o_lora_rank,
+                self.nope_head_dim,
+                self.rope_head_dim,
+                self.wo_a,
+            )
+            return self.wo_b(z)
+
         # XPU uses BF16 reference wo_a path (same as ROCm).
         from vllm.models.deepseek_v4.amd.rocm import rocm_inv_rope_einsum
 
