@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
@@ -889,6 +890,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.mhc_pre = MHCPreOp()
         self.mhc_post = MHCPostOp()
         self.mhc_fused_post_pre = MHCFusedPostPreOp()
+        self.use_mhc_norm_fusion = (
+            os.environ.get("VLLM_XPU_V4_MHC_NORM_FUSION", "0") == "1"
+            and hasattr(torch.ops._xpu_C, "mhc_fused_post_pre_norm")
+        )
 
     def hc_pre(
         self,
@@ -930,6 +935,8 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> tuple[
         torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
     ]:
+        use_mhc_norm_fusion = self.use_mhc_norm_fusion
+        attn_norm_fused = use_mhc_norm_fusion and residual is not None
         if residual is None:
             # First layer: run standalone hc_pre
             residual = x
@@ -950,9 +957,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_eps,
                 self.hc_post_alpha,
                 self.hc_sinkhorn_iters,
+                norm_weight=self.attn_norm.weight.data
+                if use_mhc_norm_fusion
+                else None,
+                norm_eps=self.attn_norm.variance_epsilon,
             )
 
-        x = self.attn_norm(x)
+        if not attn_norm_fused:
+            x = self.attn_norm(x)
         x = self.attn(positions, x, None)
 
         residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
@@ -968,8 +980,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc_eps,
             self.hc_post_alpha,
             self.hc_sinkhorn_iters,
+            norm_weight=self.ffn_norm.weight.data if use_mhc_norm_fusion else None,
+            norm_eps=self.ffn_norm.variance_epsilon,
         )
-        x = self.ffn_norm(x)
+        if not use_mhc_norm_fusion:
+            x = self.ffn_norm(x)
         x = self.ffn(x, input_ids)
         return x, residual, post_mix, res_mix
 

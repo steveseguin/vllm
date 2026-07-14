@@ -630,6 +630,27 @@ class MHCFusedPostPreOp(CustomOp):
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if _use_xpu_native_mhc("mhc_fused_post_pre"):
+            if (
+                norm_weight is not None
+                and os.environ.get("VLLM_XPU_V4_MHC_NORM_FUSION", "0") == "1"
+                and hasattr(torch.ops._xpu_C, "mhc_fused_post_pre_norm")
+            ):
+                return torch.ops._xpu_C.mhc_fused_post_pre_norm(
+                    x,
+                    residual,
+                    post_layer_mix,
+                    comb_res_mix,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    norm_weight,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    norm_eps,
+                    sinkhorn_repeat,
+                )
             return torch.ops._xpu_C.mhc_fused_post_pre(
                 x,
                 residual,
