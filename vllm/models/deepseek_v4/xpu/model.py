@@ -63,7 +63,13 @@ from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-USE_TP4_RING_MHC_POST = os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
+USE_TP4_RING_MHC_POST_PRE = (
+    os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST_PRE", "0") == "1"
+)
+USE_TP4_RING_MHC_POST = (
+    os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
+    or USE_TP4_RING_MHC_POST_PRE
+)
 
 
 class DeepseekV4MLP(nn.Module):
@@ -859,9 +865,20 @@ class DeepseekV4DecoderLayer(nn.Module):
                 raise RuntimeError(
                     "TP4 ring/MHC-post fusion requires tensor parallel size 4"
                 )
+            if USE_TP4_RING_MHC_POST_PRE and not hasattr(
+                torch.ops._xpu_C, "tp4_oneccl_allreduce_mhc_post_pre_out"
+            ):
+                raise RuntimeError(
+                    "TP4 ring/MHC-post-pre fusion requires the custom "
+                    "tp4_oneccl_allreduce_mhc_post_pre_out XPU operator"
+                )
             self.attn.wo_b.reduce_results = False
         self._tp4_ring_mhc_buffers: dict[
             tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor
+        ] = {}
+        self._tp4_ring_mhc_post_pre_buffers: dict[
+            tuple[tuple[int, ...], torch.dtype, torch.device],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -967,6 +984,54 @@ class DeepseekV4DecoderLayer(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            USE_TP4_RING_MHC_POST_PRE
+            and x.shape == (1, self.hidden_size)
+            and residual.shape == (1, self.hc_mult, self.hidden_size)
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and fn.dtype == torch.float32
+            and hc_scale.dtype == torch.float32
+            and hc_base.dtype == torch.float32
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and post.is_contiguous()
+            and comb.is_contiguous()
+            and fn.is_contiguous()
+            and hc_scale.is_contiguous()
+            and hc_base.is_contiguous()
+        ):
+            key = (tuple(residual.shape), residual.dtype, residual.device)
+            buffers = self._tp4_ring_mhc_post_pre_buffers.get(key)
+            if buffers is None:
+                buffers = (
+                    torch.empty_like(residual),
+                    torch.empty_like(post),
+                    torch.empty_like(comb),
+                    torch.empty_like(x),
+                )
+                self._tp4_ring_mhc_post_pre_buffers[key] = buffers
+            residual_cur, post_cur, comb_cur, layer_input = buffers
+            torch.ops._xpu_C.tp4_oneccl_allreduce_mhc_post_pre_out(
+                x,
+                residual,
+                post,
+                comb,
+                fn,
+                hc_scale,
+                hc_base,
+                residual_cur,
+                post_cur,
+                comb_cur,
+                layer_input,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+            )
+            return residual_cur, post_cur, comb_cur, layer_input
+
         residual_cur = self._tp4_ring_post(x, residual, post, comb)
         post_cur, comb_cur, layer_input = self.mhc_pre(
             residual_cur,
