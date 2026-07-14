@@ -58,50 +58,6 @@ def _persistent_xpu_mhc_buffer(
     return out
 
 
-def _xpu_native_mhc_pre_into(
-    residual: torch.Tensor,
-    fn: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    rms_eps: float,
-    hc_pre_eps: float,
-    hc_sinkhorn_eps: float,
-    hc_post_mult_value: float,
-    sinkhorn_repeat: int,
-    post_mix_out: torch.Tensor,
-    comb_mix_out: torch.Tensor,
-    layer_input_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    post_mix, comb_mix, layer_input = torch.ops._xpu_C.mhc_pre(
-        residual,
-        fn,
-        hc_scale,
-        hc_base,
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-    )
-    post_mix_out.copy_(post_mix)
-    comb_mix_out.copy_(comb_mix)
-    layer_input_out.copy_(layer_input)
-    return post_mix_out, comb_mix_out, layer_input_out
-
-
-def _xpu_native_mhc_post_into(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post_layer_mix: torch.Tensor,
-    comb_res_mix: torch.Tensor,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    out.copy_(
-        torch.ops._xpu_C.mhc_post(x, residual, post_layer_mix, comb_res_mix)
-    )
-    return out
-
-
 def _xpu_native_hc_head_into(
     hs_flat: torch.Tensor,
     fn: torch.Tensor,
@@ -115,47 +71,6 @@ def _xpu_native_hc_head_into(
         hs_flat, fn, hc_scale, hc_base, out, rms_eps, hc_eps
     )
     return out
-
-
-def _xpu_native_mhc_fused_post_pre_into(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post_layer_mix: torch.Tensor,
-    comb_res_mix: torch.Tensor,
-    fn: torch.Tensor,
-    hc_scale: torch.Tensor,
-    hc_base: torch.Tensor,
-    rms_eps: float,
-    hc_pre_eps: float,
-    hc_sinkhorn_eps: float,
-    hc_post_mult_value: float,
-    sinkhorn_repeat: int,
-    residual_out: torch.Tensor,
-    post_mix_out: torch.Tensor,
-    comb_mix_out: torch.Tensor,
-    layer_input_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    residual_cur, post_mix, comb_mix, layer_input = (
-        torch.ops._xpu_C.mhc_fused_post_pre(
-            x,
-            residual,
-            post_layer_mix,
-            comb_res_mix,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-        )
-    )
-    residual_out.copy_(residual_cur)
-    post_mix_out.copy_(post_mix)
-    comb_mix_out.copy_(comb_mix)
-    layer_input_out.copy_(layer_input)
-    return residual_out, post_mix_out, comb_mix_out, layer_input_out
 
 
 # --8<-- [start:mhc_pre]
@@ -305,29 +220,7 @@ class MHCPreOp(CustomOp):
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if _use_xpu_native_mhc("mhc_pre"):
-            num_tokens, _, hidden_size = residual.shape
-            post_mix_out = _persistent_xpu_mhc_buffer(
-                self,
-                "post_mix",
-                (num_tokens, 4, 1),
-                torch.float32,
-                residual.device,
-            )
-            comb_mix_out = _persistent_xpu_mhc_buffer(
-                self,
-                "comb_mix",
-                (num_tokens, 4, 4),
-                torch.float32,
-                residual.device,
-            )
-            layer_input_out = _persistent_xpu_mhc_buffer(
-                self,
-                "layer_input",
-                (num_tokens, hidden_size),
-                torch.bfloat16,
-                residual.device,
-            )
-            return _xpu_native_mhc_pre_into(
+            return torch.ops._xpu_C.mhc_pre(
                 residual,
                 fn,
                 hc_scale,
@@ -337,9 +230,6 @@ class MHCPreOp(CustomOp):
                 hc_sinkhorn_eps,
                 hc_post_mult_value,
                 sinkhorn_repeat,
-                post_mix_out,
-                comb_mix_out,
-                layer_input_out,
             )
         return self.forward_native(
             residual,
@@ -427,15 +317,8 @@ class MHCPostOp(CustomOp):
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
         if _use_xpu_native_mhc("mhc_post"):
-            out = _persistent_xpu_mhc_buffer(
-                self,
-                "residual",
-                tuple(residual.shape),
-                residual.dtype,
-                residual.device,
-            )
-            return _xpu_native_mhc_post_into(
-                x, residual, post_layer_mix, comb_res_mix, out
+            return torch.ops._xpu_C.mhc_post(
+                x, residual, post_layer_mix, comb_res_mix
             )
         return self.forward_native(
             x,
@@ -747,36 +630,7 @@ class MHCFusedPostPreOp(CustomOp):
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if _use_xpu_native_mhc("mhc_fused_post_pre"):
-            num_tokens, _, hidden_size = residual.shape
-            residual_out = _persistent_xpu_mhc_buffer(
-                self,
-                "residual",
-                tuple(residual.shape),
-                residual.dtype,
-                residual.device,
-            )
-            post_mix_out = _persistent_xpu_mhc_buffer(
-                self,
-                "post_mix",
-                (num_tokens, 4, 1),
-                torch.float32,
-                residual.device,
-            )
-            comb_mix_out = _persistent_xpu_mhc_buffer(
-                self,
-                "comb_mix",
-                (num_tokens, 4, 4),
-                torch.float32,
-                residual.device,
-            )
-            layer_input_out = _persistent_xpu_mhc_buffer(
-                self,
-                "layer_input",
-                (num_tokens, hidden_size),
-                torch.bfloat16,
-                residual.device,
-            )
-            return _xpu_native_mhc_fused_post_pre_into(
+            return torch.ops._xpu_C.mhc_fused_post_pre(
                 x,
                 residual,
                 post_layer_mix,
@@ -789,10 +643,6 @@ class MHCFusedPostPreOp(CustomOp):
                 hc_sinkhorn_eps,
                 hc_post_mult_value,
                 sinkhorn_repeat,
-                residual_out,
-                post_mix_out,
-                comb_mix_out,
-                layer_input_out,
             )
         return self.forward_native(
             x,
