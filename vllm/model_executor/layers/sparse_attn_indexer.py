@@ -7,7 +7,10 @@ import torch
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    eager_break_during_capture,
+    eager_break_during_full_capture,
+)
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context
@@ -291,6 +294,31 @@ def kv_cache_as_quant_view(
     return kv_cache.unsqueeze(-2)
 
 
+@eager_break_during_full_capture
+def _xpu_fp8_paged_mqa_logits_into(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_model_len: int,
+    out: torch.Tensor,
+) -> None:
+    """Run the scratch-memory XPU indexer kernel outside command graphs."""
+    out.copy_(
+        torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+            q,
+            kv_cache,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len,
+        )
+    )
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -549,7 +577,12 @@ def sparse_attn_indexer(
             seq_lens_xpu = (
                 seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
             )
-            logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
+            logits = torch.empty(
+                (num_padded_tokens, max_model_len),
+                dtype=torch.float32,
+                device=padded_q_quant_cast.device,
+            )
+            _xpu_fp8_paged_mqa_logits_into(
                 padded_q_quant_cast,
                 kv_cache,
                 weights[:num_padded_tokens],
@@ -557,6 +590,7 @@ def sparse_attn_indexer(
                 decode_metadata.block_table,
                 decode_metadata.schedule_metadata,
                 max_model_len,
+                logits,
             )
         else:
             logits = fp8_fp4_paged_mqa_logits(

@@ -56,7 +56,7 @@ def is_breakable_cudagraph_enabled() -> bool:
 F = TypeVar("F", bound=Callable[..., Any])
 
 
-def eager_break_during_capture(fn: F) -> F:
+def _eager_break_during_capture(fn: F, *, break_in_full: bool) -> F:
     """Decorator that turns a custom-op Python kernel into a "break point"
     for the breakable cudagraph capture.
 
@@ -99,7 +99,7 @@ def eager_break_during_capture(fn: F) -> F:
             return fn(*args, **kwargs)
         if is_forward_context_available():
             mode = get_forward_context().cudagraph_runtime_mode
-            if mode == CUDAGraphMode.FULL:
+            if mode == CUDAGraphMode.FULL and not break_in_full:
                 return fn(*args, **kwargs)
 
         # Weak-ref args: strong refs in the replay lambda pin cudagraph-pool
@@ -115,6 +115,22 @@ def eager_break_during_capture(fn: F) -> F:
         return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
 
     return wrapper  # type: ignore[return-value]
+
+
+def eager_break_during_capture(fn: F) -> F:
+    """Break PIECEWISE capture around an in-place operation."""
+    return _eager_break_during_capture(fn, break_in_full=False)
+
+
+def eager_break_during_full_capture(fn: F) -> F:
+    """Break PIECEWISE or FULL capture around an in-place operation.
+
+    Use this narrower opt-in only for operations that the device runtime
+    cannot record in a full graph. The decorated function must follow the
+    same caller-owned output-buffer contract as
+    :func:`eager_break_during_capture`.
+    """
+    return _eager_break_during_capture(fn, break_in_full=True)
 
 
 # ---------------------------------------------------------------------------

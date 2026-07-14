@@ -61,6 +61,49 @@ def test_decorator_passthrough_outside_capture():
     assert calls == [3]
 
 
+def test_full_capture_break_is_explicit(monkeypatch):
+    import types
+
+    import vllm.compilation.breakable_cudagraph as breakable
+    from vllm.config import CUDAGraphMode
+
+    eager_calls = 0
+
+    class FakeCapture:
+        _capturing = True
+
+        def add_eager(self, fn):
+            nonlocal eager_calls
+            eager_calls += 1
+            return fn()
+
+    capture = FakeCapture()
+    monkeypatch.setattr(
+        breakable.BreakableCUDAGraphCapture,
+        "current",
+        classmethod(lambda cls: capture),
+    )
+    monkeypatch.setattr(breakable, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        breakable,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL),
+    )
+
+    @breakable.eager_break_during_capture
+    def default_op(value):
+        return value + 1
+
+    @breakable.eager_break_during_full_capture
+    def full_break_op(value):
+        return value + 2
+
+    assert default_op(3) == 4
+    assert eager_calls == 0
+    assert full_break_op(3) == 5
+    assert eager_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # BreakableCUDAGraphCapture: thread-local + nested rejection
 # ---------------------------------------------------------------------------
