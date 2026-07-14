@@ -12,6 +12,7 @@ from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     dequant_gather_slots,
     dequant_gather_slots_into_workspace,
     direct_fp8_sparse_attention,
+    split_fp8_sparse_attention,
 )
 from vllm.v1.attention.ops.xpu_mla_sparse import triton_bf16_mla_sparse_interface
 
@@ -328,9 +329,24 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
     expected = reference()
     torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
 
+    split_out = torch.empty_like(q)
+    split_fp8_sparse_attention(
+        q,
+        compressed_cache,
+        compressed_indices,
+        compressed_lens,
+        swa_cache,
+        swa_indices,
+        swa_lens,
+        attn_sink,
+        512**-0.5,
+        split_out,
+    )
+    torch.testing.assert_close(split_out, expected, atol=3e-2, rtol=3e-2)
+
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):
-        direct_fp8_sparse_attention(
+        split_fp8_sparse_attention(
             q,
             compressed_cache,
             compressed_indices,
@@ -340,9 +356,7 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
             swa_lens,
             attn_sink,
             512**-0.5,
-            out,
-            block_h=4,
-            num_warps=4,
+            split_out,
         )
     q.copy_(torch.randn_like(q))
     compressed_indices.copy_(
@@ -356,7 +370,7 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
     graph.replay()
     torch.xpu.synchronize()
     expected = reference()
-    torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(split_out, expected, atol=3e-2, rtol=3e-2)
     graph.reset()
     torch.xpu.synchronize()
 
@@ -396,6 +410,86 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
         swa_ref * torch.sigmoid(swa_lse - attn_sink.unsqueeze(0)).unsqueeze(-1)
     ).to(swa_ref.dtype)
     torch.testing.assert_close(swa_only_out[1], swa_ref[1], atol=3e-2, rtol=3e-2)
+    split_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        swa_indices,
+        swa_only_lens,
+        attn_sink,
+        512**-0.5,
+        split_out,
+    )
+    assert torch.isfinite(split_out).all()
+    torch.testing.assert_close(split_out[0], torch.zeros_like(split_out[0]))
+    torch.testing.assert_close(split_out[1], swa_ref[1], atol=3e-2, rtol=3e-2)
+
+    # Cross the BLOCK_K=16 boundary and ensure active invalid slots are
+    # excluded identically by the one-stage and split kernels.
+    long_backing = torch.full((num_tokens, 32), -1, dtype=torch.int32, device=device)
+    long_indices = long_backing[:, :20]
+    repeated = torch.arange(20, dtype=torch.int32, device=device) % num_rows
+    long_indices.copy_(repeated.unsqueeze(0).expand(num_tokens, -1))
+    long_indices[0, 5] = -1
+    long_indices[1, 3] = num_rows + 7
+    long_lens = torch.tensor([20, 17], dtype=torch.int32, device=device)
+    direct_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        long_indices,
+        long_lens,
+        attn_sink,
+        512**-0.5,
+        swa_only_out,
+    )
+    split_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        long_indices,
+        long_lens,
+        attn_sink,
+        512**-0.5,
+        split_out,
+    )
+    torch.testing.assert_close(split_out, swa_only_out, atol=3e-2, rtol=3e-2)
+
+    long_indices.fill_(-1)
+    no_sink = torch.full_like(attn_sink, -float("inf"))
+    direct_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        long_indices,
+        long_lens,
+        no_sink,
+        512**-0.5,
+        swa_only_out,
+    )
+    split_fp8_sparse_attention(
+        q,
+        None,
+        None,
+        None,
+        swa_cache,
+        long_indices,
+        long_lens,
+        no_sink,
+        512**-0.5,
+        split_out,
+    )
+    assert torch.isfinite(split_out).all()
+    torch.testing.assert_close(split_out, torch.zeros_like(split_out))
+    torch.testing.assert_close(split_out, swa_only_out)
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="XPU is required")
