@@ -65,3 +65,33 @@ def test_xpu_all_gatherv_equal_sizes_uses_tensor_collective(
     assert calls == [(torch.Size([4, 3]), torch.Size([2, 3]))]
     torch.testing.assert_close(output[:2], input_)
     torch.testing.assert_close(output[2:], input_ + 10)
+
+
+def test_xpu_all_gatherv_unequal_sizes_pads_tensor_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.device_group = None
+    communicator.world_size = 2
+    communicator.rank_in_group = 1
+    input_ = torch.tensor([[20, 21, 22]])
+    calls = []
+
+    def fake_all_gather_into_tensor(output, source, **_kwargs) -> None:
+        calls.append((output.shape, source.shape))
+        output[:2].copy_(torch.tensor([[10, 11, 12], [13, 14, 15]]))
+        output[2:].copy_(source)
+
+    monkeypatch.setattr(
+        xpu_communicator.dist,
+        "all_gather_into_tensor",
+        fake_all_gather_into_tensor,
+    )
+
+    output = communicator.all_gatherv(input_, sizes=[2, 1])
+
+    assert calls == [(torch.Size([4, 3]), torch.Size([2, 3]))]
+    torch.testing.assert_close(
+        output,
+        torch.tensor([[10, 11, 12], [13, 14, 15], [20, 21, 22]]),
+    )

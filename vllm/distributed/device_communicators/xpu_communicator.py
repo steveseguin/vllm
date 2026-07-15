@@ -137,17 +137,31 @@ class XpuCommunicator(DeviceCommunicatorBase):
             )
 
             if sizes is not None:
-                all_gather_list = []
-                for size in sizes:
-                    all_gather_list.append(
-                        torch.empty(
-                            (size,) + input_.shape[1:],
-                            dtype=input_.dtype,
-                            device=input_.device,
-                        )
-                    )
-                dist.all_gather(all_gather_list, input_, group=self.device_group)
-                output_tensor = torch.cat(all_gather_list, dim=0)
+                # oneCCL does not reliably complete list-based all_gather
+                # when the tensors have different leading dimensions. Gather
+                # equally padded tensors, then remove the padding locally.
+                max_size = max(sizes)
+                padded_input = torch.empty(
+                    (max_size,) + input_.shape[1:],
+                    dtype=input_.dtype,
+                    device=input_.device,
+                )
+                padded_input[: input_.shape[0]].copy_(input_)
+                padded_output = torch.empty(
+                    (max_size * world_size,) + input_.shape[1:],
+                    dtype=input_.dtype,
+                    device=input_.device,
+                )
+                dist.all_gather_into_tensor(
+                    padded_output, padded_input, group=self.device_group
+                )
+                padded_output = padded_output.view(
+                    (world_size, max_size) + input_.shape[1:]
+                )
+                output_tensor = torch.cat(
+                    [padded_output[rank, :size] for rank, size in enumerate(sizes)],
+                    dim=0,
+                )
             else:
                 dist.all_gather_into_tensor(
                     output_tensor, input_, group=self.device_group
