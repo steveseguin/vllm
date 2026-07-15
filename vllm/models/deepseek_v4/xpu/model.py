@@ -1695,6 +1695,10 @@ class DeepseekV4Model(nn.Module):
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             layer.ffn.finalize_mega_moe_weights()
 
+    def finalize_c4_triton_input_gemv(self) -> None:
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer.attn.finalize_c4_triton_input_gemv()
+
 
 def _make_deepseek_v4_weights_mapper(expert_dtype: str) -> WeightsMapper:
     if expert_dtype == "fp4":
@@ -1797,6 +1801,7 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP):
         loader = AutoWeightsLoader(self, skip_substrs=["mtp."])
         loaded_params = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         self.model.finalize_mega_moe_weights()
+        self.model.finalize_c4_triton_input_gemv()
         return loaded_params
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
