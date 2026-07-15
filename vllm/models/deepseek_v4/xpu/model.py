@@ -58,6 +58,9 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.deepseek_v4.xpu.divergence_capture import (
+    RECORDER as DIVERGENCE_RECORDER,
+)
 from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -1530,12 +1533,16 @@ class DeepseekV4Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        DIVERGENCE_RECORDER.begin_forward(input_ids, positions)
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+            DIVERGENCE_RECORDER.record(
+                None, "embedding", hidden_states=hidden_states
+            )
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1544,7 +1551,11 @@ class DeepseekV4Model(nn.Module):
             input_ids = input_ids.to(torch.int64)
 
         residual, post_mix, res_mix = None, None, None
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
+        layer = None
+        for layer_idx, layer in enumerate(
+            islice(self.layers, self.start_layer, self.end_layer),
+            start=self.start_layer,
+        ):
             hidden_states, residual, post_mix, res_mix = layer(
                 hidden_states,
                 positions,
@@ -1553,10 +1564,21 @@ class DeepseekV4Model(nn.Module):
                 res_mix,
                 residual,
             )
+            DIVERGENCE_RECORDER.record(
+                layer_idx,
+                "layer_out",
+                hidden_states=hidden_states,
+                residual=residual,
+                post_mix=post_mix,
+                res_mix=res_mix,
+            )
         # The fused path defers the final hc_post to the next layer's
         # fused_post_pre. After the last layer we must apply it explicitly.
         if layer is not None:
             hidden_states = layer.hc_post(hidden_states, residual, post_mix, res_mix)
+            DIVERGENCE_RECORDER.record(
+                None, "hc_post", hidden_states=hidden_states
+            )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
@@ -1574,7 +1596,9 @@ class DeepseekV4Model(nn.Module):
             self.rms_norm_eps,
             self.hc_eps,
         )
+        DIVERGENCE_RECORDER.record(None, "hc_head", hidden_states=hidden_states)
         hidden_states = self.norm(hidden_states)
+        DIVERGENCE_RECORDER.record(None, "final_norm", hidden_states=hidden_states)
         if USE_FORWARD_DEVICE_SYNC:
             torch.xpu.synchronize()
         return hidden_states
