@@ -23,6 +23,9 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLABackend,
     DeepseekV4FlashMLAMetadata,
 )
+from vllm.models.deepseek_v4.xpu.divergence_capture import (
+    RECORDER as DIVERGENCE_RECORDER,
+)
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
     xpu_sparse_decode_fp8,
 )
@@ -221,7 +224,12 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 self.rope_head_dim,
                 self.wo_a,
             )
-            return self.wo_b(z)
+            DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_a", z=z)
+            output = self.wo_b(z)
+            DIVERGENCE_RECORDER.record(
+                self.layer_id, "attn_wo_b", output=output
+            )
+            return output
 
         # XPU uses BF16 reference wo_a path (same as ROCm).
         from vllm.models.deepseek_v4.amd.rocm import rocm_inv_rope_einsum
@@ -235,7 +243,10 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             self.o_lora_rank,
             self.wo_a,
         )
-        return self.wo_b(z.flatten(1))
+        DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_a", z=z)
+        output = self.wo_b(z.flatten(1))
+        DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_b", output=output)
+        return output
 
     def forward_mqa(
         self,

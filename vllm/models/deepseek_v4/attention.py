@@ -47,6 +47,9 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4.compressor import DeepseekCompressor
+from vllm.models.deepseek_v4.xpu.divergence_capture import (
+    RECORDER as DIVERGENCE_RECORDER,
+)
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
@@ -198,6 +201,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         layer_id = extract_layer_index(prefix)
 
         self.prefix = prefix  # Alias for compatibility with compressor
+        self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
@@ -377,6 +381,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         qr_kv, kv_score, indexer_kv_score, indexer_weights = (
             self.attn_gemm_parallel_execute(hidden_states)
         )
+        DIVERGENCE_RECORDER.record(
+            self.layer_id,
+            "attn_input_gemm",
+            qr_kv=qr_kv,
+            kv_score=kv_score,
+            indexer_kv_score=indexer_kv_score,
+            indexer_weights=indexer_weights,
+        )
         qr, kv = qr_kv.split([self.q_lora_rank, self.head_dim], dim=-1)
         qr, kv = fused_q_kv_rmsnorm(
             qr,
@@ -384,6 +396,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.q_norm.weight.data,
             self.kv_norm.weight.data,
             self.eps,
+        )
+        DIVERGENCE_RECORDER.record(
+            self.layer_id, "attn_qkv_norm", qr=qr, kv=kv
         )
 
         # attention_impl is wrapped with @eager_break_during_capture: this is
@@ -400,9 +415,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             o_padded,
         )
         o = o_padded[:, : self.n_local_heads, :]
+        DIVERGENCE_RECORDER.record(self.layer_id, "attn_mqa_out", o=o)
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
-        return self._o_proj(o, positions)
+        projected = self._o_proj(o, positions)
+        DIVERGENCE_RECORDER.record(
+            self.layer_id, "attn_o_proj_out", projected=projected
+        )
+        return projected
 
     def attn_gemm_parallel_execute(self, hidden_states) -> tuple[Any, ...]:
         aux_streams = self.aux_stream_list
