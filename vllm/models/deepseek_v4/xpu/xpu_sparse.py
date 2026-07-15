@@ -208,6 +208,34 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             self.eps,
             swa_metadata.block_size,
         )
+        if "attn_cache_raw" in CAPTURE_STAGES:
+            slots = swa_metadata.slot_mapping
+            block_size = swa_metadata.block_size
+            cache_2d = self.swa_cache_layer.kv_cache.view(
+                self.swa_cache_layer.kv_cache.shape[0], -1
+            )
+            safe_slots = slots.clamp_min(0)
+            blocks = safe_slots // block_size
+            offsets = safe_slots % block_size
+            data_indices = offsets[:, None] * 576 + torch.arange(
+                576, device=slots.device
+            )
+            scale_indices = block_size * 576 + offsets[:, None] * 8 + torch.arange(
+                8, device=slots.device
+            )
+            raw = torch.cat(
+                [
+                    cache_2d[blocks[:, None], data_indices],
+                    cache_2d[blocks[:, None], scale_indices],
+                ],
+                dim=1,
+            )
+            DIVERGENCE_RECORDER.record(
+                self.layer_id,
+                "attn_cache_raw",
+                slot_mapping=slots,
+                raw=raw,
+            )
         return q
 
     @classmethod
