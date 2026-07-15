@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -95,6 +97,12 @@ class XpuCommunicator(DeviceCommunicatorBase):
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
         if sizes is not None and world_size > 1:
+            if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":
+                reduced = input_tensor.clone()
+                dist.all_reduce(reduced, group=self.device_group)
+                offset = sum(sizes[: self.rank_in_group])
+                output = reduced[offset : offset + chunk_size]
+                return output.movedim(0, dim).contiguous()
             # XCCL reduce-scatter on the cross-TP DP groups can enqueue but
             # never complete on BMG. Use the paired CPU group as a bootstrap
             # path until the Level Zero IPC DPEP collective is available.
@@ -183,6 +191,25 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
         if not input_:
             return []
+
+        if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":
+            if sizes is None:
+                gather_sizes = [input_[0].shape[0]] * world_size
+            else:
+                gather_sizes = sizes
+            offset = sum(gather_sizes[: self.rank_in_group])
+            output_rows = sum(gather_sizes)
+            output_list = []
+            for inp in input_:
+                output = torch.zeros(
+                    (output_rows,) + inp.shape[1:],
+                    dtype=inp.dtype,
+                    device=inp.device,
+                )
+                output[offset : offset + inp.shape[0]].copy_(inp)
+                dist.all_reduce(output, group=self.device_group)
+                output_list.append(output)
+            return output_list
 
         # DPEP dispatch passes hidden states and mixed-dtype routing metadata
         # together. The XCCL all-gather for the cross-TP DP groups can enqueue

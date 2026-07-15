@@ -168,3 +168,66 @@ def test_xpu_reduce_scatterv_sizes_uses_cpu_group(
 
     assert calls == [(torch.device("cpu"), "cpu-group")]
     torch.testing.assert_close(output, expected)
+
+
+def test_xpu_all_gatherv_list_allreduce_emulation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_XPU_DPEP_ALLREDUCE", "1")
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.cpu_group = "cpu-group"
+    communicator.device_group = "device-group"
+    communicator.world_size = 2
+    communicator.rank_in_group = 1
+    hidden = torch.tensor([[20.0, 21.0]])
+    expert_ids = torch.tensor([[3, 4]], dtype=torch.int32)
+    calls = []
+
+    def fake_all_reduce(tensor, **kwargs) -> None:
+        calls.append((tensor.dtype, kwargs["group"]))
+        if tensor.dtype == torch.float32:
+            tensor[:2].copy_(torch.tensor([[10.0, 11.0], [12.0, 13.0]]))
+        else:
+            tensor[:2].copy_(torch.tensor([[0, 1], [1, 2]], dtype=torch.int32))
+
+    monkeypatch.setattr(xpu_communicator.dist, "all_reduce", fake_all_reduce)
+
+    gathered = communicator.all_gatherv(
+        [hidden, expert_ids], sizes=[2, 1]
+    )
+
+    assert calls == [
+        (torch.float32, "device-group"),
+        (torch.int32, "device-group"),
+    ]
+    torch.testing.assert_close(
+        gathered[0], torch.tensor([[10.0, 11.0], [12.0, 13.0], [20.0, 21.0]])
+    )
+    torch.testing.assert_close(
+        gathered[1], torch.tensor([[0, 1], [1, 2], [3, 4]], dtype=torch.int32)
+    )
+
+
+def test_xpu_reduce_scatterv_allreduce_emulation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_XPU_DPEP_ALLREDUCE", "1")
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.cpu_group = "cpu-group"
+    communicator.device_group = "device-group"
+    communicator.world_size = 2
+    communicator.rank_in_group = 1
+    input_ = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    expected = input_[2:].clone() + 10
+    calls = []
+
+    def fake_all_reduce(tensor, **kwargs) -> None:
+        calls.append((tensor.device, kwargs["group"]))
+        tensor.add_(10)
+
+    monkeypatch.setattr(xpu_communicator.dist, "all_reduce", fake_all_reduce)
+
+    output = communicator.reduce_scatterv(input_, dim=0, sizes=[2, 1])
+
+    assert calls == [(torch.device("cpu"), "device-group")]
+    torch.testing.assert_close(output, expected)
