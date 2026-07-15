@@ -35,6 +35,37 @@ if TYPE_CHECKING:
 
 
 USE_FP8_WO_A = os.getenv("VLLM_XPU_V4_FP8_WO_A", "0") == "1"
+USE_C4_TRITON_INPUT_GEMV = (
+    os.getenv("VLLM_XPU_V4_C4_TRITON_INPUT_GEMV", "0") == "1"
+)
+
+
+@triton.jit
+def _c4_bf16_fp32_gemv_kernel(
+    x_ptr,
+    weight_ptr,
+    out_ptr,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    stride_weight_n: tl.constexpr,
+    block_n: tl.constexpr,
+    block_k: tl.constexpr,
+):
+    """M=1 vector GEMV for the packed C4 compressor projections."""
+    n_offsets = tl.program_id(0) * block_n + tl.arange(0, block_n)
+    accumulator = tl.zeros((block_n,), dtype=tl.float32)
+    for k_start in range(0, k, block_k):
+        k_offsets = k_start + tl.arange(0, block_k)
+        x = tl.load(x_ptr + k_offsets, mask=k_offsets < k, other=0.0)
+        weight = tl.load(
+            weight_ptr + n_offsets[:, None] * stride_weight_n + k_offsets[None, :],
+            mask=(n_offsets[:, None] < n) & (k_offsets[None, :] < k),
+            other=0.0,
+        )
+        accumulator += tl.sum(
+            weight.to(tl.float32) * x[None, :].to(tl.float32), axis=1
+        )
+    tl.store(out_ptr + n_offsets, accumulator, mask=n_offsets < n)
 
 
 def _xpu_fp8_wo_a(
@@ -175,6 +206,61 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             super().__init__(*args, **kwargs)
         finally:
             torch.cuda.Event = _orig_event  # type: ignore[misc]
+
+    def finalize_c4_triton_input_gemv(self) -> None:
+        """Pack C4 input projections into one allocation after loading."""
+        if (
+            not USE_C4_TRITON_INPUT_GEMV
+            or self.compress_ratio != 4
+            or self.compressor is None
+            or self.indexer is None
+            or hasattr(self, "_xpu_c4_triton_input_weight")
+        ):
+            return
+        with torch.no_grad():
+            packed = torch.cat(
+                (
+                    self.compressor.fused_wkv_wgate.weight.data,
+                    self.indexer.weights_proj.weight.data,
+                    self.indexer.compressor.fused_wkv_wgate.weight.data,
+                ),
+                dim=0,
+            ).contiguous()
+            # Preserve the multi-token reference path without duplicate weight
+            # storage by rebinding the original parameters to packed views.
+            self.compressor.fused_wkv_wgate.weight.data = packed[:2048]
+            self.indexer.weights_proj.weight.data = packed[2048:2112]
+            self.indexer.compressor.fused_wkv_wgate.weight.data = packed[2112:]
+        self.register_buffer("_xpu_c4_triton_input_weight", packed, persistent=False)
+
+    def attn_gemm_parallel_execute(self, hidden_states):
+        packed = getattr(self, "_xpu_c4_triton_input_weight", None)
+        if packed is None or hidden_states.shape[0] != 1:
+            return super().attn_gemm_parallel_execute(hidden_states)
+
+        qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+        fused = torch.empty((2624,), device=hidden_states.device, dtype=torch.float32)
+        _c4_bf16_fp32_gemv_kernel[(triton.cdiv(2624, 2),)](
+            hidden_states,
+            packed,
+            fused,
+            n=2624,
+            k=4096,
+            stride_weight_n=packed.stride(0),
+            block_n=2,
+            block_k=256,
+            num_warps=4,
+        )
+        kv_score, indexer_weights_fp32, indexer_kv_score = fused.split(
+            (2048, 64, 512), dim=-1
+        )
+        indexer_weights = indexer_weights_fp32.to(hidden_states.dtype).view(1, 64)
+        return (
+            qr_kv,
+            kv_score.view(1, 2048),
+            indexer_kv_score.view(1, 512),
+            indexer_weights,
+        )
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         from typing import cast
