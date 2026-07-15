@@ -161,6 +161,42 @@ def _write_mhc_boundary_capture(
     _MHC_CAPTURE_INDEX += 1
 
 
+def _write_final_mhc_post_capture(
+    *,
+    layer_prefix: str,
+    input_tensors: dict[str, torch.Tensor],
+    input_metadata: dict[str, dict[str, typing.Any]],
+    output: torch.Tensor,
+) -> None:
+    if not _MHC_CAPTURE_DIR or not Path(_MHC_CAPTURE_DIR, "capture.enabled").is_file():
+        return
+    rank = get_tensor_model_parallel_rank()
+    rank_dir = Path(_MHC_CAPTURE_DIR, f"rank{rank}")
+    rank_dir.mkdir(parents=True, exist_ok=True)
+    target = rank_dir / "final_post.pt"
+    if target.exists():
+        return
+    temporary = target.with_suffix(".pt.tmp")
+    torch.save(
+        {
+            "format_version": 1,
+            "kind": "deepseek_v4_final_mhc_post",
+            "rank": rank,
+            "layer_prefix": layer_prefix,
+            "tensor_metadata": {
+                **input_metadata,
+                "residual_out": _capture_tensor_metadata(output),
+            },
+            "tensors": {
+                **input_tensors,
+                "residual_out": output.detach().cpu().clone(),
+            },
+        },
+        temporary,
+    )
+    os.replace(temporary, target)
+
+
 class DeepseekV4MLP(nn.Module):
     def __init__(
         self,
@@ -1444,7 +1480,32 @@ class DeepseekV4DecoderLayer(nn.Module):
     ):
         if self.use_tp4_ring_mhc_post:
             return self._tp4_ring_post(x, residual, post, comb)
-        return self.mhc_post(x, residual, post, comb)
+        capture_inputs = None
+        capture_input_metadata = None
+        if _MHC_CAPTURE_DIR and Path(_MHC_CAPTURE_DIR, "capture.enabled").is_file():
+            live_inputs = {
+                "x_reduced": x,
+                "residual": residual,
+                "post": post,
+                "comb": comb,
+            }
+            capture_input_metadata = {
+                name: _capture_tensor_metadata(tensor)
+                for name, tensor in live_inputs.items()
+            }
+            capture_inputs = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in live_inputs.items()
+            }
+        output = self.mhc_post(x, residual, post, comb)
+        if capture_inputs is not None and capture_input_metadata is not None:
+            _write_final_mhc_post_capture(
+                layer_prefix=self._capture_prefix,
+                input_tensors=capture_inputs,
+                input_metadata=capture_input_metadata,
+                output=output,
+            )
+        return output
 
     def forward(
         self,
