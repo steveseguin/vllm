@@ -9,6 +9,7 @@ import regex as re
 import torch
 import torch.nn as nn
 
+from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -76,6 +77,9 @@ USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
     or USE_TP4_RING_MHC_POST_PRE
 )
+USE_SHARED_EXPERT_FUSED_ACT_QUANT = (
+    os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT", "0") == "1"
+)
 
 
 class DeepseekV4MLP(nn.Module):
@@ -122,8 +126,65 @@ class DeepseekV4MLP(nn.Module):
         else:
             self.act_fn = SiluAndMul()
 
+        self.use_fused_act_quant = (
+            USE_SHARED_EXPERT_FUSED_ACT_QUANT
+            and current_platform.is_xpu()
+            and isinstance(self.act_fn, SiluAndMulWithClamp)
+        )
+
+    def _fused_act_quant_down(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Fuse clamped SwiGLU with the shared-down W8A8 input quantizer."""
+        fp8_linear = getattr(self.down_proj.quant_method, "fp8_linear", None)
+        if fp8_linear is None or type(fp8_linear).__name__ != (
+            "XPUFp8BlockScaledMMKernel"
+        ):
+            raise RuntimeError(
+                "Shared-expert activation/quant fusion requires the XPU "
+                "block-FP8 linear backend"
+            )
+        quant_fp8 = fp8_linear.quant_fp8
+        if (
+            not quant_fp8.is_group_quant
+            or quant_fp8.static
+            or quant_fp8.tma_aligned_scales
+        ):
+            raise RuntimeError(
+                "Shared-expert activation/quant fusion requires dynamic "
+                "non-TMA FP8 group quantization"
+            )
+
+        params = fp8_linear._get_layer_params(self.down_proj)
+        weight_scale = (
+            params.weight_scale
+            if params.weight_scale_inv is None
+            else params.weight_scale_inv
+        )
+        q_input, input_scale = ops.silu_and_mul_per_block_quant(
+            gate_up,
+            group_size=quant_fp8.group_size,
+            quant_dtype=current_platform.fp8_dtype(),
+            scale_ub=params.input_scale_ub,
+            is_scale_transposed=quant_fp8.column_major_scales,
+            scale_ue8m0=quant_fp8.use_ue8m0,
+            clamp_limit=self.act_fn.swiglu_limit,
+            alpha=self.act_fn.alpha,
+            beta=self.act_fn.beta,
+        )
+        output_parallel = fp8_linear.apply_block_scaled_mm(
+            A=q_input,
+            B=params.weight,
+            As=input_scale,
+            Bs=weight_scale,
+        )
+        output_parallel = output_parallel.to(dtype=fp8_linear.config.out_dtype)
+        if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+            return tensor_model_parallel_all_reduce(output_parallel)
+        return output_parallel
+
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
+        if self.use_fused_act_quant and gate_up.ndim == 2 and gate_up.shape[0] == 1:
+            return self._fused_act_quant_down(gate_up)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
