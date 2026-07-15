@@ -916,6 +916,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         import vllm.model_executor.layers.mhc  # noqa: F401
 
         config = vllm_config.model_config.hf_config
+        self.layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -1378,7 +1379,16 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         if not attn_norm_fused:
             x = self.attn_norm(x)
+        DIVERGENCE_RECORDER.record(
+            self.layer_idx,
+            "attn_in",
+            x=x,
+            residual=residual,
+            post_mix=post_mix,
+            res_mix=res_mix,
+        )
         x = self.attn(positions, x, None)
+        DIVERGENCE_RECORDER.record(self.layer_idx, "attn_out", x=x)
 
         if self.use_tp4_ring_mhc_post:
             residual, post_mix, res_mix, x = self._tp4_ring_post_pre(
@@ -1405,7 +1415,16 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
         if not use_mhc_norm_fusion:
             x = self.ffn_norm(x)
+        DIVERGENCE_RECORDER.record(
+            self.layer_idx,
+            "ffn_in",
+            x=x,
+            residual=residual,
+            post_mix=post_mix,
+            res_mix=res_mix,
+        )
         x = self.ffn(x, input_ids)
+        DIVERGENCE_RECORDER.record(self.layer_idx, "ffn_out", x=x)
         return x, residual, post_mix, res_mix
 
 
