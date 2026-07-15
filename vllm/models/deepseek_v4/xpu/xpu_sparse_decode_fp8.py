@@ -27,6 +27,13 @@ USE_DIRECT_FP8_ATTENTION = os.getenv("VLLM_XPU_V4_DIRECT_FP8_ATTN", "0") == "1"
 USE_SPLIT_FP8_ATTENTION = os.getenv("VLLM_XPU_V4_SPLIT_FP8_ATTN", "0") == "1"
 DIRECT_FP8_BLOCK_H = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_BLOCK_H", "16"))
 DIRECT_FP8_NUM_WARPS = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_NUM_WARPS", "8"))
+SPLIT_FP8_BLOCK_H = int(os.getenv("VLLM_XPU_V4_SPLIT_FP8_BLOCK_H", "16"))
+SPLIT_FP8_QK_NUM_WARPS = int(
+    os.getenv("VLLM_XPU_V4_SPLIT_FP8_QK_NUM_WARPS", "8")
+)
+SPLIT_FP8_PV_NUM_WARPS = int(
+    os.getenv("VLLM_XPU_V4_SPLIT_FP8_PV_NUM_WARPS", "4")
+)
 
 
 @triton.jit
@@ -618,6 +625,9 @@ def split_fp8_sparse_attention(
     attn_sink: torch.Tensor,
     sm_scale: float,
     out: torch.Tensor,
+    block_h: int | None = None,
+    qk_num_warps: int | None = None,
+    pv_num_warps: int | None = None,
 ) -> None:
     """Run direct FP8 QK followed by a 64-wide tiled PV stage."""
     assert q.ndim == 3 and q.shape[-1] == OUTPUT_DIM
@@ -654,7 +664,16 @@ def split_fp8_sparse_attention(
         (q.shape[0], q.shape[1], total_width), dtype=torch.float32, device=q.device
     )
     lse = torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
-    block_h = 16
+    block_h = SPLIT_FP8_BLOCK_H if block_h is None else block_h
+    qk_num_warps = (
+        SPLIT_FP8_QK_NUM_WARPS if qk_num_warps is None else qk_num_warps
+    )
+    pv_num_warps = (
+        SPLIT_FP8_PV_NUM_WARPS if pv_num_warps is None else pv_num_warps
+    )
+    assert block_h in (4, 8, 16)
+    assert qk_num_warps in (4, 8, 16)
+    assert pv_num_warps in (4, 8, 16)
     block_k = 16
     head_blocks = triton.cdiv(q.shape[1], block_h)
     common = dict(
@@ -693,7 +712,7 @@ def split_fp8_sparse_attention(
         q_head_stride=q.stride(1),
         sm_scale=sm_scale,
         **common,
-        num_warps=8,
+        num_warps=qk_num_warps,
     )
     _fp8_sparse_pv_kernel[(q.shape[0], head_blocks, 8)](
         compressed_cache,
@@ -709,7 +728,7 @@ def split_fp8_sparse_attention(
         out_head_stride=out.stride(1),
         **common,
         BLOCK_D=64,
-        num_warps=4,
+        num_warps=pv_num_warps,
     )
 
 

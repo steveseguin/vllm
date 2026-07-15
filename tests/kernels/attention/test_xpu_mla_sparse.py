@@ -344,6 +344,24 @@ def test_direct_fp8_sparse_attention_matches_workspace_and_replays():
     )
     torch.testing.assert_close(split_out, expected, atol=3e-2, rtol=3e-2)
 
+    tuned_split_out = torch.empty_like(q)
+    split_fp8_sparse_attention(
+        q,
+        compressed_cache,
+        compressed_indices,
+        compressed_lens,
+        swa_cache,
+        swa_indices,
+        swa_lens,
+        attn_sink,
+        512**-0.5,
+        tuned_split_out,
+        block_h=4,
+        qk_num_warps=16,
+        pv_num_warps=4,
+    )
+    torch.testing.assert_close(tuned_split_out, split_out, atol=0, rtol=0)
+
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):
         split_fp8_sparse_attention(
