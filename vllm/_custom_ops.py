@@ -30,6 +30,33 @@ else:
         from torch.library import impl_abstract as register_fake
 
 
+if hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "silu_and_mul_clamp"):
+
+    @register_fake("_C::silu_and_mul_clamp")
+    def _silu_and_mul_clamp_fake(
+        result: torch.Tensor,
+        input: torch.Tensor,
+        limit: float,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops, "_moe_C") and hasattr(
+    torch.ops._moe_C, "moe_gather_direct_m1"
+):
+
+    @register_fake("_moe_C::moe_gather_direct_m1")
+    def _moe_gather_direct_m1_fake(
+        output: torch.Tensor,
+        moe_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        num_local_experts: int,
+    ) -> None:
+        return None
+
+
 # scaled_fp4_quant functional + out variant for torch.compile buffer management
 
 
