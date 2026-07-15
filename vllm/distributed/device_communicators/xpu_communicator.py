@@ -171,48 +171,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
         if isinstance(input_, torch.Tensor):
             return _all_gather_single(input_, sizes)
 
-        if not input_:
-            return []
-
-        # A MoE dispatch gathers hidden states, router weights, and expert IDs
-        # back-to-back. oneCCL can stall between those mixed-dtype collectives.
-        # Reinterpret every row in the first tensor's dtype so one byte-exact
-        # packed collective transports the whole tuple.
-        carrier_dtype = input_[0].dtype
-        carrier_element_size = input_[0].element_size()
-        num_rows = input_[0].shape[0]
-        packed_inputs = []
-        carrier_widths = []
-        row_bytes = []
-        for inp in input_:
-            assert inp.shape[0] == num_rows
-            inp_row_bytes = inp.shape[1:].numel() * inp.element_size()
-            if inp_row_bytes % carrier_element_size != 0:
-                return [_all_gather_single(inp, sizes=sizes) for inp in input_]
-            carrier_width = inp_row_bytes // carrier_element_size
-            packed_inputs.append(
-                inp.contiguous()
-                .view(torch.uint8)
-                .reshape(num_rows, inp_row_bytes)
-                .view(carrier_dtype)
-                .reshape(num_rows, carrier_width)
-            )
-            carrier_widths.append(carrier_width)
-            row_bytes.append(inp_row_bytes)
-
-        packed_output = _all_gather_single(torch.cat(packed_inputs, dim=1), sizes)
-        output_rows = packed_output.shape[0]
         output_list = []
-        for packed, inp, inp_row_bytes in zip(
-            packed_output.split(carrier_widths, dim=1), input_, row_bytes
-        ):
-            output_list.append(
-                packed.contiguous()
-                .view(torch.uint8)
-                .reshape(output_rows, inp_row_bytes)
-                .view(inp.dtype)
-                .reshape((output_rows,) + inp.shape[1:])
-            )
+        for inp in input_:
+            output_list.append(_all_gather_single(inp, sizes=sizes))
         return output_list
 
     def gather(
