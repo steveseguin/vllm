@@ -73,9 +73,7 @@ USE_MHC_PRE_M1_SINGLE_KERNEL = (
 USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_SINGLE_KERNEL", "0") == "1"
 )
-USE_MHC_POST_PRE_M1_RMS = (
-    os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
-)
+USE_MHC_POST_PRE_M1_RMS = os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
     or USE_TP4_RING_MHC_POST_PRE
@@ -83,6 +81,7 @@ USE_TP4_RING_MHC_POST = (
 USE_SHARED_EXPERT_FUSED_ACT_QUANT = (
     os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT", "0") == "1"
 )
+USE_FORWARD_DEVICE_SYNC = os.environ.get("VLLM_XPU_V4_FORWARD_DEVICE_SYNC", "0") == "1"
 
 
 class DeepseekV4MLP(nn.Module):
@@ -1576,6 +1575,8 @@ class DeepseekV4Model(nn.Module):
             self.hc_eps,
         )
         hidden_states = self.norm(hidden_states)
+        if USE_FORWARD_DEVICE_SYNC:
+            torch.xpu.synchronize()
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
