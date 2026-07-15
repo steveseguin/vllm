@@ -35,6 +35,9 @@ if TYPE_CHECKING:
 
 
 USE_FP8_WO_A = os.getenv("VLLM_XPU_V4_FP8_WO_A", "0") == "1"
+USE_C4_INPUT_PROJECTION_FUSION = (
+    os.getenv("VLLM_XPU_V4_C4_INPUT_PROJECTION_FUSION", "0") == "1"
+)
 
 
 def _xpu_fp8_wo_a(
@@ -175,6 +178,50 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             super().__init__(*args, **kwargs)
         finally:
             torch.cuda.Event = _orig_event  # type: ignore[misc]
+
+    def finalize_c4_input_projection_fusion(self) -> None:
+        """Pack the three C4 BF16 input projections after weight loading.
+
+        Decode reads the same M=1 hidden row for the MLA compressor, indexer
+        weight, and indexer compressor projections.  A single horizontal GEMM
+        removes two launches and two redundant input reads.  Keep the original
+        parameters for prefill and as the default-off reference path.
+        """
+        if (
+            not USE_C4_INPUT_PROJECTION_FUSION
+            or self.compress_ratio != 4
+            or self.compressor is None
+            or self.indexer is None
+            or hasattr(self, "_xpu_c4_input_projection_weight")
+        ):
+            return
+        with torch.no_grad():
+            packed = torch.cat(
+                (
+                    self.compressor.fused_wkv_wgate.weight.data,
+                    self.indexer.weights_proj.weight.data,
+                    self.indexer.compressor.fused_wkv_wgate.weight.data,
+                ),
+                dim=0,
+            ).contiguous()
+        self.register_buffer(
+            "_xpu_c4_input_projection_weight", packed, persistent=False
+        )
+
+    def attn_gemm_parallel_execute(self, hidden_states):
+        packed = getattr(self, "_xpu_c4_input_projection_weight", None)
+        if packed is None or hidden_states.shape[0] != 1:
+            return super().attn_gemm_parallel_execute(hidden_states)
+
+        qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+        fused = torch.mm(hidden_states, packed.T, out_dtype=torch.float32)
+        kv_score, indexer_weights_fp32, indexer_kv_score = fused.split(
+            (2048, 64, 512), dim=-1
+        )
+        # ReplicatedLinear produces BF16 for the standalone 64-wide indexer
+        # weight projection.  Preserve that boundary rounding explicitly.
+        indexer_weights = indexer_weights_fp32.to(hidden_states.dtype)
+        return qr_kv, kv_score, indexer_kv_score, indexer_weights
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         from typing import cast
