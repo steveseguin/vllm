@@ -1,8 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
+
+
+USE_XPU_NATIVE_DUAL_RMSNORM = (
+    os.environ.get("VLLM_XPU_V4_NATIVE_DUAL_RMSNORM", "0") == "1"
+)
 
 
 @triton.jit
@@ -74,6 +81,25 @@ def fused_q_kv_rmsnorm(
     qr_out = torch.empty_like(qr)
     kv_out = torch.empty_like(kv)
     if num_tokens == 0:
+        return qr_out, kv_out
+
+    if (
+        USE_XPU_NATIVE_DUAL_RMSNORM
+        and qr.device.type == "xpu"
+        and num_tokens == 1
+        and q_size == 1024
+        and kv_size == 512
+        and hasattr(torch.ops._xpu_C, "deepseek_dual_rmsnorm_out")
+    ):
+        torch.ops._xpu_C.deepseek_dual_rmsnorm_out(
+            qr_out,
+            kv_out,
+            qr,
+            kv,
+            q_weight,
+            kv_weight,
+            eps,
+        )
         return qr_out, kv_out
 
     block_size = triton.next_power_of_2(max(q_size, kv_size))
