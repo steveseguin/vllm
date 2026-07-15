@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
@@ -24,6 +25,7 @@ from vllm.models.deepseek_v4.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
 )
 from vllm.models.deepseek_v4.xpu.divergence_capture import (
+    CAPTURE_STAGES,
     RECORDER as DIVERGENCE_RECORDER,
 )
 from vllm.models.deepseek_v4.xpu.xpu_sparse_decode_fp8 import (
@@ -225,7 +227,7 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 self.wo_a,
             )
             DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_a", z=z)
-            output = self.wo_b(z)
+            output = self._wo_b(z)
             DIVERGENCE_RECORDER.record(
                 self.layer_id, "attn_wo_b", output=output
             )
@@ -244,8 +246,27 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             self.wo_a,
         )
         DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_a", z=z)
-        output = self.wo_b(z.flatten(1))
+        output = self._wo_b(z.flatten(1))
         DIVERGENCE_RECORDER.record(self.layer_id, "attn_wo_b", output=output)
+        return output
+
+    def _wo_b(self, z: torch.Tensor) -> torch.Tensor:
+        if "attn_wo_b_local" not in CAPTURE_STAGES:
+            return self.wo_b(z)
+
+        # Diagnostic equivalent of RowParallelLinear.forward that exposes the
+        # producer result immediately before its TP allreduce.
+        local = self.wo_b.quant_method.apply(self.wo_b, z, None)
+        DIVERGENCE_RECORDER.record(
+            self.layer_id, "attn_wo_b_local", output=local
+        )
+        if self.wo_b.reduce_results and self.wo_b.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(local)
+        else:
+            output = local
+        DIVERGENCE_RECORDER.record(
+            self.layer_id, "attn_wo_b_reduced", output=output
+        )
         return output
 
     def forward_mqa(
