@@ -1037,6 +1037,138 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
         self._capture_prefix = prefix
+        self._capture_layer_index = extract_layer_index(prefix)
+        self._graph_mhc_capture_enabled = bool(
+            _MHC_CAPTURE_DIR and USE_TP4_RING_MHC_POST_PRE
+        )
+        if self._graph_mhc_capture_enabled:
+            capture_slots = 1 if self._capture_layer_index == 0 else 2
+            capture_device = current_platform.device_type
+            self.register_buffer(
+                "_graph_capture_partial",
+                torch.empty(
+                    capture_slots,
+                    1,
+                    self.hidden_size,
+                    dtype=torch.bfloat16,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_residual",
+                torch.empty(
+                    capture_slots,
+                    1,
+                    config.hc_mult,
+                    self.hidden_size,
+                    dtype=torch.bfloat16,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_post",
+                torch.empty(
+                    capture_slots,
+                    1,
+                    config.hc_mult,
+                    1,
+                    dtype=torch.float32,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_comb",
+                torch.empty(
+                    capture_slots,
+                    1,
+                    config.hc_mult,
+                    config.hc_mult,
+                    dtype=torch.float32,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_residual_out",
+                torch.empty_like(self._graph_capture_residual),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_post_out",
+                torch.empty_like(self._graph_capture_post),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_comb_out",
+                torch.empty_like(self._graph_capture_comb),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_layer_input",
+                torch.empty_like(self._graph_capture_partial),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_ready",
+                torch.zeros(capture_slots, dtype=torch.uint8, device=capture_device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_partial",
+                torch.empty(
+                    1,
+                    self.hidden_size,
+                    dtype=torch.bfloat16,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_residual",
+                torch.empty(
+                    1,
+                    config.hc_mult,
+                    self.hidden_size,
+                    dtype=torch.bfloat16,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_post",
+                torch.empty(
+                    1,
+                    config.hc_mult,
+                    1,
+                    dtype=torch.float32,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_comb",
+                torch.empty(
+                    1,
+                    config.hc_mult,
+                    config.hc_mult,
+                    dtype=torch.float32,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_residual_out",
+                torch.empty_like(self._graph_capture_final_residual),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_capture_final_ready",
+                torch.zeros(1, dtype=torch.uint8, device=capture_device),
+                persistent=False,
+            )
         self.use_tp4_ring_mhc_post = USE_TP4_RING_MHC_POST
         if self.use_tp4_ring_mhc_post:
             if not hasattr(torch.ops._xpu_C, "tp4_oneccl_allreduce_mhc_post_out"):
@@ -1178,9 +1310,17 @@ class DeepseekV4DecoderLayer(nn.Module):
             and comb.is_contiguous()
         ):
             out = self._tp4_ring_mhc_buffer(residual)
+            if self._graph_mhc_capture_enabled:
+                self._graph_capture_final_partial.copy_(x)
+                self._graph_capture_final_residual.copy_(residual)
+                self._graph_capture_final_post.copy_(post)
+                self._graph_capture_final_comb.copy_(comb)
             torch.ops._xpu_C.tp4_oneccl_allreduce_mhc_post_out(
                 x, residual, post, comb, out
             )
+            if self._graph_mhc_capture_enabled:
+                self._graph_capture_final_residual_out.copy_(out)
+                self._graph_capture_final_ready.fill_(1)
             return out
 
         reduced = tensor_model_parallel_all_reduce(x)
@@ -1233,6 +1373,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
                 self._tp4_ring_mhc_post_pre_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
+            if self._graph_mhc_capture_enabled:
+                capture_slot = 0 if self._capture_layer_index == 0 else buffer_slot
+                self._graph_capture_partial[capture_slot].copy_(x)
+                self._graph_capture_residual[capture_slot].copy_(residual)
+                self._graph_capture_post[capture_slot].copy_(post)
+                self._graph_capture_comb[capture_slot].copy_(comb)
             torch.ops._xpu_C.tp4_oneccl_allreduce_mhc_post_pre_out(
                 x,
                 residual,
@@ -1251,6 +1397,12 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_post_alpha,
                 self.hc_sinkhorn_iters,
             )
+            if self._graph_mhc_capture_enabled:
+                self._graph_capture_residual_out[capture_slot].copy_(residual_cur)
+                self._graph_capture_post_out[capture_slot].copy_(post_cur)
+                self._graph_capture_comb_out[capture_slot].copy_(comb_cur)
+                self._graph_capture_layer_input[capture_slot].copy_(layer_input)
+                self._graph_capture_ready[capture_slot].fill_(1)
             return residual_cur, post_cur, comb_cur, layer_input
 
         residual_cur = self._tp4_ring_post(x, residual, post, comb)
@@ -1512,6 +1664,33 @@ class DeepseekV4DecoderLayer(nn.Module):
             )
         return output
 
+    def graph_mhc_capture_payload(self) -> dict[str, typing.Any] | None:
+        if not self._graph_mhc_capture_enabled:
+            return None
+        return {
+            "layer_index": self._capture_layer_index,
+            "layer_prefix": self._capture_prefix,
+            "partial": self._graph_capture_partial.detach().cpu().clone(),
+            "residual": self._graph_capture_residual.detach().cpu().clone(),
+            "post": self._graph_capture_post.detach().cpu().clone(),
+            "comb": self._graph_capture_comb.detach().cpu().clone(),
+            "residual_out": self._graph_capture_residual_out.detach().cpu().clone(),
+            "post_out": self._graph_capture_post_out.detach().cpu().clone(),
+            "comb_out": self._graph_capture_comb_out.detach().cpu().clone(),
+            "layer_input": self._graph_capture_layer_input.detach().cpu().clone(),
+            "ready": self._graph_capture_ready.detach().cpu().clone(),
+            "final": {
+                "partial": self._graph_capture_final_partial.detach().cpu().clone(),
+                "residual": self._graph_capture_final_residual.detach().cpu().clone(),
+                "post": self._graph_capture_final_post.detach().cpu().clone(),
+                "comb": self._graph_capture_final_comb.detach().cpu().clone(),
+                "residual_out": self._graph_capture_final_residual_out.detach()
+                .cpu()
+                .clone(),
+                "ready": self._graph_capture_final_ready.detach().cpu().clone(),
+            },
+        }
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1687,6 +1866,38 @@ class DeepseekV4Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def maybe_export_graph_mhc_capture(self) -> bool:
+        if not _MHC_CAPTURE_DIR:
+            return False
+        trigger = Path(_MHC_CAPTURE_DIR, "capture.enabled")
+        rank = get_tensor_model_parallel_rank()
+        rank_dir = Path(_MHC_CAPTURE_DIR, f"rank{rank}")
+        target = rank_dir / "graph_candidate.pt"
+        if not trigger.is_file() or target.exists():
+            return False
+        layers = list(islice(self.layers, self.start_layer, self.end_layer))
+        if len(layers) != 43:
+            return False
+        torch.xpu.synchronize()
+        if not all(
+            bool(torch.all(layer._graph_capture_ready == 1).item()) for layer in layers
+        ):
+            return False
+        if not bool(torch.all(layers[-1]._graph_capture_final_ready == 1).item()):
+            return False
+        payload = {
+            "format_version": 1,
+            "kind": "deepseek_v4_graph_candidate_mhc_boundaries",
+            "rank": rank,
+            "tp_world_size": get_tensor_model_parallel_world_size(),
+            "layers": [layer.graph_mhc_capture_payload() for layer in layers],
+        }
+        rank_dir.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(".pt.tmp")
+        torch.save(payload, temporary)
+        os.replace(temporary, target)
+        return True
 
     def make_empty_intermediate_tensors(
         self,
@@ -1951,6 +2162,9 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def maybe_export_graph_mhc_capture(self) -> bool:
+        return self.model.maybe_export_graph_mhc_capture()
 
     def compute_logits(
         self,
