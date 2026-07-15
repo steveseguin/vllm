@@ -7,6 +7,8 @@ This module contains the ExpertMapManager class which manages expert ID
 mappings and placement strategies for Expert Parallelism in MoE models.
 """
 
+import os
+
 import torch
 
 from vllm.config.parallel import ExpertPlacementStrategy
@@ -17,6 +19,17 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 )
 
 logger = init_logger(__name__)
+
+
+def _xpu_expert_map_round_robin_enabled() -> bool:
+    """Allow the XPU fused-MoE kernel to remap expert IDs directly.
+
+    The generic guard only permits round-robin placement for backends with
+    dedicated dispatch routing tables. XPU's fused MoE kernel can instead
+    consume the global-to-local expert map directly when inputs are already
+    replicated or use the allgather/reducescatter backend.
+    """
+    return os.getenv("VLLM_XPU_EXPERT_MAP_ROUND_ROBIN", "0") == "1"
 
 
 def determine_expert_map(
@@ -121,8 +134,18 @@ def determine_expert_placement_strategy(
     enable_eplb: bool,
 ) -> ExpertPlacementStrategy:
     if expert_placement_strategy == "round_robin":
+        xpu_expert_map_round_robin = (
+            _xpu_expert_map_round_robin_enabled()
+            and (
+                not moe_parallel_config.use_all2all_kernels
+                or moe_parallel_config.use_ag_rs_all2all_kernels
+            )
+        )
         round_robin_supported = (
-            (num_expert_group is not None and num_expert_group > 1)
+            (
+                (num_expert_group is not None and num_expert_group > 1)
+                or xpu_expert_map_round_robin
+            )
             and num_redundant_experts == 0
             and not enable_eplb
         )
@@ -137,6 +160,7 @@ def determine_expert_placement_strategy(
         if (
             moe_parallel_config.use_all2all_kernels
             and not moe_parallel_config.needs_round_robin_routing_tables
+            and not xpu_expert_map_round_robin
         ):
             logger.warning(
                 "Round-robin expert placement currently only supports "
@@ -428,6 +452,13 @@ class ExpertMapManager:
         if (
             self.moe_parallel_config.use_all2all_kernels
             and not self.moe_parallel_config.needs_round_robin_routing_tables
+            and not (
+                _xpu_expert_map_round_robin_enabled()
+                and (
+                    not self.moe_parallel_config.use_all2all_kernels
+                    or self.moe_parallel_config.use_ag_rs_all2all_kernels
+                )
+            )
         ):
             logger.warning(
                 "Round-robin placement requires DeepEP-ll or NIXL backend. "
