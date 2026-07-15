@@ -200,25 +200,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             carrier_widths.append(carrier_width)
             row_bytes.append(inp_row_bytes)
 
-        packed_input = torch.cat(packed_inputs, dim=1)
-        transport_alignment = 64 // carrier_element_size
-        aligned_width = (
-            (packed_input.shape[1] + transport_alignment - 1)
-            // transport_alignment
-            * transport_alignment
-        )
-        if aligned_width != packed_input.shape[1]:
-            packed_input = torch.cat(
-                [
-                    packed_input,
-                    packed_input.new_zeros(
-                        (num_rows, aligned_width - packed_input.shape[1])
-                    ),
-                ],
-                dim=1,
-            )
-        packed_output = _all_gather_single(packed_input, sizes)
-        packed_output = packed_output[:, : sum(carrier_widths)]
+        packed_output = _all_gather_single(torch.cat(packed_inputs, dim=1), sizes)
         output_rows = packed_output.shape[0]
         output_list = []
         for packed, inp, inp_row_bytes in zip(

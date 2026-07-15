@@ -126,9 +126,7 @@ def test_xpu_all_gatherv_packs_mixed_dtype_list(
     def fake_all_gather_into_tensor(output, source, **_kwargs) -> None:
         calls.append((output.shape, source.shape, source.dtype))
         output[:2].copy_(source)
-        remote_packed = pack(remote)
-        output[2:, : remote_packed.shape[1]].copy_(remote_packed)
-        output[2:, remote_packed.shape[1] :].zero_()
+        output[2:].copy_(pack(remote))
 
     monkeypatch.setattr(
         xpu_communicator.dist,
@@ -141,7 +139,7 @@ def test_xpu_all_gatherv_packs_mixed_dtype_list(
     )
 
     assert calls == [
-        (torch.Size([4, 32]), torch.Size([2, 32]), torch.bfloat16)
+        (torch.Size([4, 12]), torch.Size([2, 12]), torch.bfloat16)
     ]
     for output, local, other in zip(gathered, (hidden, weights, expert_ids), remote):
         torch.testing.assert_close(output[:2], local)
