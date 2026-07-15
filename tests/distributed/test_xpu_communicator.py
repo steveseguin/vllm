@@ -95,3 +95,52 @@ def test_xpu_all_gatherv_unequal_sizes_pads_tensor_collective(
         output,
         torch.tensor([[10, 11, 12], [13, 14, 15], [20, 21, 22]]),
     )
+
+
+def test_xpu_all_gatherv_packs_mixed_dtype_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.device_group = None
+    communicator.world_size = 2
+    communicator.rank_in_group = 0
+    hidden = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
+    weights = torch.arange(4, dtype=torch.float32).reshape(2, 2) / 10
+    expert_ids = torch.arange(4, dtype=torch.int32).reshape(2, 2)
+    remote = (hidden + 10, weights + 0.5, expert_ids + 3)
+    calls = []
+
+    def pack(tensors) -> torch.Tensor:
+        rows = tensors[0].shape[0]
+        return torch.cat(
+            [
+                tensor.contiguous()
+                .view(torch.uint8)
+                .reshape(rows, -1)
+                .view(torch.bfloat16)
+                for tensor in tensors
+            ],
+            dim=1,
+        )
+
+    def fake_all_gather_into_tensor(output, source, **_kwargs) -> None:
+        calls.append((output.shape, source.shape, source.dtype))
+        output[:2].copy_(source)
+        output[2:].copy_(pack(remote))
+
+    monkeypatch.setattr(
+        xpu_communicator.dist,
+        "all_gather_into_tensor",
+        fake_all_gather_into_tensor,
+    )
+
+    gathered = communicator.all_gatherv(
+        [hidden, weights, expert_ids], sizes=[2, 2]
+    )
+
+    assert calls == [
+        (torch.Size([4, 12]), torch.Size([2, 12]), torch.bfloat16)
+    ]
+    for output, local, other in zip(gathered, (hidden, weights, expert_ids), remote):
+        torch.testing.assert_close(output[:2], local)
+        torch.testing.assert_close(output[2:], other)
