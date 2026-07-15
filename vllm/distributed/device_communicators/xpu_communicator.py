@@ -13,6 +13,13 @@ from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
 
+
+def _dpep_global_cpu_barrier() -> None:
+    from vllm.distributed.parallel_state import get_ep_group
+
+    dist.barrier(group=get_ep_group().cpu_group)
+
+
 class XpuCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -124,8 +131,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
             dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
         if switch_sync:
             # DPEP uses crossed DP pairs after/before disjoint TP pairs. XCCL
-            # returns after enqueue, so complete the DP operation before ranks
-            # re-enter TP with a different peer topology.
+            # returns after enqueue. Rendezvous after every rank has enqueued
+            # its DP operation, then complete it before re-entering TP.
+            _dpep_global_cpu_barrier()
             torch.xpu.synchronize()
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
@@ -199,8 +207,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
             return []
 
         if os.getenv("VLLM_XPU_DPEP_SWITCH_SYNC", "0") == "1":
-            # Complete preceding TP work on every rank before entering the
-            # crossed DP communicator, avoiding a TP<->DP wait cycle.
+            # Rendezvous after every rank has enqueued its TP work, then
+            # complete it before entering the crossed DP communicator.
+            _dpep_global_cpu_barrier()
             torch.xpu.synchronize()
             return [_all_gather_single(inp, sizes=sizes) for inp in input_]
 

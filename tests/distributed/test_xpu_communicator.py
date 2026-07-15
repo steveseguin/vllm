@@ -244,6 +244,7 @@ def test_xpu_all_gatherv_switch_sync_uses_native_collective(
     communicator.rank_in_group = 0
     local = torch.tensor([[1.0, 2.0]])
     synchronizations = []
+    barriers = []
     calls = []
 
     def fake_all_gather_into_tensor(output, source, **kwargs) -> None:
@@ -261,10 +262,16 @@ def test_xpu_all_gatherv_switch_sync_uses_native_collective(
         "synchronize",
         lambda: synchronizations.append(True),
     )
+    monkeypatch.setattr(
+        xpu_communicator,
+        "_dpep_global_cpu_barrier",
+        lambda: barriers.append(True),
+    )
 
     output = communicator.all_gatherv([local], sizes=[1, 1])
 
     assert synchronizations == [True]
+    assert barriers == [True]
     assert calls == ["device-group"]
     torch.testing.assert_close(output[0], torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
 
@@ -280,6 +287,7 @@ def test_xpu_reduce_scatterv_switch_sync_uses_native_collective(
     communicator.rank_in_group = 0
     input_ = torch.arange(4, dtype=torch.float32).reshape(2, 2)
     synchronizations = []
+    barriers = []
     calls = []
 
     def fake_reduce_scatter_tensor(output, source, **kwargs) -> None:
@@ -296,9 +304,15 @@ def test_xpu_reduce_scatterv_switch_sync_uses_native_collective(
         "synchronize",
         lambda: synchronizations.append(True),
     )
+    monkeypatch.setattr(
+        xpu_communicator,
+        "_dpep_global_cpu_barrier",
+        lambda: barriers.append(True),
+    )
 
     output = communicator.reduce_scatterv(input_, dim=0, sizes=[1, 1])
 
     assert calls == ["device-group"]
     assert synchronizations == [True]
+    assert barriers == [True]
     torch.testing.assert_close(output, input_[:1] + 10)
