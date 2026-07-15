@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import os
 from contextlib import contextmanager
 from functools import partial
 
@@ -12,8 +11,6 @@ from vllm.v1.worker.gpu.model_runner import (
     GPUModelRunner as GPUModelRunnerV2,
 )
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-_MHC_CAPTURE_DIR = os.environ.get("VLLM_XPU_V4_CAPTURE_MHC_DIR", "")
 
 
 class XPUModelRunner(GPUModelRunner):
@@ -28,14 +25,6 @@ class XPUModelRunner(GPUModelRunner):
             super().__init__(vllm_config, device)
         # FIXME: To be verified.
         self.cascade_attn_enabled = False
-
-    def execute_model(self, scheduler_output, intermediate_tensors=None):
-        output = super().execute_model(scheduler_output, intermediate_tensors)
-        if _MHC_CAPTURE_DIR and scheduler_output.total_num_scheduled_tokens == 1:
-            exporter = getattr(self.get_model(), "maybe_export_graph_mhc_capture", None)
-            if exporter is not None:
-                exporter()
-        return output
 
 
 class XPUModelRunnerV2(GPUModelRunnerV2):
