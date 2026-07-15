@@ -954,7 +954,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor
         ] = {}
         self._tp4_ring_mhc_post_pre_buffers: dict[
-            tuple[tuple[int, ...], torch.dtype, torch.device],
+            tuple[int, tuple[int, ...], torch.dtype, torch.device],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
         self._tp4_ring_mhc_pre_buffers: dict[
@@ -1082,6 +1082,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         fn: torch.Tensor,
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
+        buffer_slot: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if (
             USE_TP4_RING_MHC_POST_PRE
@@ -1100,7 +1101,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             and hc_scale.is_contiguous()
             and hc_base.is_contiguous()
         ):
-            key = (tuple(residual.shape), residual.dtype, residual.device)
+            # Layers 1+ enter this boundary twice: attention-pre and FFN-pre.
+            # Keep their destinations distinct so the second call never passes
+            # residual/post/comb as both immutable inputs and mutable outputs.
+            key = (
+                buffer_slot,
+                tuple(residual.shape),
+                residual.dtype,
+                residual.device,
+            )
             buffers = self._tp4_ring_mhc_post_pre_buffers.get(key)
             if buffers is None:
                 buffers = (
@@ -1348,6 +1357,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_attn_fn,
                     self.hc_attn_scale,
                     self.hc_attn_base,
+                    0,
                 )
             else:
                 residual, post_mix, res_mix, x = self._mhc_post_pre(
@@ -1377,6 +1387,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_ffn_fn,
                 self.hc_ffn_scale,
                 self.hc_ffn_base,
+                1,
             )
         else:
             residual, post_mix, res_mix, x = self._mhc_post_pre(
