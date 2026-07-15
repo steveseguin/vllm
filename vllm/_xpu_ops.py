@@ -56,6 +56,18 @@ if hasattr(torch.ops._xpu_C, "fp8_gemm_w8a16"):
         return torch.empty((M, N), dtype=input.dtype, device=input.device)
 
 
+if hasattr(torch.ops._xpu_C, "deepseek_m1_biased_topk_out"):
+
+    @register_fake("_xpu_C::deepseek_m1_biased_topk_out")
+    def _deepseek_m1_biased_topk_out_fake(
+        topk_weights: torch.Tensor,
+        topk_indices: torch.Tensor,
+        scores: torch.Tensor,
+        bias: torch.Tensor,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._xpu_C, "int4_gemm_w4a8"):
 
     @register_fake("_xpu_C::int4_gemm_w4a8")

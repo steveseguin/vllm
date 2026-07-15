@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
 
 import torch
 import torch.nn.functional as F
@@ -14,6 +15,11 @@ from vllm.model_executor.layers.fused_moe.config import (
     get_routing_method_type,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+
+
+_USE_XPU_V4_M1_BIASED_TOPK = (
+    os.environ.get("VLLM_XPU_V4_M1_BIASED_TOPK", "0") == "1"
+)
 
 
 def vllm_topk_softmax(
@@ -76,11 +82,6 @@ def _topk_softplus_sqrt_torch(
     # Bias is used for expert SELECTION only, not for weight computation.
     # Using biased scores as weights flattens the distribution when the bias
     # is near-uniform (e.g., DSv4-Flash where all biases ≈ 8.08).
-    if e_score_correction_bias is not None:
-        scores_for_choice = scores + e_score_correction_bias.float()
-    else:
-        scores_for_choice = scores
-
     topk = topk_weights.shape[-1]
 
     if hash_indices_table is not None and input_tokens is not None:
@@ -92,10 +93,31 @@ def _topk_softplus_sqrt_torch(
         weights = scores.gather(1, expert_ids.long())
     else:
         # Standard topk selection using biased scores
-        _, indices = torch.topk(scores_for_choice, k=topk, dim=-1)
-        topk_indices.copy_(indices)
-        # Gather weights from unbiased scores
-        weights = scores.gather(1, indices)
+        use_xpu_m1_biased_topk = (
+            _USE_XPU_V4_M1_BIASED_TOPK
+            and scores.shape[0] == 1
+            and scores.shape[1] <= 256
+            and topk <= 8
+            and e_score_correction_bias is not None
+            and hasattr(torch.ops._xpu_C, "deepseek_m1_biased_topk_out")
+        )
+        if use_xpu_m1_biased_topk:
+            torch.ops._xpu_C.deepseek_m1_biased_topk_out(
+                topk_weights,
+                topk_indices,
+                scores,
+                e_score_correction_bias,
+            )
+            weights = topk_weights
+        else:
+            if e_score_correction_bias is not None:
+                scores_for_choice = scores + e_score_correction_bias.float()
+            else:
+                scores_for_choice = scores
+            _, indices = torch.topk(scores_for_choice, k=topk, dim=-1)
+            topk_indices.copy_(indices)
+            # Gather weights from unbiased scores
+            weights = scores.gather(1, indices)
 
     if renormalize:
         weights = weights / (weights.sum(dim=-1, keepdim=True).clamp(min=1e-20))
