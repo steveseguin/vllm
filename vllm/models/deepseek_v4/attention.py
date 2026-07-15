@@ -4,6 +4,7 @@
 DeepseekV4 MLA Attention Layer
 """
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -64,6 +65,33 @@ from vllm.v1.kv_cache_interface import (
 )
 
 logger = init_logger(__name__)
+
+_XPU_COMPRESSOR_M2_ROW_EXACT = (
+    os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_ROW_EXACT", "0") == "1"
+)
+
+
+def _compressor_mm_fp32(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Keep two-token XPU verification identical to two M=1 projections."""
+    if (
+        _XPU_COMPRESSOR_M2_ROW_EXACT
+        and current_platform.is_xpu()
+        and hidden_states.shape[0] == 2
+    ):
+        return torch.cat(
+            [
+                torch.mm(
+                    hidden_states[row : row + 1],
+                    weight.T,
+                    out_dtype=torch.float32,
+                )
+                for row in range(2)
+            ],
+            dim=0,
+        )
+    return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
 
 
 def _resolve_dsv4_kv_cache_dtype(
@@ -393,10 +421,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             compressor = self.compressor
 
             def compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    compressor.fused_wkv_wgate.weight.T,
-                    out_dtype=torch.float32,
+                return _compressor_mm_fp32(
+                    hidden_states, compressor.fused_wkv_wgate.weight
                 )
 
             aux_fns[0] = compressor_kv_score
@@ -410,10 +436,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 return weights
 
             def indexer_compressor_kv_score() -> torch.Tensor:
-                return torch.mm(
-                    hidden_states,
-                    indexer.compressor.fused_wkv_wgate.weight.T,
-                    out_dtype=torch.float32,
+                return _compressor_mm_fp32(
+                    hidden_states, indexer.compressor.fused_wkv_wgate.weight
                 )
 
             aux_fns[1] = indexer_weights_proj
