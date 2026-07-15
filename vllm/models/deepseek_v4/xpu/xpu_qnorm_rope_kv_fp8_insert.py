@@ -93,10 +93,12 @@ def _xpu_qnorm_rope_kernel(
         kv_base = kv_ptr + token_idx * HEAD_DIM
         kv_out_base = kv_out_ptr + token_idx * HEAD_DIM
 
-        # Copy full KV unchanged first
+        # Copy only the NoPE prefix. The RoPE tail is written below after
+        # rotation; overlapping full-row and tail stores are not ordered
+        # reliably on XPU and produced intermittent stale/original tail bytes.
         offs = tl.arange(0, HEAD_DIM)
         kv_full = tl.load(kv_base + offs)
-        tl.store(kv_out_base + offs, kv_full)
+        tl.store(kv_out_base + offs, kv_full, mask=offs < NOPE_DIM)
 
         # GPT-J interleaved RoPE on the last ROPE_DIM dimensions
         even_offs = NOPE_DIM + rope_pair_idx * 2
