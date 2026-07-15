@@ -171,9 +171,75 @@ class XpuCommunicator(DeviceCommunicatorBase):
         if isinstance(input_, torch.Tensor):
             return _all_gather_single(input_, sizes)
 
-        output_list = []
-        for inp in input_:
-            output_list.append(_all_gather_single(inp, sizes=sizes))
+        if not input_:
+            return []
+
+        # oneCCL can stall when a large hidden-state all-gather is immediately
+        # followed by tiny collectives with different dtypes. Complete the
+        # hidden-state transfer, then transport the small metadata tensors in
+        # one byte-exact, cache-line-aligned collective.
+        output_list = [_all_gather_single(input_[0], sizes=sizes)]
+        if len(input_) == 1:
+            return output_list
+        torch.xpu.synchronize()
+
+        metadata = input_[1:]
+        carrier_dtype = metadata[0].dtype
+        carrier_element_size = metadata[0].element_size()
+        num_rows = metadata[0].shape[0]
+        packed_metadata = []
+        carrier_widths = []
+        row_bytes = []
+        for inp in metadata:
+            assert inp.shape[0] == num_rows
+            inp_row_bytes = inp.shape[1:].numel() * inp.element_size()
+            if inp_row_bytes % carrier_element_size != 0:
+                for remaining in metadata:
+                    output_list.append(_all_gather_single(remaining, sizes=sizes))
+                    torch.xpu.synchronize()
+                return output_list
+            carrier_width = inp_row_bytes // carrier_element_size
+            packed_metadata.append(
+                inp.contiguous()
+                .view(torch.uint8)
+                .reshape(num_rows, inp_row_bytes)
+                .view(carrier_dtype)
+                .reshape(num_rows, carrier_width)
+            )
+            carrier_widths.append(carrier_width)
+            row_bytes.append(inp_row_bytes)
+
+        packed_input = torch.cat(packed_metadata, dim=1)
+        transport_alignment = 64 // carrier_element_size
+        aligned_width = (
+            (packed_input.shape[1] + transport_alignment - 1)
+            // transport_alignment
+            * transport_alignment
+        )
+        if aligned_width != packed_input.shape[1]:
+            packed_input = torch.cat(
+                [
+                    packed_input,
+                    packed_input.new_zeros(
+                        (num_rows, aligned_width - packed_input.shape[1])
+                    ),
+                ],
+                dim=1,
+            )
+
+        packed_output = _all_gather_single(packed_input, sizes=sizes)
+        packed_output = packed_output[:, : sum(carrier_widths)]
+        output_rows = packed_output.shape[0]
+        for packed, inp, inp_row_bytes in zip(
+            packed_output.split(carrier_widths, dim=1), metadata, row_bytes
+        ):
+            output_list.append(
+                packed.contiguous()
+                .view(torch.uint8)
+                .reshape(output_rows, inp_row_bytes)
+                .view(inp.dtype)
+                .reshape((output_rows,) + inp.shape[1:])
+            )
         return output_list
 
     def gather(
