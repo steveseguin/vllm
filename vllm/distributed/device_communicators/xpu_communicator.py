@@ -94,6 +94,16 @@ class XpuCommunicator(DeviceCommunicatorBase):
             chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
+        if sizes is not None and world_size > 1:
+            # XCCL reduce-scatter on the cross-TP DP groups can enqueue but
+            # never complete on BMG. Use the paired CPU group as a bootstrap
+            # path until the Level Zero IPC DPEP collective is available.
+            reduced = input_tensor.cpu()
+            dist.all_reduce(reduced, group=self.cpu_group)
+            offset = sum(sizes[: self.rank_in_group])
+            output = reduced[offset : offset + chunk_size].to(input_.device)
+            return output.movedim(0, dim).contiguous()
+
         output = torch.empty(
             output_shape, dtype=input_tensor.dtype, device=input_tensor.device
         )
@@ -171,9 +181,70 @@ class XpuCommunicator(DeviceCommunicatorBase):
         if isinstance(input_, torch.Tensor):
             return _all_gather_single(input_, sizes)
 
-        output_list = []
+        if not input_:
+            return []
+
+        # DPEP dispatch passes hidden states and mixed-dtype routing metadata
+        # together. The XCCL all-gather for the cross-TP DP groups can enqueue
+        # but never complete on BMG, so pack the tuple byte-exactly and use one
+        # Gloo collective on the paired CPU group. One D2H and H2D copy keeps
+        # this correctness/bootstrap fallback bounded.
+        num_rows = input_[0].shape[0]
+        row_bytes = []
+        packed_inputs = []
         for inp in input_:
-            output_list.append(_all_gather_single(inp, sizes=sizes))
+            assert inp.shape[0] == num_rows
+            inp_row_bytes = inp.shape[1:].numel() * inp.element_size()
+            row_bytes.append(inp_row_bytes)
+            packed_inputs.append(
+                inp.contiguous()
+                .view(torch.uint8)
+                .reshape(num_rows, inp_row_bytes)
+            )
+        packed_input = torch.cat(packed_inputs, dim=1).cpu()
+
+        if sizes is None:
+            packed_output = torch.empty(
+                (num_rows * world_size, packed_input.shape[1]),
+                dtype=torch.uint8,
+                device="cpu",
+            )
+            dist.all_gather_into_tensor(
+                packed_output, packed_input, group=self.cpu_group
+            )
+        else:
+            max_size = max(sizes)
+            padded_input = torch.zeros(
+                (max_size, packed_input.shape[1]), dtype=torch.uint8, device="cpu"
+            )
+            padded_input[:num_rows].copy_(packed_input)
+            padded_output = torch.empty(
+                (max_size * world_size, packed_input.shape[1]),
+                dtype=torch.uint8,
+                device="cpu",
+            )
+            dist.all_gather_into_tensor(
+                padded_output, padded_input, group=self.cpu_group
+            )
+            padded_output = padded_output.view(
+                world_size, max_size, packed_input.shape[1]
+            )
+            packed_output = torch.cat(
+                [padded_output[rank, :size] for rank, size in enumerate(sizes)],
+                dim=0,
+            )
+
+        packed_output = packed_output.to(input_[0].device)
+        output_rows = packed_output.shape[0]
+        output_list = []
+        for packed, inp, inp_row_bytes in zip(
+            packed_output.split(row_bytes, dim=1), input_, row_bytes
+        ):
+            output_list.append(
+                packed.contiguous()
+                .view(inp.dtype)
+                .reshape((output_rows,) + inp.shape[1:])
+            )
         return output_list
 
     def gather(
