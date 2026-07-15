@@ -282,6 +282,13 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         assert output.dtype == q.dtype, (
             f"output buffer dtype {output.dtype} must match q dtype {q.dtype}"
         )
+        DIVERGENCE_RECORDER.record(
+            self.layer_id,
+            "attn_mqa_inputs",
+            q=q,
+            kv=kv,
+            positions=positions,
+        )
 
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
@@ -504,6 +511,14 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 block_size=swa_metadata.block_size,
                 offset=N,
             )
+            # The layer-0 diagnostic uses one fresh prefill request. Its used
+            # SWA rows are the first query-length rows of the gathered region;
+            # avoid hashing the intentionally uninitialized workspace tail.
+            DIVERGENCE_RECORDER.record(
+                self.layer_id,
+                "attn_prefill_gather",
+                kv=kv[:chunk_size, N : N + q.shape[0]],
+            )
 
             # Combine the topk indices and SWA indices for gathered KV cache
             query_start = (
@@ -526,6 +541,12 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 M,
                 N,
             )
+            DIVERGENCE_RECORDER.record(
+                self.layer_id,
+                "attn_prefill_indices",
+                combined_indices=combined_indices,
+                combined_lens=combined_lens,
+            )
 
             kv_ws = kv[:chunk_size].reshape(-1, 1, q.shape[-1])
             out, _, _ = triton_bf16_mla_sparse_interface(
@@ -535,5 +556,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 sm_scale=self.scale,
                 d_v=q.shape[-1],
                 block_dpe=0,
+            )
+            DIVERGENCE_RECORDER.record(
+                self.layer_id, "attn_prefill_kernel_out", out=out
             )
             output[query_start:query_end] = out
