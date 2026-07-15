@@ -23,6 +23,11 @@ from .ScaledMMLinearKernel import FP8ScaledMMLinearKernel, FP8ScaledMMLinearLaye
 _USE_BLOCK_FP8_W8A16_SMALL_M = os.getenv(
     "VLLM_XPU_V4_BLOCK_FP8_W8A16", "0"
 ) == "1"
+_BLOCK_FP8_W8A16_MAX_M = int(
+    os.getenv("VLLM_XPU_V4_BLOCK_FP8_W8A16_MAX_M", "1")
+)
+if _BLOCK_FP8_W8A16_MAX_M < 1:
+    raise ValueError("VLLM_XPU_V4_BLOCK_FP8_W8A16_MAX_M must be positive")
 
 
 def _parse_w8a16_shapes(value: str) -> frozenset[tuple[int, int]]:
@@ -281,7 +286,7 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         )
         if (
             _USE_BLOCK_FP8_W8A16_SMALL_M
-            and input_2d.shape[0] == 1
+            and input_2d.shape[0] <= _BLOCK_FP8_W8A16_MAX_M
             and use_w8a16_shape
         ):
             weight_scale = (
