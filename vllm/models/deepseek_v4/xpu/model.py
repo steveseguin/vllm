@@ -1482,12 +1482,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             return self._tp4_ring_post(x, residual, post, comb)
         capture_inputs = None
         capture_input_metadata = None
-        if (
-            _MHC_CAPTURE_DIR
-            and Path(_MHC_CAPTURE_DIR, "capture.enabled").is_file()
-            and x.shape == (1, self.hidden_size)
-            and residual.shape == (1, self.hc_mult, self.hidden_size)
-        ):
+        if _MHC_CAPTURE_DIR and Path(_MHC_CAPTURE_DIR, "capture.enabled").is_file():
             live_inputs = {
                 "x_reduced": x,
                 "residual": residual,
