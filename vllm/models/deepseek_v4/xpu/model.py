@@ -83,6 +83,7 @@ USE_SHARED_EXPERT_FUSED_ACT_QUANT = (
     os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT", "0") == "1"
 )
 _MHC_CAPTURE_DIR = os.environ.get("VLLM_XPU_V4_CAPTURE_MHC_DIR", "")
+_MHC_GRAPH_FENCE = os.environ.get("VLLM_XPU_V4_MHC_GRAPH_FENCE", "0") == "1"
 _MHC_CAPTURE_LIMIT = 85 * int(os.environ.get("VLLM_XPU_V4_CAPTURE_TOKEN_LIMIT", "1"))
 _MHC_CAPTURE_INDEX = 0
 
@@ -1041,9 +1042,28 @@ class DeepseekV4DecoderLayer(nn.Module):
         self._graph_mhc_capture_enabled = bool(
             _MHC_CAPTURE_DIR and USE_TP4_RING_MHC_POST_PRE
         )
+        self._graph_mhc_fence_enabled = bool(
+            _MHC_GRAPH_FENCE and USE_TP4_RING_MHC_POST_PRE
+        )
+        capture_slots = 1 if self._capture_layer_index == 0 else 2
+        capture_device = current_platform.device_type
+        if self._graph_mhc_fence_enabled:
+            self.register_buffer(
+                "_graph_mhc_fence",
+                torch.empty(
+                    capture_slots,
+                    1,
+                    dtype=torch.bfloat16,
+                    device=capture_device,
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_graph_mhc_final_fence",
+                torch.empty(1, dtype=torch.bfloat16, device=capture_device),
+                persistent=False,
+            )
         if self._graph_mhc_capture_enabled:
-            capture_slots = 1 if self._capture_layer_index == 0 else 2
-            capture_device = current_platform.device_type
             self.register_buffer(
                 "_graph_capture_partial",
                 torch.empty(
@@ -1318,6 +1338,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             torch.ops._xpu_C.tp4_oneccl_allreduce_mhc_post_out(
                 x, residual, post, comb, out
             )
+            if self._graph_mhc_fence_enabled:
+                self._graph_mhc_final_fence.copy_(out.reshape(-1)[:1])
             if self._graph_mhc_capture_enabled:
                 self._graph_capture_final_residual_out.copy_(out)
                 self._graph_capture_final_ready.fill_(1)
@@ -1373,8 +1395,9 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
                 self._tp4_ring_mhc_post_pre_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
-            if self._graph_mhc_capture_enabled:
+            if self._graph_mhc_capture_enabled or self._graph_mhc_fence_enabled:
                 capture_slot = 0 if self._capture_layer_index == 0 else buffer_slot
+            if self._graph_mhc_capture_enabled:
                 self._graph_capture_partial[capture_slot].copy_(x)
                 self._graph_capture_residual[capture_slot].copy_(residual)
                 self._graph_capture_post[capture_slot].copy_(post)
@@ -1397,6 +1420,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.hc_post_alpha,
                 self.hc_sinkhorn_iters,
             )
+            if self._graph_mhc_fence_enabled:
+                self._graph_mhc_fence[capture_slot].copy_(layer_input.reshape(-1)[:1])
             if self._graph_mhc_capture_enabled:
                 self._graph_capture_residual_out[capture_slot].copy_(residual_cur)
                 self._graph_capture_post_out[capture_slot].copy_(post_cur)
