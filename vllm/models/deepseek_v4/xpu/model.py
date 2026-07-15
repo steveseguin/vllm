@@ -4,7 +4,6 @@ import os
 import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
-from pathlib import Path
 
 import regex as re
 import torch
@@ -74,7 +73,9 @@ USE_MHC_PRE_M1_SINGLE_KERNEL = (
 USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_SINGLE_KERNEL", "0") == "1"
 )
-USE_MHC_POST_PRE_M1_RMS = os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
+USE_MHC_POST_PRE_M1_RMS = (
+    os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
+)
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
     or USE_TP4_RING_MHC_POST_PRE
@@ -82,83 +83,6 @@ USE_TP4_RING_MHC_POST = (
 USE_SHARED_EXPERT_FUSED_ACT_QUANT = (
     os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT", "0") == "1"
 )
-_MHC_CAPTURE_DIR = os.environ.get("VLLM_XPU_V4_CAPTURE_MHC_DIR", "")
-_MHC_CAPTURE_LIMIT = 85 * int(os.environ.get("VLLM_XPU_V4_CAPTURE_TOKEN_LIMIT", "1"))
-_MHC_CAPTURE_INDEX = 0
-
-
-def _capture_tensor_metadata(tensor: torch.Tensor) -> dict[str, typing.Any]:
-    return {
-        "shape": tuple(tensor.shape),
-        "stride": tuple(tensor.stride()),
-        "dtype": str(tensor.dtype),
-        "storage_offset": tensor.storage_offset(),
-        "storage_data_ptr": tensor.untyped_storage().data_ptr(),
-        "data_ptr": tensor.data_ptr(),
-    }
-
-
-def _mhc_capture_enabled() -> bool:
-    return (
-        bool(_MHC_CAPTURE_DIR)
-        and _MHC_CAPTURE_INDEX < _MHC_CAPTURE_LIMIT
-        and Path(_MHC_CAPTURE_DIR, "capture.enabled").is_file()
-    )
-
-
-def _write_mhc_boundary_capture(
-    *,
-    layer_prefix: str,
-    boundary: str,
-    input_tensors: dict[str, torch.Tensor],
-    input_metadata: dict[str, dict[str, typing.Any]],
-    outputs: dict[str, torch.Tensor],
-    rms_eps: float,
-    hc_eps: float,
-    hc_post_alpha: float,
-    sinkhorn_iters: int,
-) -> None:
-    global _MHC_CAPTURE_INDEX
-    index = _MHC_CAPTURE_INDEX
-    if not _mhc_capture_enabled():
-        return
-
-    rank = get_tensor_model_parallel_rank()
-    rank_dir = Path(_MHC_CAPTURE_DIR, f"rank{rank}", "mhc")
-    rank_dir.mkdir(parents=True, exist_ok=True)
-    target = rank_dir / f"{index:03d}.pt"
-    temporary = target.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "format_version": 1,
-            "kind": "deepseek_v4_mhc_post_pre_m1",
-            "index": index,
-            "rank": rank,
-            "layer_prefix": layer_prefix,
-            "boundary": boundary,
-            "rms_eps": rms_eps,
-            "hc_eps": hc_eps,
-            "hc_post_alpha": hc_post_alpha,
-            "sinkhorn_iters": sinkhorn_iters,
-            "tensor_metadata": {
-                **input_metadata,
-                **{
-                    name: _capture_tensor_metadata(tensor)
-                    for name, tensor in outputs.items()
-                },
-            },
-            "tensors": {
-                **input_tensors,
-                **{
-                    name: tensor.detach().cpu().clone()
-                    for name, tensor in outputs.items()
-                },
-            },
-        },
-        temporary,
-    )
-    os.replace(temporary, target)
-    _MHC_CAPTURE_INDEX += 1
 
 
 class DeepseekV4MLP(nn.Module):
@@ -1000,7 +924,6 @@ class DeepseekV4DecoderLayer(nn.Module):
             aux_stream_list=aux_stream_list,
         )
         self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
-        self._capture_prefix = prefix
         self.use_tp4_ring_mhc_post = USE_TP4_RING_MHC_POST
         if self.use_tp4_ring_mhc_post:
             if not hasattr(torch.ops._xpu_C, "tp4_oneccl_allreduce_mhc_post_out"):
@@ -1315,26 +1238,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
                 self._mhc_post_pre_m1_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
-            capture_inputs = None
-            capture_input_metadata = None
-            if _mhc_capture_enabled():
-                live_inputs = {
-                    "x_reduced": x,
-                    "residual": residual,
-                    "post": post,
-                    "comb": comb,
-                    "fn": fn,
-                    "hc_scale": hc_scale,
-                    "hc_base": hc_base,
-                }
-                capture_input_metadata = {
-                    name: _capture_tensor_metadata(tensor)
-                    for name, tensor in live_inputs.items()
-                }
-                capture_inputs = {
-                    name: tensor.detach().cpu().clone()
-                    for name, tensor in live_inputs.items()
-                }
             if use_m1_rms:
                 torch.ops._xpu_C.mhc_post_pre_m1_rms_out(
                     x,
@@ -1374,27 +1277,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_eps,
                     self.hc_post_alpha,
                     self.hc_sinkhorn_iters,
-                )
-            if capture_inputs is not None and capture_input_metadata is not None:
-                _write_mhc_boundary_capture(
-                    layer_prefix=self._capture_prefix,
-                    boundary="attn"
-                    if fn is self.hc_attn_fn
-                    else "ffn"
-                    if fn is self.hc_ffn_fn
-                    else "unknown",
-                    input_tensors=capture_inputs,
-                    input_metadata=capture_input_metadata,
-                    outputs={
-                        "residual_out": residual_cur,
-                        "post_out": post_cur,
-                        "comb_out": comb_cur,
-                        "layer_input": layer_input,
-                    },
-                    rms_eps=self.rms_norm_eps,
-                    hc_eps=self.hc_eps,
-                    hc_post_alpha=self.hc_post_alpha,
-                    sinkhorn_iters=self.hc_sinkhorn_iters,
                 )
             return residual_cur, post_cur, comb_cur, layer_input
 

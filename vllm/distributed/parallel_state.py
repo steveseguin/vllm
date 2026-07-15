@@ -34,7 +34,6 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from unittest.mock import patch
 
@@ -123,48 +122,9 @@ def _get_unique_name(name: str) -> str:
 
 
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
-_USE_XPU_V4_INPLACE_ALLREDUCE = os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") == "1"
-_XPU_V4_CAPTURE_MHC_DIR = os.getenv("VLLM_XPU_V4_CAPTURE_MHC_DIR", "")
-_XPU_V4_CAPTURE_ALLREDUCE_LIMIT = 87 * int(
-    os.getenv("VLLM_XPU_V4_CAPTURE_TOKEN_LIMIT", "1")
+_USE_XPU_V4_INPLACE_ALLREDUCE = (
+    os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") == "1"
 )
-
-
-def _xpu_v4_capture_enabled(index: int) -> bool:
-    return (
-        bool(_XPU_V4_CAPTURE_MHC_DIR)
-        and index < _XPU_V4_CAPTURE_ALLREDUCE_LIMIT
-        and Path(_XPU_V4_CAPTURE_MHC_DIR, "capture.enabled").is_file()
-    )
-
-
-def _write_xpu_v4_allreduce_capture(
-    *,
-    rank: int,
-    rank_in_group: int,
-    group_name: str,
-    index: int,
-    input_before: torch.Tensor,
-    output_after: torch.Tensor,
-) -> None:
-    rank_dir = Path(_XPU_V4_CAPTURE_MHC_DIR, f"rank{rank}", "allreduce")
-    rank_dir.mkdir(parents=True, exist_ok=True)
-    target = rank_dir / f"{index:03d}.pt"
-    temporary = target.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "format_version": 1,
-            "kind": "tp_bf16_4096_allreduce",
-            "index": index,
-            "global_rank": rank,
-            "rank_in_group": rank_in_group,
-            "group_name": group_name,
-            "input_before": input_before,
-            "output_after": output_after,
-        },
-        temporary,
-    )
-    os.replace(temporary, target)
 
 
 def _register_group(group: "GroupCoordinator") -> None:
@@ -731,20 +691,9 @@ class GroupCoordinator:
                 and not torch.compiler.is_compiling()
             )
             if use_v4_inplace:
-                capture_index = getattr(self, "_xpu_v4_capture_allreduce_index", 0)
-                capture = _xpu_v4_capture_enabled(capture_index)
-                input_before = input_.detach().cpu().clone() if capture else None
-                torch.ops.vllm.all_reduce_inplace(input_, group_name=self.unique_name)
-                if capture:
-                    _write_xpu_v4_allreduce_capture(
-                        rank=self.rank,
-                        rank_in_group=self.rank_in_group,
-                        group_name=self.unique_name,
-                        index=capture_index,
-                        input_before=input_before,
-                        output_after=input_.detach().cpu().clone(),
-                    )
-                    self._xpu_v4_capture_allreduce_index = capture_index + 1
+                torch.ops.vllm.all_reduce_inplace(
+                    input_, group_name=self.unique_name
+                )
                 return input_
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
