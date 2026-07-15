@@ -86,6 +86,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
     ):
         world_size = self.world_size
         switch_sync = os.getenv("VLLM_XPU_DPEP_SWITCH_SYNC", "0") == "1"
+        native = os.getenv("VLLM_XPU_DPEP_NATIVE", "0") == "1"
 
         if dim < 0:
             # Convert negative dim to positive.
@@ -104,7 +105,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
-        if sizes is not None and world_size > 1 and not switch_sync:
+        if sizes is not None and world_size > 1 and not switch_sync and not native:
             if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":
                 reduced = input_tensor.clone()
                 dist.all_reduce(reduced, group=self.device_group)
@@ -211,6 +212,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
             # complete it before entering the crossed DP communicator.
             _dpep_global_cpu_barrier()
             torch.xpu.synchronize()
+            return [_all_gather_single(inp, sizes=sizes) for inp in input_]
+
+        if os.getenv("VLLM_XPU_DPEP_NATIVE", "0") == "1":
             return [_all_gather_single(inp, sizes=sizes) for inp in input_]
 
         if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":

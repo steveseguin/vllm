@@ -233,6 +233,63 @@ def test_xpu_reduce_scatterv_allreduce_emulation(
     torch.testing.assert_close(output, expected)
 
 
+def test_xpu_all_gatherv_native_uses_device_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_XPU_DPEP_NATIVE", "1")
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.cpu_group = "cpu-group"
+    communicator.device_group = "device-group"
+    communicator.world_size = 2
+    communicator.rank_in_group = 0
+    local = torch.tensor([[1.0, 2.0]])
+    calls = []
+
+    def fake_all_gather_into_tensor(output, source, **kwargs) -> None:
+        calls.append(kwargs["group"])
+        output[0].copy_(source[0])
+        output[1].copy_(torch.tensor([3.0, 4.0]))
+
+    monkeypatch.setattr(
+        xpu_communicator.dist,
+        "all_gather_into_tensor",
+        fake_all_gather_into_tensor,
+    )
+
+    output = communicator.all_gatherv([local], sizes=[1, 1])
+
+    assert calls == ["device-group"]
+    torch.testing.assert_close(output[0], torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+
+
+def test_xpu_reduce_scatterv_native_uses_device_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_XPU_DPEP_NATIVE", "1")
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.cpu_group = "cpu-group"
+    communicator.device_group = "device-group"
+    communicator.world_size = 2
+    communicator.rank_in_group = 0
+    input_ = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    calls = []
+
+    def fake_reduce_scatter_tensor(output, source, **kwargs) -> None:
+        calls.append(kwargs["group"])
+        output.copy_(source[:1] + 10)
+
+    monkeypatch.setattr(
+        xpu_communicator.dist,
+        "reduce_scatter_tensor",
+        fake_reduce_scatter_tensor,
+    )
+
+    output = communicator.reduce_scatterv(input_, dim=0, sizes=[1, 1])
+
+    assert calls == ["device-group"]
+    torch.testing.assert_close(output, input_[:1] + 10)
+
+
 def test_xpu_all_gatherv_switch_sync_uses_native_collective(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
