@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import ctypes
 import functools
 import gc
 import itertools
-import os
 import threading
 import time
 from collections import defaultdict
@@ -4386,36 +4384,6 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
-
-        # Default-off B70 TP4 arrival-skew diagnostic.  Snapshot only from the
-        # outer execute_model boundary: piecewise graph wrappers run many times
-        # per token and graph capture itself must never synchronize or perform
-        # host I/O.  All workers reach this point once per model forward.
-        trace_after = int(os.environ.get("VLLM_XPU_B70_ARRIVAL_TRACE_AFTER", "0"))
-        if trace_after > 0:
-            trace_count = getattr(self, "_b70_arrival_trace_count", 0) + 1
-            self._b70_arrival_trace_count = trace_count
-            if trace_count == trace_after:
-                trace_dir = os.environ.get("B70_ONECCL_ARRIVAL_TRACE_DIR")
-                if not trace_dir:
-                    raise RuntimeError(
-                        "B70 arrival trace requires B70_ONECCL_ARRIVAL_TRACE_DIR"
-                    )
-                torch.xpu.synchronize()
-                library = ctypes.CDLL(None)
-                snapshot = library.ccl_b70_arrival_trace_snapshot
-                snapshot.argtypes = [ctypes.c_char_p]
-                snapshot.restype = ctypes.c_int
-                status = snapshot(trace_dir.encode())
-                if status != 0:
-                    raise RuntimeError(
-                        f"B70 arrival-trace snapshot failed with status {status}"
-                    )
-                logger.info(
-                    "Wrote B70 TP4 arrival trace after %d model forwards to %s",
-                    trace_count,
-                    trace_dir,
-                )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
