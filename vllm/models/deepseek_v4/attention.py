@@ -72,6 +72,9 @@ logger = init_logger(__name__)
 _XPU_COMPRESSOR_M2_ROW_EXACT = (
     os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_ROW_EXACT", "0") == "1"
 )
+_XPU_COMPRESSOR_M2_BATCHED_EXACT = (
+    os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_BATCHED_EXACT", "0") == "1"
+)
 
 
 def _compressor_mm_fp32(
@@ -83,6 +86,15 @@ def _compressor_mm_fp32(
         and current_platform.is_xpu()
         and hidden_states.shape[0] == 2
     ):
+        if _XPU_COMPRESSOR_M2_BATCHED_EXACT:
+            # Keep each verifier row in a separate batch item. The XPU gate
+            # matches two M=1 projections while sharing one graph node and the
+            # read-only weight storage across both rows.
+            return torch.bmm(
+                hidden_states[:, None, :],
+                weight.T[None, :, :].expand(2, -1, -1),
+                out_dtype=torch.float32,
+            )[:, 0, :]
         return torch.cat(
             [
                 torch.mm(
