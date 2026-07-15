@@ -204,12 +204,6 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
                 ),
                 dim=0,
             ).contiguous()
-            # Make the original parameters views into the packed allocation.
-            # This keeps the multi-token reference path intact without holding
-            # a second 21.5 MiB copy in every C4 layer.
-            self.compressor.fused_wkv_wgate.weight.data = packed[:2048]
-            self.indexer.weights_proj.weight.data = packed[2048:2112]
-            self.indexer.compressor.fused_wkv_wgate.weight.data = packed[2112:]
         self.register_buffer(
             "_xpu_c4_input_projection_weight", packed, persistent=False
         )
