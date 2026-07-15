@@ -37,3 +37,31 @@ def test_xpu_all_reduce_inplace_aliasing(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert output is None
     assert reduced == [input_]
+
+
+def test_xpu_all_gatherv_equal_sizes_uses_tensor_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    communicator = object.__new__(xpu_communicator.XpuCommunicator)
+    communicator.device_group = None
+    communicator.world_size = 2
+    communicator.rank_in_group = 0
+    input_ = torch.arange(6).reshape(2, 3)
+    calls = []
+
+    def fake_all_gather_into_tensor(output, source, **_kwargs) -> None:
+        calls.append((output.shape, source.shape))
+        output[: source.shape[0]].copy_(source)
+        output[source.shape[0] :].copy_(source + 10)
+
+    monkeypatch.setattr(
+        xpu_communicator.dist,
+        "all_gather_into_tensor",
+        fake_all_gather_into_tensor,
+    )
+
+    output = communicator.all_gatherv(input_, sizes=[2, 2])
+
+    assert calls == [(torch.Size([4, 3]), torch.Size([2, 3]))]
+    torch.testing.assert_close(output[:2], input_)
+    torch.testing.assert_close(output[2:], input_ + 10)
