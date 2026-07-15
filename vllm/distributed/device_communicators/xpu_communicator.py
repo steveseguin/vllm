@@ -78,6 +78,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
         self, input_: torch.Tensor, dim: int = -1, sizes: list[int] | None = None
     ):
         world_size = self.world_size
+        switch_sync = os.getenv("VLLM_XPU_DPEP_SWITCH_SYNC", "0") == "1"
 
         if dim < 0:
             # Convert negative dim to positive.
@@ -96,7 +97,7 @@ class XpuCommunicator(DeviceCommunicatorBase):
             chunk_size = input_tensor.shape[0] // world_size
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
-        if sizes is not None and world_size > 1:
+        if sizes is not None and world_size > 1 and not switch_sync:
             if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":
                 reduced = input_tensor.clone()
                 dist.all_reduce(reduced, group=self.device_group)
@@ -121,6 +122,11 @@ class XpuCommunicator(DeviceCommunicatorBase):
             dist.reduce_scatter(output, input_splits, group=self.device_group)
         else:
             dist.reduce_scatter_tensor(output, input_tensor, group=self.device_group)
+        if switch_sync:
+            # DPEP uses crossed DP pairs after/before disjoint TP pairs. XCCL
+            # returns after enqueue, so complete the DP operation before ranks
+            # re-enter TP with a different peer topology.
+            torch.xpu.synchronize()
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
 
@@ -191,6 +197,12 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
         if not input_:
             return []
+
+        if os.getenv("VLLM_XPU_DPEP_SWITCH_SYNC", "0") == "1":
+            # Complete preceding TP work on every rank before entering the
+            # crossed DP communicator, avoiding a TP<->DP wait cycle.
+            torch.xpu.synchronize()
+            return [_all_gather_single(inp, sizes=sizes) for inp in input_]
 
         if os.getenv("VLLM_XPU_DPEP_ALLREDUCE", "0") == "1":
             if sizes is None:
