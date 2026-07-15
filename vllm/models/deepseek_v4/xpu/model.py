@@ -73,6 +73,9 @@ USE_MHC_PRE_M1_SINGLE_KERNEL = (
 USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_SINGLE_KERNEL", "0") == "1"
 )
+USE_MHC_POST_PRE_M1_RMS = (
+    os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
+)
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
     or USE_TP4_RING_MHC_POST_PRE
@@ -969,6 +972,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "Single-kernel M=1 MHC post/pre requires the custom "
                 "mhc_post_pre_m1_out XPU operator"
             )
+        if USE_MHC_POST_PRE_M1_RMS and not hasattr(
+            torch.ops._xpu_C, "mhc_post_pre_m1_rms_out"
+        ):
+            raise RuntimeError(
+                "M=1 MHC post/pre RMS fusion requires the custom "
+                "mhc_post_pre_m1_rms_out XPU operator"
+            )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -1189,9 +1199,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        use_m1_rms = USE_MHC_POST_PRE_M1_RMS and norm_weight is not None
         if (
             USE_MHC_POST_PRE_M1_SINGLE_KERNEL
-            and norm_weight is None
+            and (norm_weight is None or use_m1_rms)
             and x.shape == (1, self.hidden_size)
             and residual.shape == (1, self.hc_mult, self.hidden_size)
             and x.dtype == torch.bfloat16
@@ -1218,24 +1229,46 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
                 self._mhc_post_pre_m1_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
-            torch.ops._xpu_C.mhc_post_pre_m1_out(
-                x,
-                residual,
-                post,
-                comb,
-                fn,
-                hc_scale,
-                hc_base,
-                residual_cur,
-                post_cur,
-                comb_cur,
-                layer_input,
-                self.rms_norm_eps,
-                self.hc_eps,
-                self.hc_eps,
-                self.hc_post_alpha,
-                self.hc_sinkhorn_iters,
-            )
+            if use_m1_rms:
+                torch.ops._xpu_C.mhc_post_pre_m1_rms_out(
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    norm_weight,
+                    residual_cur,
+                    post_cur,
+                    comb_cur,
+                    layer_input,
+                    self.rms_norm_eps,
+                    norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                )
+            else:
+                torch.ops._xpu_C.mhc_post_pre_m1_out(
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    residual_cur,
+                    post_cur,
+                    comb_cur,
+                    layer_input,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                )
             return residual_cur, post_cur, comb_cur, layer_input
 
         return self.mhc_fused_post_pre(
