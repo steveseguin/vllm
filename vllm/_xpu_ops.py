@@ -81,6 +81,19 @@ if hasattr(torch.ops._xpu_C, "deepseek_m1_biased_topk_norm_out"):
         return None
 
 
+if hasattr(torch.ops._xpu_C, "deepseek_m2_biased_topk_norm_out"):
+
+    @register_fake("_xpu_C::deepseek_m2_biased_topk_norm_out")
+    def _deepseek_m2_biased_topk_norm_out_fake(
+        topk_weights: torch.Tensor,
+        topk_indices: torch.Tensor,
+        scores: torch.Tensor,
+        bias: torch.Tensor,
+        routed_scaling_factor: float,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._xpu_C, "cutlass_grouped_gemm_m1_topk_interface"):
 
     @register_fake("_xpu_C::cutlass_grouped_gemm_m1_topk_interface")
