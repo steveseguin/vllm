@@ -76,6 +76,9 @@ USE_MHC_PRE_M1_SINGLE_KERNEL = (
 USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_SINGLE_KERNEL", "0") == "1"
 )
+USE_MHC_POST_PRE_M2_SINGLE_KERNEL = (
+    os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M2_SINGLE_KERNEL", "0") == "1"
+)
 USE_MHC_POST_PRE_M1_RMS = os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
@@ -984,6 +987,13 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "Single-kernel M=1 MHC post/pre requires the custom "
                 "mhc_post_pre_m1_out XPU operator"
             )
+        if USE_MHC_POST_PRE_M2_SINGLE_KERNEL and not hasattr(
+            torch.ops._xpu_C, "mhc_post_pre_m2_out"
+        ):
+            raise RuntimeError(
+                "Single-kernel M=2 MHC post/pre requires the custom "
+                "mhc_post_pre_m2_out XPU operator"
+            )
         if USE_MHC_POST_PRE_M1_RMS and not hasattr(
             torch.ops._xpu_C, "mhc_post_pre_m1_rms_out"
         ):
@@ -1221,11 +1231,22 @@ class DeepseekV4DecoderLayer(nn.Module):
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         use_m1_rms = USE_MHC_POST_PRE_M1_RMS and norm_weight is not None
+        use_m2_single = (
+            USE_MHC_POST_PRE_M2_SINGLE_KERNEL
+            and norm_weight is None
+            and x.shape == (2, self.hidden_size)
+            and residual.shape == (2, self.hc_mult, self.hidden_size)
+        )
         if (
-            USE_MHC_POST_PRE_M1_SINGLE_KERNEL
-            and (norm_weight is None or use_m1_rms)
-            and x.shape == (1, self.hidden_size)
-            and residual.shape == (1, self.hc_mult, self.hidden_size)
+            (
+                (
+                    USE_MHC_POST_PRE_M1_SINGLE_KERNEL
+                    and (norm_weight is None or use_m1_rms)
+                    and x.shape == (1, self.hidden_size)
+                    and residual.shape == (1, self.hc_mult, self.hidden_size)
+                )
+                or use_m2_single
+            )
             and x.dtype == torch.bfloat16
             and residual.dtype == torch.bfloat16
             and fn.dtype == torch.float32
@@ -1266,6 +1287,25 @@ class DeepseekV4DecoderLayer(nn.Module):
                     layer_input,
                     self.rms_norm_eps,
                     norm_eps,
+                    self.hc_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                )
+            elif use_m2_single:
+                torch.ops._xpu_C.mhc_post_pre_m2_out(
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    residual_cur,
+                    post_cur,
+                    comb_cur,
+                    layer_input,
+                    self.rms_norm_eps,
                     self.hc_eps,
                     self.hc_eps,
                     self.hc_post_alpha,
@@ -1568,9 +1608,7 @@ class DeepseekV4Model(nn.Module):
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
-            DIVERGENCE_RECORDER.record(
-                None, "embedding", hidden_states=hidden_states
-            )
+            DIVERGENCE_RECORDER.record(None, "embedding", hidden_states=hidden_states)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1604,9 +1642,7 @@ class DeepseekV4Model(nn.Module):
         # fused_post_pre. After the last layer we must apply it explicitly.
         if layer is not None:
             hidden_states = layer.hc_post(hidden_states, residual, post_mix, res_mix)
-            DIVERGENCE_RECORDER.record(
-                None, "hc_post", hidden_states=hidden_states
-            )
+            DIVERGENCE_RECORDER.record(None, "hc_post", hidden_states=hidden_states)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
