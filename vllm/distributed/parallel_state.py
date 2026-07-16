@@ -122,8 +122,9 @@ def _get_unique_name(name: str) -> str:
 
 
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
-_USE_XPU_V4_INPLACE_ALLREDUCE = (
-    os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") == "1"
+_USE_XPU_V4_INPLACE_ALLREDUCE = os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") == "1"
+_USE_XPU_V4_INPLACE_ALLREDUCE_M2 = (
+    os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE_M2", "0") == "1"
 )
 
 
@@ -681,7 +682,7 @@ class GroupCoordinator:
             return input_
 
         if self.use_custom_op_call:
-            use_v4_inplace = (
+            use_v4_inplace_m1 = (
                 _USE_XPU_V4_INPLACE_ALLREDUCE
                 and self.unique_name.startswith("tp:")
                 and input_.device.type == "xpu"
@@ -690,10 +691,18 @@ class GroupCoordinator:
                 and input_.is_contiguous()
                 and not torch.compiler.is_compiling()
             )
-            if use_v4_inplace:
-                torch.ops.vllm.all_reduce_inplace(
-                    input_, group_name=self.unique_name
-                )
+            use_v4_inplace_m2 = (
+                _USE_XPU_V4_INPLACE_ALLREDUCE_M2
+                and self.unique_name.startswith("tp:")
+                and self.world_size == 4
+                and input_.device.type == "xpu"
+                and input_.dtype == torch.bfloat16
+                and input_.shape == (2, 4096)
+                and input_.is_contiguous()
+                and not torch.compiler.is_compiling()
+            )
+            if use_v4_inplace_m1 or use_v4_inplace_m2:
+                torch.ops.vllm.all_reduce_inplace(input_, group_name=self.unique_name)
                 return input_
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
