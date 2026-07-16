@@ -19,6 +19,9 @@ HALF_ROPE = ROPE_DIM // 2
 USE_FUSED_QNORM_ROPE_KV_INSERT = (
     os.environ.get("VLLM_XPU_V4_FUSED_QNORM_ROPE_KV_INSERT", "0") == "1"
 )
+FUSED_QNORM_ROPE_KV_INSERT_MAX_M = int(
+    os.environ.get("VLLM_XPU_V4_FUSED_QNORM_ROPE_KV_INSERT_MAX_M", "1")
+)
 
 
 @triton.jit
@@ -149,9 +152,7 @@ def _xpu_qnorm_rope_fp8_insert_kernel(
 
     pos = tl.load(position_ids_ptr + token_idx).to(tl.int64)
     rope_pair_idx = tl.arange(0, HALF_ROPE)
-    cos_val = tl.load(cos_sin_cache_ptr + pos * ROPE_DIM + rope_pair_idx).to(
-        tl.float32
-    )
+    cos_val = tl.load(cos_sin_cache_ptr + pos * ROPE_DIM + rope_pair_idx).to(tl.float32)
     sin_val = tl.load(
         cos_sin_cache_ptr + pos * ROPE_DIM + HALF_ROPE + rope_pair_idx
     ).to(tl.float32)
@@ -217,9 +218,7 @@ def _xpu_qnorm_rope_fp8_insert_kernel(
         kv_odd = tl.load(kv_base + odd_offs).to(tl.float32)
         kv_new_even = (kv_even * cos_val - kv_odd * sin_val).to(tl.bfloat16)
         kv_new_odd = (kv_even * sin_val + kv_odd * cos_val).to(tl.bfloat16)
-        bf16_cache_ptr = (token_data_ptr + NOPE_DIM).to(
-            tl.pointer_type(tl.bfloat16)
-        )
+        bf16_cache_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
         rope_out_even = rope_pair_idx * 2
         rope_out_odd = rope_out_even + 1
         tl.store(bf16_cache_ptr + rope_out_even, kv_new_even)
@@ -276,8 +275,10 @@ def xpu_qnorm_rope_kv_fp8_insert(
     """XPU Triton: qnorm+rope on Q, rope on KV, then FP8 UE8M0 quant+insert."""
     if (
         USE_FUSED_QNORM_ROPE_KV_INSERT
-        and q.shape[0] == 1
-        and slot_mapping.shape[0] == 1
+        and 0 < q.shape[0] <= FUSED_QNORM_ROPE_KV_INSERT_MAX_M
+        and kv.shape[0] == q.shape[0]
+        and slot_mapping.shape[0] == q.shape[0]
+        and positions.shape[0] == q.shape[0]
     ):
         xpu_qnorm_rope_kv_fp8_insert_fused(
             q,
