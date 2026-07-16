@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,6 +43,10 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
+
+_XPU_MOE_OUTPUT_ALIAS = (
+    os.environ.get("VLLM_XPU_MOE_OUTPUT_ALIAS", "0") == "1"
+)
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -1288,6 +1293,23 @@ class FusedMoEKernelModularImpl:
                 and output_alias.is_contiguous()
             ):
                 fused_out = output_alias
+        elif (
+            _XPU_MOE_OUTPUT_ALIAS
+            and current_platform.is_xpu()
+            and output_alias is not None
+            and output_alias.shape == fused_out.shape
+            and output_alias.dtype == fused_out.dtype
+            and output_alias.device == fused_out.device
+            and output_alias.is_contiguous()
+            and workspace13.numel() == 0
+            and workspace2.numel() == 0
+        ):
+            # XPUExperts gathers directly into the supplied output tensor. Its
+            # workspaces are empty, so aliasing cannot clobber a live GEMM
+            # intermediate. Avoid the otherwise redundant device-to-device
+            # copy in TopKWeightAndReduceNoOP.apply(). Keep this opt-in until
+            # every XPU expert backend has passed graph-replay qualification.
+            fused_out = output_alias
 
         self.fused_experts.apply(
             output=fused_out,
