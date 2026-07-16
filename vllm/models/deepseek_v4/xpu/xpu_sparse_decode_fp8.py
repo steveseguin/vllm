@@ -246,6 +246,8 @@ def _fp8_sparse_attn_decode_kernel(
 @triton.jit
 def _fp8_sparse_qk_lse_kernel(
     q_ptr,
+    q_positions_ptr,
+    q_cos_sin_cache_ptr,
     compressed_cache_ptr,
     compressed_indices_ptr,
     compressed_lens_ptr,
@@ -273,7 +275,9 @@ def _fp8_sparse_qk_lse_kernel(
     compressed_width,
     swa_width,
     sm_scale,
+    qnorm_eps: tl.constexpr,
     num_heads,
+    QNORM_IN_QK: tl.constexpr,
     HAS_COMPRESSED: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -289,16 +293,49 @@ def _fp8_sparse_qk_lse_kernel(
     q_row_ptr = (
         q_ptr + token_idx * q_token_stride + head_offsets[:, None] * q_head_stride
     )
-    q_nope = tl.load(
-        q_row_ptr + nope_offsets[None, :],
-        mask=head_mask[:, None] & nope_mask[None, :],
-        other=0.0,
-    )
-    q_rope = tl.load(
-        q_row_ptr + 448 + rope_offsets[None, :],
-        mask=head_mask[:, None],
-        other=0.0,
-    )
+    if QNORM_IN_QK:
+        q_raw = tl.load(
+            q_row_ptr + nope_offsets[None, :],
+            mask=head_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        sq_sum = tl.sum(q_raw * q_raw, axis=1)
+        rms = tl.rsqrt(sq_sum / 512 + qnorm_eps)
+        q_nope = (q_raw * rms[:, None]).to(tl.bfloat16)
+        q_nope = tl.where(nope_mask[None, :], q_nope, 0.0)
+
+        pos = tl.load(q_positions_ptr + token_idx).to(tl.int64)
+        rope_pair_idx = tl.arange(0, 32)
+        cos_val = tl.load(q_cos_sin_cache_ptr + pos * 64 + rope_pair_idx).to(
+            tl.float32
+        )
+        sin_val = tl.load(
+            q_cos_sin_cache_ptr + pos * 64 + 32 + rope_pair_idx
+        ).to(tl.float32)
+        q_even = tl.load(
+            q_row_ptr + (448 + rope_pair_idx * 2)[None, :],
+            mask=head_mask[:, None],
+            other=0.0,
+        ).to(tl.float32) * rms[:, None]
+        q_odd = tl.load(
+            q_row_ptr + (448 + rope_pair_idx * 2 + 1)[None, :],
+            mask=head_mask[:, None],
+            other=0.0,
+        ).to(tl.float32) * rms[:, None]
+        q_new_even = q_even * cos_val[None, :] - q_odd * sin_val[None, :]
+        q_new_odd = q_even * sin_val[None, :] + q_odd * cos_val[None, :]
+        q_rope = tl.interleave(q_new_even, q_new_odd).to(tl.bfloat16)
+    else:
+        q_nope = tl.load(
+            q_row_ptr + nope_offsets[None, :],
+            mask=head_mask[:, None] & nope_mask[None, :],
+            other=0.0,
+        )
+        q_rope = tl.load(
+            q_row_ptr + 448 + rope_offsets[None, :],
+            mask=head_mask[:, None],
+            other=0.0,
+        )
     neg_large = -1.0e30
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -628,6 +665,11 @@ def split_fp8_sparse_attention(
     block_h: int | None = None,
     qk_num_warps: int | None = None,
     pv_num_warps: int | None = None,
+    raw_q_positions: torch.Tensor | None = None,
+    q_cos_sin_cache: torch.Tensor | None = None,
+    qnorm_eps: float | None = None,
+    scores_out: torch.Tensor | None = None,
+    lse_out: torch.Tensor | None = None,
 ) -> None:
     """Run direct FP8 QK followed by a 64-wide tiled PV stage."""
     assert q.ndim == 3 and q.shape[-1] == OUTPUT_DIM
@@ -660,10 +702,36 @@ def split_fp8_sparse_attention(
     assert compressed_lens is not None
 
     total_width = compressed_width + swa_indices.shape[1]
-    scores = torch.empty(
-        (q.shape[0], q.shape[1], total_width), dtype=torch.float32, device=q.device
-    )
-    lse = torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
+    qnorm_in_qk = raw_q_positions is not None
+    assert qnorm_in_qk == (q_cos_sin_cache is not None)
+    assert qnorm_in_qk == (qnorm_eps is not None)
+    if qnorm_in_qk:
+        assert raw_q_positions is not None and q_cos_sin_cache is not None
+        assert raw_q_positions.shape == (q.shape[0],)
+        assert raw_q_positions.dtype == torch.int64
+        assert q_cos_sin_cache.ndim == 2 and q_cos_sin_cache.shape[1] == 64
+    else:
+        raw_q_positions = q.new_empty((1,), dtype=torch.int64)
+        q_cos_sin_cache = q.new_empty((1, 64))
+        qnorm_eps = 0.0
+
+    expected_scores_shape = (q.shape[0], q.shape[1], total_width)
+    if scores_out is None:
+        scores = torch.empty(
+            expected_scores_shape, dtype=torch.float32, device=q.device
+        )
+    else:
+        assert scores_out.shape == expected_scores_shape
+        assert scores_out.dtype == torch.float32
+        scores = scores_out
+    if lse_out is None:
+        lse = torch.empty(
+            (q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device
+        )
+    else:
+        assert lse_out.shape == (q.shape[0], q.shape[1])
+        assert lse_out.dtype == torch.float32
+        lse = lse_out
     block_h = SPLIT_FP8_BLOCK_H if block_h is None else block_h
     qk_num_warps = (
         SPLIT_FP8_QK_NUM_WARPS if qk_num_warps is None else qk_num_warps
@@ -699,6 +767,8 @@ def split_fp8_sparse_attention(
     )
     _fp8_sparse_qk_lse_kernel[(q.shape[0], head_blocks)](
         q,
+        raw_q_positions,
+        q_cos_sin_cache,
         compressed_cache,
         compressed_indices,
         compressed_lens,
@@ -711,6 +781,8 @@ def split_fp8_sparse_attention(
         q_token_stride=q.stride(0),
         q_head_stride=q.stride(1),
         sm_scale=sm_scale,
+        qnorm_eps=qnorm_eps,
+        QNORM_IN_QK=qnorm_in_qk,
         **common,
         num_warps=qk_num_warps,
     )
