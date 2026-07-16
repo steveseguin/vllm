@@ -84,6 +84,11 @@ USE_TP4_RING_MHC_POST = (
 USE_SHARED_EXPERT_FUSED_ACT_QUANT = (
     os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT", "0") == "1"
 )
+USE_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M = int(
+    os.environ.get("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M", "1")
+)
+if USE_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M < 1:
+    raise ValueError("VLLM_XPU_V4_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M must be >= 1")
 USE_FORWARD_DEVICE_SYNC = os.environ.get("VLLM_XPU_V4_FORWARD_DEVICE_SYNC", "0") == "1"
 
 
@@ -188,7 +193,11 @@ class DeepseekV4MLP(nn.Module):
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
-        if self.use_fused_act_quant and gate_up.ndim == 2 and gate_up.shape[0] == 1:
+        if (
+            self.use_fused_act_quant
+            and gate_up.ndim == 2
+            and 0 < gate_up.shape[0] <= USE_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M
+        ):
             return self._fused_act_quant_down(gate_up)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
