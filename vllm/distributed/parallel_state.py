@@ -131,6 +131,7 @@ _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M = int(
 )
 if _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M not in (0, 4, 8):
     raise ValueError("VLLM_XPU_V4_SEGMENTED_ALLREDUCE_MAX_M must be 0, 4, or 8")
+_XPU_V4_CAPTURE_ALLREDUCE_LIMIT = 87
 
 
 def _register_group(group: "GroupCoordinator") -> None:
@@ -720,16 +721,80 @@ class GroupCoordinator:
                 and input_.is_contiguous()
                 and not torch.compiler.is_compiling()
             )
+            capture_width = (
+                input_.shape[0]
+                if (
+                    self.unique_name.startswith("tp:")
+                    and self.world_size == 4
+                    and input_.device.type == "xpu"
+                    and input_.dtype == torch.bfloat16
+                    and input_.ndim == 2
+                    and input_.shape[0] in (2, 4, 8)
+                    and input_.shape[1] == 4096
+                    and input_.is_contiguous()
+                    and not torch.compiler.is_compiling()
+                )
+                else 0
+            )
+            capture_index = getattr(self, "_xpu_v4_capture_allreduce_index", 0)
+            capture = False
+            input_before = None
+            input_metadata = None
+            if capture_width:
+                from vllm.distributed.xpu_v4_cycle_capture import (
+                    enabled as cycle_capture_enabled,
+                )
+                from vllm.distributed.xpu_v4_cycle_capture import tensor_metadata
+
+                capture = cycle_capture_enabled(
+                    capture_index, _XPU_V4_CAPTURE_ALLREDUCE_LIMIT
+                )
+                if capture:
+                    input_metadata = tensor_metadata(input_)
+                    input_before = input_.detach().cpu().contiguous()
+
             if use_v4_inplace_m1 or use_v4_inplace_m2:
                 torch.ops.vllm.all_reduce_inplace(input_, group_name=self.unique_name)
-                return input_
+                output = input_
             if use_v4_segmented_m2:
                 for start in range(0, input_.shape[0], 2):
                     torch.ops.vllm.all_reduce_inplace(
                         input_[start : start + 2], group_name=self.unique_name
                     )
-                return input_
-            return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
+                output = input_
+            if not (
+                use_v4_inplace_m1 or use_v4_inplace_m2 or use_v4_segmented_m2
+            ):
+                output = torch.ops.vllm.all_reduce(
+                    input_, group_name=self.unique_name
+                )
+
+            if capture:
+                from vllm.distributed.xpu_v4_cycle_capture import write_record
+
+                assert input_before is not None
+                assert input_metadata is not None
+                write_record(
+                    category=f"allreduce_m{capture_width}",
+                    rank=self.rank,
+                    index=capture_index,
+                    fields={
+                        "kind": f"tp4_bf16_sum_{capture_width}x4096",
+                        "group_name": self.unique_name,
+                        "rank_in_group": self.rank_in_group,
+                        "world_size": self.world_size,
+                    },
+                    tensors={
+                        "local_partial": input_before,
+                        "reduced": output,
+                    },
+                    metadata={
+                        "local_partial": input_metadata,
+                        "reduced": tensor_metadata(output),
+                    },
+                )
+                self._xpu_v4_capture_allreduce_index = capture_index + 1
+            return output
         else:
             return self._all_reduce_out_place(input_)
 
