@@ -23,6 +23,7 @@ CUDA graphs (FULL, mirroring DFlash) cover the whole draft step: the parallel
 backbone forward AND the sequential Markov sampling.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -73,6 +74,15 @@ class DSparkSpeculator(DFlashSpeculator):
         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
         self._d2t_scatter_index: torch.Tensor | None = None
         self._draft_scatter_buf: torch.Tensor | None = None
+
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # Keep target PIECEWISE graphs enabled while allowing the DSpark draft
+        # graph to be isolated.  This is intentionally XPU/diagnostic opt-in:
+        # repeated identical greedy requests currently expose stale mutable
+        # draft state under FULL replay, whereas eager DSpark is deterministic.
+        if os.environ.get("VLLM_XPU_DSPARK_DISABLE_DRAFT_GRAPH", "0") == "1":
+            cudagraph_mode = CUDAGraphMode.NONE
+        super().init_cudagraph_manager(cudagraph_mode)
 
     def load_draft_model(
         self,
