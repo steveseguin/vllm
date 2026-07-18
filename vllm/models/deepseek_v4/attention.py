@@ -72,6 +72,14 @@ logger = init_logger(__name__)
 _XPU_COMPRESSOR_M2_ROW_EXACT = (
     os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_ROW_EXACT", "0") == "1"
 )
+_XPU_COMPRESSOR_ROW_EXACT_MAX_M = int(
+    os.environ.get(
+        "VLLM_XPU_V4_COMPRESSOR_ROW_EXACT_MAX_M",
+        "2" if _XPU_COMPRESSOR_M2_ROW_EXACT else "0",
+    )
+)
+if not 0 <= _XPU_COMPRESSOR_ROW_EXACT_MAX_M <= 8:
+    raise ValueError("VLLM_XPU_V4_COMPRESSOR_ROW_EXACT_MAX_M must be in [0, 8]")
 _XPU_COMPRESSOR_M2_BATCHED_EXACT = (
     os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_BATCHED_EXACT", "0") == "1"
 )
@@ -80,19 +88,20 @@ _XPU_COMPRESSOR_M2_BATCHED_EXACT = (
 def _compressor_mm_fp32(
     hidden_states: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
-    """Keep two-token XPU verification identical to two M=1 projections."""
+    """Keep narrow XPU verification identical to independent M=1 rows."""
+    num_rows = hidden_states.shape[0]
     if (
         _XPU_COMPRESSOR_M2_ROW_EXACT
         and current_platform.is_xpu()
-        and hidden_states.shape[0] == 2
+        and 1 < num_rows <= _XPU_COMPRESSOR_ROW_EXACT_MAX_M
     ):
-        if _XPU_COMPRESSOR_M2_BATCHED_EXACT:
+        if _XPU_COMPRESSOR_M2_BATCHED_EXACT and num_rows == 2:
             # Keep each verifier row in a separate batch item. The XPU gate
             # matches two M=1 projections while sharing one graph node and the
             # read-only weight storage across both rows.
             return torch.bmm(
                 hidden_states[:, None, :],
-                weight.T[None, :, :].expand(2, -1, -1),
+                weight.T[None, :, :].expand(num_rows, -1, -1),
                 out_dtype=torch.float32,
             )[:, 0, :]
         return torch.cat(
@@ -102,7 +111,7 @@ def _compressor_mm_fp32(
                     weight.T,
                     out_dtype=torch.float32,
                 )
-                for row in range(2)
+                for row in range(num_rows)
             ],
             dim=0,
         )

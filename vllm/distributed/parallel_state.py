@@ -787,11 +787,14 @@ class GroupCoordinator:
             input_metadata = None
             if capture_width:
                 from vllm.distributed.xpu_v4_cycle_capture import (
+                    configured_width,
+                    tensor_metadata,
+                )
+                from vllm.distributed.xpu_v4_cycle_capture import (
                     enabled as cycle_capture_enabled,
                 )
-                from vllm.distributed.xpu_v4_cycle_capture import tensor_metadata
 
-                capture = cycle_capture_enabled(
+                capture = capture_width == configured_width() and cycle_capture_enabled(
                     capture_index, _XPU_V4_CAPTURE_ALLREDUCE_LIMIT
                 )
                 if capture:

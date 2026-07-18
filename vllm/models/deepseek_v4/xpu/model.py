@@ -105,6 +105,8 @@ if USE_SHARED_EXPERT_FUSED_ACT_QUANT_MAX_M < 1:
 USE_FORWARD_DEVICE_SYNC = os.environ.get("VLLM_XPU_V4_FORWARD_DEVICE_SYNC", "0") == "1"
 _XPU_V4_CAPTURE_MHC_LIMIT = 85
 _XPU_V4_CAPTURE_MHC_INDEX = 0
+_XPU_V4_CAPTURE_VERIFIER_INPUT_INDEX = 0
+_XPU_V4_CAPTURE_VERIFIER_LOGITS_INDEX = 0
 
 
 class DeepseekV4MLP(nn.Module):
@@ -1274,6 +1276,39 @@ class DeepseekV4DecoderLayer(nn.Module):
             and x.shape == (fixed_width, self.hidden_size)
             and residual.shape == (fixed_width, self.hc_mult, self.hidden_size)
         )
+        capture_inputs = None
+        capture_input_metadata = None
+        capture_index = _XPU_V4_CAPTURE_MHC_INDEX
+        if fixed_width in (2, 4, 8) and not torch.compiler.is_compiling():
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                configured_width,
+                tensor_metadata,
+            )
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                enabled as cycle_capture_enabled,
+            )
+
+            if fixed_width == configured_width() and cycle_capture_enabled(
+                capture_index, _XPU_V4_CAPTURE_MHC_LIMIT
+            ):
+                live_inputs = {
+                    "x_reduced": x,
+                    "residual": residual,
+                    "post_mix": post,
+                    "comb_res_mix": comb,
+                    "fn": fn,
+                    "hc_scale": hc_scale,
+                    "hc_base": hc_base,
+                }
+                capture_input_metadata = {
+                    name: tensor_metadata(tensor)
+                    for name, tensor in live_inputs.items()
+                }
+                capture_inputs = {
+                    name: tensor.detach().cpu().contiguous()
+                    for name, tensor in live_inputs.items()
+                }
+
         if (
             (
                 (
@@ -1308,37 +1343,6 @@ class DeepseekV4DecoderLayer(nn.Module):
                 )
                 self._mhc_post_pre_fixed_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
-            capture_inputs = None
-            capture_input_metadata = None
-            capture_index = _XPU_V4_CAPTURE_MHC_INDEX
-            if use_fixed_width:
-                from vllm.distributed.xpu_v4_cycle_capture import (
-                    enabled as cycle_capture_enabled,
-                )
-                from vllm.distributed.xpu_v4_cycle_capture import (
-                    tensor_metadata,
-                )
-
-                if cycle_capture_enabled(
-                    capture_index, _XPU_V4_CAPTURE_MHC_LIMIT
-                ):
-                    live_inputs = {
-                        "x_reduced": x,
-                        "residual": residual,
-                        "post_mix": post,
-                        "comb_res_mix": comb,
-                        "fn": fn,
-                        "hc_scale": hc_scale,
-                        "hc_base": hc_base,
-                    }
-                    capture_input_metadata = {
-                        name: tensor_metadata(tensor)
-                        for name, tensor in live_inputs.items()
-                    }
-                    capture_inputs = {
-                        name: tensor.detach().cpu().contiguous()
-                        for name, tensor in live_inputs.items()
-                    }
             if use_m1_rms:
                 torch.ops._xpu_C.mhc_post_pre_m1_rms_out(
                     x,
@@ -1401,66 +1405,74 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_post_alpha,
                     self.hc_sinkhorn_iters,
                 )
-            if capture_inputs is not None and capture_input_metadata is not None:
-                from vllm.distributed.xpu_v4_cycle_capture import (
-                    tensor_metadata,
-                    write_record,
-                )
+            result = residual_cur, post_cur, comb_cur, layer_input
+        else:
+            result = self.mhc_fused_post_pre(
+                x,
+                residual,
+                post,
+                comb,
+                fn,
+                hc_scale,
+                hc_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+            )
 
-                outputs = {
-                    "residual_out": residual_cur,
-                    "next_post_mix": post_cur,
-                    "next_comb_mix": comb_cur,
-                    "layer_input": layer_input,
-                }
-                write_record(
-                    category=f"mhc_post_pre_m{fixed_width}",
-                    rank=get_tensor_model_parallel_rank(),
-                    index=capture_index,
-                    fields={
-                        "kind": f"deepseek_v4_mhc_post_pre_m{fixed_width}",
-                        "layer_prefix": self._cycle_capture_prefix,
-                        "layer_index": self.layer_idx,
-                        "boundary": (
-                            "attn"
-                            if fn is self.hc_attn_fn
-                            else "ffn"
-                            if fn is self.hc_ffn_fn
-                            else "unknown"
-                        ),
-                        "rms_eps": self.rms_norm_eps,
-                        "hc_eps": self.hc_eps,
-                        "hc_post_alpha": self.hc_post_alpha,
-                        "sinkhorn_iters": self.hc_sinkhorn_iters,
-                    },
-                    tensors={**capture_inputs, **outputs},
-                    metadata={
-                        **capture_input_metadata,
-                        **{
-                            name: tensor_metadata(tensor)
-                            for name, tensor in outputs.items()
-                        },
-                    },
-                )
-                _XPU_V4_CAPTURE_MHC_INDEX += 1
-            return residual_cur, post_cur, comb_cur, layer_input
+        if capture_inputs is not None and capture_input_metadata is not None:
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                tensor_metadata,
+                write_record,
+            )
 
-        return self.mhc_fused_post_pre(
-            x,
-            residual,
-            post,
-            comb,
-            fn,
-            hc_scale,
-            hc_base,
-            self.rms_norm_eps,
-            self.hc_eps,
-            self.hc_eps,
-            self.hc_post_alpha,
-            self.hc_sinkhorn_iters,
-            norm_weight=norm_weight,
-            norm_eps=norm_eps,
-        )
+            outputs = dict(
+                zip(
+                    (
+                        "residual_out",
+                        "next_post_mix",
+                        "next_comb_mix",
+                        "layer_input",
+                    ),
+                    result,
+                    strict=True,
+                )
+            )
+            write_record(
+                category=f"mhc_post_pre_m{fixed_width}",
+                rank=get_tensor_model_parallel_rank(),
+                index=capture_index,
+                fields={
+                    "kind": f"deepseek_v4_mhc_post_pre_m{fixed_width}",
+                    "layer_prefix": self._cycle_capture_prefix,
+                    "layer_index": self.layer_idx,
+                    "boundary": (
+                        "attn"
+                        if fn is self.hc_attn_fn
+                        else "ffn"
+                        if fn is self.hc_ffn_fn
+                        else "unknown"
+                    ),
+                    "rms_eps": self.rms_norm_eps,
+                    "hc_eps": self.hc_eps,
+                    "hc_post_alpha": self.hc_post_alpha,
+                    "sinkhorn_iters": self.hc_sinkhorn_iters,
+                },
+                tensors={**capture_inputs, **outputs},
+                metadata={
+                    **capture_input_metadata,
+                    **{
+                        name: tensor_metadata(tensor)
+                        for name, tensor in outputs.items()
+                    },
+                },
+            )
+            _XPU_V4_CAPTURE_MHC_INDEX += 1
+        return result
 
     def hc_pre(
         self,
@@ -1714,7 +1726,37 @@ class DeepseekV4Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        global _XPU_V4_CAPTURE_VERIFIER_INPUT_INDEX
+
         DIVERGENCE_RECORDER.begin_forward(input_ids, positions)
+        capture_verifier_inputs = None
+        capture_verifier_metadata = None
+        capture_verifier_width = input_ids.shape[0] if input_ids.ndim == 1 else 0
+        capture_verifier_index = _XPU_V4_CAPTURE_VERIFIER_INPUT_INDEX
+        if (
+            capture_verifier_width in (2, 4, 8)
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                configured_width,
+                tensor_metadata,
+            )
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                enabled as cycle_capture_enabled,
+            )
+
+            if (
+                capture_verifier_width == configured_width()
+                and cycle_capture_enabled(capture_verifier_index, 1)
+            ):
+                capture_verifier_metadata = {
+                    "input_ids": tensor_metadata(input_ids),
+                    "positions": tensor_metadata(positions),
+                }
+                capture_verifier_inputs = {
+                    "input_ids": input_ids.detach().cpu().contiguous(),
+                    "positions": positions.detach().cpu().contiguous(),
+                }
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -1776,6 +1818,41 @@ class DeepseekV4Model(nn.Module):
         DIVERGENCE_RECORDER.record(None, "hc_head", hidden_states=hidden_states)
         hidden_states = self.norm(hidden_states)
         DIVERGENCE_RECORDER.record(None, "final_norm", hidden_states=hidden_states)
+        if (
+            capture_verifier_inputs is not None
+            and capture_verifier_metadata is not None
+        ):
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                tensor_metadata,
+                write_record,
+            )
+
+            write_record(
+                category=f"verifier_forward_m{capture_verifier_width}",
+                rank=get_tensor_model_parallel_rank(),
+                index=capture_verifier_index,
+                fields={
+                    "kind": (
+                        "deepseek_v4_sequential_verifier_"
+                        f"m{capture_verifier_width}"
+                    ),
+                    "positions_strictly_consecutive": bool(
+                        torch.equal(
+                            capture_verifier_inputs["positions"][1:],
+                            capture_verifier_inputs["positions"][:-1] + 1,
+                        )
+                    ),
+                },
+                tensors={
+                    **capture_verifier_inputs,
+                    "final_hidden_states": hidden_states,
+                },
+                metadata={
+                    **capture_verifier_metadata,
+                    "final_hidden_states": tensor_metadata(hidden_states),
+                },
+            )
+            _XPU_V4_CAPTURE_VERIFIER_INPUT_INDEX += 1
         if USE_FORWARD_DEVICE_SYNC:
             torch.xpu.synchronize()
         return hidden_states
@@ -1974,7 +2051,49 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        global _XPU_V4_CAPTURE_VERIFIER_LOGITS_INDEX
+
         logits = self.logits_processor(self.lm_head, hidden_states)
+        capture_width = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+        capture_index = _XPU_V4_CAPTURE_VERIFIER_LOGITS_INDEX
+        if (
+            logits is not None
+            and capture_width in (2, 4, 8)
+            and not torch.compiler.is_compiling()
+        ):
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                configured_width,
+                tensor_metadata,
+                write_record,
+            )
+            from vllm.distributed.xpu_v4_cycle_capture import (
+                enabled as cycle_capture_enabled,
+            )
+
+            if capture_width == configured_width() and cycle_capture_enabled(
+                capture_index, 1
+            ):
+                top1 = logits.argmax(dim=-1)
+                write_record(
+                    category=f"verifier_logits_m{capture_width}",
+                    rank=get_tensor_model_parallel_rank(),
+                    index=capture_index,
+                    fields={
+                        "kind": (
+                            "deepseek_v4_sequential_verifier_logits_"
+                            f"m{capture_width}"
+                        ),
+                    },
+                    tensors={
+                        "logits": logits,
+                        "top1_token_ids": top1,
+                    },
+                    metadata={
+                        "logits": tensor_metadata(logits),
+                        "top1_token_ids": tensor_metadata(top1),
+                    },
+                )
+                _XPU_V4_CAPTURE_VERIFIER_LOGITS_INDEX += 1
         return logits
 
     def forward(

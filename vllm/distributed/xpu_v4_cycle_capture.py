@@ -12,10 +12,17 @@ from typing import Any
 import torch
 
 CAPTURE_DIR = os.environ.get("VLLM_XPU_V4_CAPTURE_CYCLE_DIR", "")
+CAPTURE_WIDTH = int(os.environ.get("VLLM_XPU_V4_CAPTURE_CYCLE_WIDTH", "2"))
+if CAPTURE_WIDTH not in (2, 4, 8):
+    raise ValueError("VLLM_XPU_V4_CAPTURE_CYCLE_WIDTH must be 2, 4, or 8")
 ARM_FILE = os.environ.get(
     "VLLM_XPU_V4_CAPTURE_CYCLE_ARM_FILE",
     "/tmp/deepseek-v4-cycle-capture.arm",
 )
+
+
+def configured_width() -> int:
+    return CAPTURE_WIDTH
 
 
 def enabled(index: int, limit: int) -> bool:
