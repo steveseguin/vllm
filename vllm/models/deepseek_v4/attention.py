@@ -83,6 +83,16 @@ if not 0 <= _XPU_COMPRESSOR_ROW_EXACT_MAX_M <= 8:
 _XPU_COMPRESSOR_M2_BATCHED_EXACT = (
     os.environ.get("VLLM_XPU_V4_COMPRESSOR_M2_BATCHED_EXACT", "0") == "1"
 )
+_XPU_COMPRESSOR_BATCHED_EXACT_MAX_M = int(
+    os.environ.get(
+        "VLLM_XPU_V4_COMPRESSOR_BATCHED_EXACT_MAX_M",
+        "2" if _XPU_COMPRESSOR_M2_BATCHED_EXACT else "0",
+    )
+)
+if _XPU_COMPRESSOR_BATCHED_EXACT_MAX_M not in (0, 2, 4, 8):
+    raise ValueError(
+        "VLLM_XPU_V4_COMPRESSOR_BATCHED_EXACT_MAX_M must be 0, 2, 4, or 8"
+    )
 
 
 def _compressor_mm_fp32(
@@ -95,10 +105,10 @@ def _compressor_mm_fp32(
         and current_platform.is_xpu()
         and 1 < num_rows <= _XPU_COMPRESSOR_ROW_EXACT_MAX_M
     ):
-        if _XPU_COMPRESSOR_M2_BATCHED_EXACT and num_rows == 2:
+        if 1 < num_rows <= _XPU_COMPRESSOR_BATCHED_EXACT_MAX_M:
             # Keep each verifier row in a separate batch item. The XPU gate
-            # matches two M=1 projections while sharing one graph node and the
-            # read-only weight storage across both rows.
+            # matches independent M=1 projections while sharing one graph node
+            # and the read-only weight storage across all rows.
             return torch.bmm(
                 hidden_states[:, None, :],
                 weight.T[None, :, :].expand(num_rows, -1, -1),
