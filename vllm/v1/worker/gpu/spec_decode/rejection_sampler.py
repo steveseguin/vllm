@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    greedy_rejection_from_target_tokens,
     greedy_rejection_sample,
     rejection_sample,
 )
@@ -59,6 +60,9 @@ class RejectionSampler:
         self.use_greedy_fused_rejection = (
             os.environ.get("VLLM_XPU_GREEDY_FUSED_REJECTION", "0") == "1"
         )
+        self.use_greedy_sharded_target_argmax = (
+            os.environ.get("VLLM_XPU_GREEDY_SHARDED_TARGET_ARGMAX", "0") == "1"
+        )
         if rejection_sample_method == "synthetic":
             assert spec_config.synthetic_acceptance_rates is not None
             self.synthetic_conditional_rates = torch.tensor(
@@ -70,6 +74,53 @@ class RejectionSampler:
             )
         elif rejection_sample_method == "block":
             self.use_block_verification = True
+
+    def can_use_sharded_target_argmax(self, input_batch: InputBatch) -> bool:
+        """Fail closed unless raw target argmax is the complete sampling policy."""
+        idx_mapping_np = input_batch.idx_mapping_np
+        sampling_states = self.sampler.sampling_states
+        return bool(
+            self.use_greedy_sharded_target_argmax
+            and self.use_greedy_fused_rejection
+            and self.synthetic_conditional_rates is None
+            and not self.sampler.compute_nans
+            and not np.any(input_batch.is_prefilling_np)
+            and np.all(sampling_states.temperature.np[idx_mapping_np] == 0.0)
+            and np.all(
+                sampling_states.top_k.np[idx_mapping_np]
+                == self.sampler.sampling_states.vocab_size
+            )
+            and np.all(sampling_states.top_p.np[idx_mapping_np] == 1.0)
+            and np.all(sampling_states.min_p.np[idx_mapping_np] == 0.0)
+            and sampling_states.max_num_logprobs(idx_mapping_np) == NO_LOGPROBS
+            and not np.any(self.sampler.penalties_state.use_penalty[idx_mapping_np])
+            and not np.any(self.sampler.logit_bias_state.use_logit_bias[idx_mapping_np])
+            and int(self.sampler.bad_words_state.num_bad_words.np[idx_mapping_np].max())
+            == 0
+            and self.sampler.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
+            == 0
+        )
+
+    def from_sharded_target_tokens(
+        self,
+        target_tokens: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        """Build the normal sampler result from exact global target top-1 IDs."""
+        draft_sampled = input_batch.input_ids[input_batch.logits_indices]
+        sampled, num_sampled, num_rejected = greedy_rejection_from_target_tokens(
+            target_tokens,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            self.num_speculative_steps,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def _get_logprobs_tensors(
         self,

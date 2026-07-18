@@ -2121,6 +2121,10 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
                 _XPU_V4_CAPTURE_VERIFIER_LOGITS_INDEX += 1
         return logits
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Return exact greedy top-1 IDs without gathering full-vocab logits."""
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     def forward(
         self,
         input_ids: torch.Tensor,

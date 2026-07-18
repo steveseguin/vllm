@@ -1361,3 +1361,18 @@ def greedy_rejection_sample(
         num_warps=1,
     )
     return sampled, num_sampled, num_rejected
+
+
+def greedy_rejection_from_target_tokens(
+    target_tokens: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_speculative_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Complete exact greedy verification without materialized global logits."""
+    return torch.ops._xpu_C.greedy_rejection_from_target_tokens(
+        target_tokens,
+        draft_sampled,
+        cu_num_logits,
+        num_speculative_steps,
+    )

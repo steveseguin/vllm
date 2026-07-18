@@ -1112,6 +1112,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if (
+            grammar_output is None
+            and input_batch.num_draft_tokens > 0
+            and self.rejection_sampler is not None
+            and self.speculator is not None
+            and self.speculator.draft_logits is None
+            and hasattr(self.model, "get_top_tokens")
+            and self.rejection_sampler.can_use_sharded_target_argmax(input_batch)
+        ):
+            target_tokens = self.model.get_top_tokens(sample_hidden_states)
+            sampler_output = self.rejection_sampler.from_sharded_target_tokens(
+                target_tokens, input_batch
+            )
+            return (
+                sampler_output,
+                sampler_output.num_sampled,
+                sampler_output.num_rejected,
+            )
+
         logits = self.model.compute_logits(sample_hidden_states)
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
