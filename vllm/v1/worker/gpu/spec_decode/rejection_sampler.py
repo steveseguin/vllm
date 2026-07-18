@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
+import numpy as np
 import torch
 
 from vllm.config import SpeculativeConfig
@@ -16,6 +19,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    greedy_rejection_sample,
     rejection_sample,
 )
 
@@ -52,6 +56,9 @@ class RejectionSampler:
         rejection_sample_method = spec_config.rejection_sample_method
         self.use_block_verification: bool = False
         self.synthetic_conditional_rates: torch.Tensor | None = None
+        self.use_greedy_fused_rejection = (
+            os.environ.get("VLLM_XPU_GREEDY_FUSED_REJECTION", "0") == "1"
+        )
         if rejection_sample_method == "synthetic":
             assert spec_config.synthetic_acceptance_rates is not None
             self.synthetic_conditional_rates = torch.tensor(
@@ -118,22 +125,45 @@ class RejectionSampler:
             draft_sampled,
             input_batch.expanded_local_pos,
         )
-        sampled, num_sampled = rejection_sample(
-            processed_logits,
-            draft_logits,
-            draft_sampled,
-            input_batch.cu_num_logits,
-            pos,
-            input_batch.idx_mapping,
-            input_batch.expanded_idx_mapping,
-            input_batch.expanded_local_pos,
-            self.sampler.sampling_states.temperature.gpu,
-            self.sampler.sampling_states.seeds.gpu,
-            self.num_speculative_steps,
-            self.synthetic_conditional_rates,
-            use_fp64=self.sampler.use_fp64_gumbel,
-            use_block_verification=self.use_block_verification,
+        all_greedy = np.all(
+            self.sampler.sampling_states.temperature.np[input_batch.idx_mapping_np]
+            == 0.0
         )
+        if (
+            self.use_greedy_fused_rejection
+            and all_greedy
+            and draft_logits is None
+            and self.synthetic_conditional_rates is None
+            and not np.any(input_batch.is_prefilling_np)
+        ):
+            sampled, num_sampled, num_rejected = greedy_rejection_sample(
+                processed_logits,
+                draft_sampled,
+                input_batch.cu_num_logits,
+                input_batch.expanded_idx_mapping,
+                input_batch.expanded_local_pos,
+                self.sampler.sampling_states.temperature.gpu,
+                self.num_speculative_steps,
+            )
+            fused_num_rejected = True
+        else:
+            sampled, num_sampled = rejection_sample(
+                processed_logits,
+                draft_logits,
+                draft_sampled,
+                input_batch.cu_num_logits,
+                pos,
+                input_batch.idx_mapping,
+                input_batch.expanded_idx_mapping,
+                input_batch.expanded_local_pos,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                self.num_speculative_steps,
+                self.synthetic_conditional_rates,
+                use_fp64=self.sampler.use_fp64_gumbel,
+                use_block_verification=self.use_block_verification,
+            )
+            fused_num_rejected = False
         logprobs_tensors = self._get_logprobs_tensors(
             input_batch,
             sampled,
@@ -143,13 +173,14 @@ class RejectionSampler:
             else logits,
         )
 
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            num_sampled,
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.sampler.req_states.prefill_len.gpu,
-        )
+        if not fused_num_rejected:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                num_sampled,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.sampler.req_states.prefill_len.gpu,
+            )
 
         return SamplerOutput(
             sampled_token_ids=sampled,

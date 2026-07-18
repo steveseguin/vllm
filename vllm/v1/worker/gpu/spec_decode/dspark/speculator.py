@@ -100,6 +100,9 @@ class DSparkSpeculator(DFlashSpeculator):
         self._replicate_markov = (
             os.environ.get("VLLM_XPU_DSPARK_REPLICATED_MARKOV", "0") == "1"
         )
+        self._fixed_m7_target_inputs = (
+            os.environ.get("VLLM_XPU_DSPARK_FIXED_M7_TARGET_INPUTS", "0") == "1"
+        )
         self._replicated_markov_w1: torch.Tensor | None = None
         self._replicated_markov_w2: torch.Tensor | None = None
         self._markov_partition_size = 0

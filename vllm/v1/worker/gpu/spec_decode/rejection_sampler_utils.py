@@ -654,6 +654,124 @@ def _rejection_kernel(
 
 
 @triton.jit
+def _greedy_rejection_and_bonus_kernel(
+    # [num_reqs, num_speculative_steps + 1]
+    sampled_ptr,
+    sampled_stride,
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_reqs]
+    num_rejected_ptr,
+    # [num_logits, num_blocks]
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    # [num_logits, num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    # [num_reqs, bonus_num_blocks]
+    bonus_local_argmax_ptr,
+    bonus_local_argmax_stride,
+    # [num_reqs, bonus_num_blocks]
+    bonus_local_max_ptr,
+    bonus_local_max_stride,
+    bonus_num_blocks,
+    # [num_logits]
+    draft_sampled_ptr,
+    # [num_reqs + 1]
+    cu_num_logits_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    PADDED_BONUS_NUM_BLOCKS: tl.constexpr,
+):
+    """Verify greedy drafts and select the bonus token in one launch.
+
+    The generic rejection path always launches the probabilistic resample grid
+    and a separate insertion reduction. For temperature-zero one-hot drafts,
+    a rejected target argmax is already known and the all-accepted case only
+    needs the bonus row's target argmax. Reuse the per-vocab-block statistics
+    for both cases and finish the whole prefix transaction here.
+    """
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    accepted_length = tl.zeros((), tl.int64)
+    accepted = True
+    for i in range(num_draft_tokens):
+        logit_idx = start_idx + i
+        draft_sampled = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+        if accepted:
+            target_argmax = _compute_global_target_argmax(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_argmax_ptr,
+                target_local_argmax_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            accepted &= target_argmax == draft_sampled
+            tl.store(
+                sampled_ptr + req_idx * sampled_stride + i,
+                draft_sampled if accepted else target_argmax,
+            )
+            accepted_length += accepted
+
+    if accepted:
+        blocks = tl.arange(0, PADDED_BONUS_NUM_BLOCKS)
+        mask = blocks < bonus_num_blocks
+        bonus_local_max = tl.load(
+            bonus_local_max_ptr + req_idx * bonus_local_max_stride + blocks,
+            mask=mask,
+            other=float("-inf"),
+        )
+        bonus_max_block_idx = tl.argmax(bonus_local_max, axis=0)
+        bonus_argmax = tl.load(
+            bonus_local_argmax_ptr
+            + req_idx * bonus_local_argmax_stride
+            + bonus_max_block_idx
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + accepted_length,
+            bonus_argmax,
+        )
+    num_sampled = accepted_length + 1
+    tl.store(num_sampled_ptr + req_idx, num_sampled)
+    tl.store(num_rejected_ptr + req_idx, end_idx - start_idx - num_sampled)
+
+
+@triton.jit
+def _greedy_bonus_local_argmax_kernel(
+    local_argmax_ptr,
+    local_argmax_stride,
+    local_max_ptr,
+    local_max_stride,
+    target_logits_ptr,
+    target_logits_stride,
+    cu_num_logits_ptr,
+    vocab_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    block_idx = tl.program_id(1)
+    bonus_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64) - 1
+    block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = block < vocab_size
+    logits = tl.load(
+        target_logits_ptr + bonus_idx * target_logits_stride + block,
+        mask=mask,
+        other=float("-inf"),
+    ).to(tl.float32)
+    value, idx = tl.max(logits, axis=0, return_indices=True)
+    tl.store(
+        local_argmax_ptr + req_idx * local_argmax_stride + block_idx,
+        block_idx * BLOCK_SIZE + idx,
+    )
+    tl.store(local_max_ptr + req_idx * local_max_stride + block_idx, value)
+
+
+@triton.jit
 def _resample_kernel(
     # [num_reqs, num_blocks]
     resampled_local_argmax_ptr,
@@ -1123,3 +1241,117 @@ def rejection_sample(
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
     )
     return sampled, num_sampled
+
+
+def greedy_rejection_sample(
+    # [num_logits, V]
+    target_logits: torch.Tensor,
+    # [num_logits]
+    draft_sampled: torch.Tensor,
+    # [num_reqs + 1]
+    cu_num_logits: torch.Tensor,
+    # [num_logits]
+    expanded_idx_mapping: torch.Tensor,
+    # [num_logits]
+    expanded_local_pos: torch.Tensor,
+    # [max_num_reqs]
+    temperature: torch.Tensor,
+    num_speculative_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact temperature-zero verifier without probabilistic resample launches."""
+    num_reqs = cu_num_logits.shape[0] - 1
+    num_logits, vocab_size = target_logits.shape
+    vocab_block_size = 8192
+    vocab_num_blocks = triton.cdiv(vocab_size, vocab_block_size)
+    padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
+
+    target_local_argmax = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.int64
+    )
+    target_local_max = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
+    # The shared statistics kernel requires these outputs even though the
+    # greedy-only consumer does not read them. A follow-up native XPU boundary
+    # can remove that residual sum-exp work after this exact route is gated.
+    target_local_sumexp = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
+    draft_local_max = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
+    draft_local_sumexp = target_logits.new_empty(
+        num_logits, vocab_num_blocks, dtype=torch.float32
+    )
+    _compute_local_logits_stats_kernel[(num_logits, vocab_num_blocks)](
+        target_local_argmax,
+        target_local_argmax.stride(0),
+        target_local_max,
+        target_local_max.stride(0),
+        target_local_sumexp,
+        target_local_sumexp.stride(0),
+        draft_local_max,
+        draft_local_max.stride(0),
+        draft_local_sumexp,
+        draft_local_sumexp.stride(0),
+        target_logits,
+        target_logits.stride(0),
+        None,
+        0,
+        0,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        temperature,
+        vocab_size,
+        num_speculative_steps,
+        BLOCK_SIZE=vocab_block_size,
+        HAS_DRAFT_LOGITS=False,
+    )
+
+    sampled = draft_sampled.new_empty(
+        num_reqs, num_speculative_steps + 1, dtype=torch.int64
+    )
+    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    num_rejected = sampled.new_empty(num_reqs, dtype=torch.int32)
+    bonus_block_size = 1024
+    bonus_num_blocks = triton.cdiv(vocab_size, bonus_block_size)
+    padded_bonus_num_blocks = triton.next_power_of_2(bonus_num_blocks)
+    bonus_local_argmax = target_logits.new_empty(
+        num_reqs, bonus_num_blocks, dtype=torch.int64
+    )
+    bonus_local_max = target_logits.new_empty(
+        num_reqs, bonus_num_blocks, dtype=torch.float32
+    )
+    _greedy_bonus_local_argmax_kernel[(num_reqs, bonus_num_blocks)](
+        bonus_local_argmax,
+        bonus_local_argmax.stride(0),
+        bonus_local_max,
+        bonus_local_max.stride(0),
+        target_logits,
+        target_logits.stride(0),
+        cu_num_logits,
+        vocab_size,
+        BLOCK_SIZE=bonus_block_size,
+    )
+    _greedy_rejection_and_bonus_kernel[(num_reqs,)](
+        sampled,
+        sampled.stride(0),
+        num_sampled,
+        num_rejected,
+        target_local_argmax,
+        target_local_argmax.stride(0),
+        target_local_max,
+        target_local_max.stride(0),
+        bonus_local_argmax,
+        bonus_local_argmax.stride(0),
+        bonus_local_max,
+        bonus_local_max.stride(0),
+        bonus_num_blocks,
+        draft_sampled,
+        cu_num_logits,
+        vocab_num_blocks,
+        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+        PADDED_BONUS_NUM_BLOCKS=padded_bonus_num_blocks,
+        num_warps=1,
+    )
+    return sampled, num_sampled, num_rejected
