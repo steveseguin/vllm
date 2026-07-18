@@ -23,6 +23,7 @@ CUDA graphs (FULL, mirroring DFlash) cover the whole draft step: the parallel
 backbone forward AND the sequential Markov sampling.
 """
 
+import math
 import os
 from typing import Any
 
@@ -143,6 +144,13 @@ class DSparkSpeculator(DFlashSpeculator):
         self._greedy_request_copy_elision = (
             os.environ.get("VLLM_XPU_DSPARK_GREEDY_COPY_ELISION", "0") == "1"
         )
+        self._markov_bias_scale = float(
+            os.environ.get("VLLM_XPU_DSPARK_MARKOV_BIAS_SCALE", "1.0")
+        )
+        if not math.isfinite(self._markov_bias_scale) or self._markov_bias_scale < 0.0:
+            raise ValueError(
+                "VLLM_XPU_DSPARK_MARKOV_BIAS_SCALE must be finite and non-negative"
+            )
         self._replicated_markov_w1: torch.Tensor | None = None
         self._replicated_markov_w2: torch.Tensor | None = None
         self._markov_partition_size = 0
@@ -380,9 +388,7 @@ class DSparkSpeculator(DFlashSpeculator):
                     else self._persistent_local_w1
                 )
                 partition_start = (
-                    0
-                    if self._replicate_markov_w1
-                    else self._persistent_partition_start
+                    0 if self._replicate_markov_w1 else self._persistent_partition_start
                 )
                 partition_size = (
                     self.vocab_size
@@ -416,6 +422,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 torch.add(
                     base_logits[:, i],
                     self._persistent_gathered_bias.view(1, self.vocab_size),
+                    alpha=self._markov_bias_scale,
                     out=self._persistent_logits,
                 )
                 if self._direct_draft_output:
@@ -457,7 +464,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 else:
                     markov_embed = self.model.markov_embed(prev)
                     bias = self.model.markov_bias(markov_embed)
-                logits_i = base_logits[:, i] + bias
+                logits_i = torch.add(
+                    base_logits[:, i], bias, alpha=self._markov_bias_scale
+                )
                 if self.draft_logits is not None:
                     # Probabilistic: sample in target vocab (a reduced draft
                     # vocab is scattered into its target columns; full vocab
