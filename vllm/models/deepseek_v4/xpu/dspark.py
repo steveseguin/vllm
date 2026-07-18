@@ -14,6 +14,7 @@ sliding-window context-KV insert, and the checkpoint ``mtp.*`` weight remap — 
 pure torch / Triton and shared with the nvidia implementation unchanged.
 """
 
+import os
 from collections.abc import Iterable
 
 import regex as re
@@ -30,7 +31,10 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mhc import HCHeadOp
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -98,6 +102,25 @@ class DSparkDeepseekV4Model(nn.Module):
             ]
         )
 
+        # Context insertion needs only each draft layer's 512-wide WKV shard,
+        # while the ordinary decoder projection also produces a discarded
+        # 1024-wide Q-A shard. Pack the three useful WKV matrices into one
+        # replicated projection so context preparation reads no Q-A weights
+        # and submits one GEMM instead of three.
+        self.fused_context_wkv = (
+            os.environ.get("VLLM_XPU_DSPARK_FUSED_CONTEXT_WKV", "0") == "1"
+        )
+        self.context_wkv: MergedColumnParallelLinear | None = None
+        if self.fused_context_wkv:
+            self.context_wkv = MergedColumnParallelLinear(
+                config.hidden_size,
+                [config.head_dim] * self.num_dspark_layers,
+                bias=False,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "context_wkv"),
+                disable_tp=True,
+            )
+
         # Heads: final norm + hc_head, and the Markov head
         # Loaded from the "final" MTP layer weights (mtp.*) in the target checkpoint
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -155,6 +178,11 @@ class DSparkDeepseekV4Model(nn.Module):
         place draft layers in different groups). ``None`` (or a ``None`` entry)
         runs the projection to reserve workspace but writes nothing (profiling).
         """
+        context_kv: tuple[torch.Tensor, ...] | None = None
+        if self.context_wkv is not None:
+            packed_kv, _ = self.context_wkv(main_x)
+            context_kv = packed_kv.split(self.config.head_dim, dim=-1)
+
         for i, layer in enumerate(self.layers):
             slot_mapping = (
                 None if context_slot_mappings is None else context_slot_mappings[i]
@@ -162,8 +190,11 @@ class DSparkDeepseekV4Model(nn.Module):
             attn = layer.attn
             # Optimized DSV4 MLA path: wkv part of the fused wq_a|wkv projection
             # (q_lora part discarded), then RoPE/quant/insert via the fused op.
-            qr_kv, _ = attn.fused_wqa_wkv(main_x)
-            kv = qr_kv[..., attn.q_lora_rank :]
+            if context_kv is None:
+                qr_kv, _ = attn.fused_wqa_wkv(main_x)
+                kv = qr_kv[..., attn.q_lora_rank :]
+            else:
+                kv = context_kv[i]
             kv = attn.kv_norm(kv)
             if slot_mapping is None:
                 continue
@@ -374,6 +405,17 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         head_end = n_local_head * (tp_rank + 1)
 
         for name, loaded_weight in weights:
+            context_match = re.match(r"mtp\.(\d+)\.attn\.wkv\.(.*)", name)
+            if self.model.context_wkv is not None and context_match is not None:
+                context_stage = int(context_match.group(1))
+                context_suffix = context_match.group(2)
+                context_name = f"model.context_wkv.{context_suffix}"
+                context_param = params_dict[context_name]
+                context_param.weight_loader(
+                    context_param, loaded_weight, context_stage
+                )
+                loaded_params.add(context_name)
+
             mapped = self._remap_dspark_name(name)
             if mapped is None:
                 continue
