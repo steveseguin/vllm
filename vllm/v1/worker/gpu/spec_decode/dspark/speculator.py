@@ -27,18 +27,46 @@ import os
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.triton_utils import tl, triton
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+
+
+@triton.jit
+def _dspark_local_markov_embed_out_kernel(
+    token_ids_ptr,
+    local_w1_ptr,
+    output_ptr,
+    partition_start,
+    partition_size,
+    markov_rank: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    token_id = tl.load(token_ids_ptr + req_idx).to(tl.int64)
+    local_id = token_id - partition_start
+    owned = (local_id >= 0) & (local_id < partition_size)
+    local_id = tl.maximum(0, tl.minimum(local_id, partition_size - 1))
+    block = tl.arange(0, BLOCK_SIZE)
+    mask = block < markov_rank
+    values = tl.load(
+        local_w1_ptr + local_id * markov_rank + block,
+        mask=mask & owned,
+        other=0.0,
+    )
+    tl.store(output_ptr + req_idx * markov_rank + block, values, mask=mask)
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -103,9 +131,20 @@ class DSparkSpeculator(DFlashSpeculator):
         self._fixed_m7_target_inputs = (
             os.environ.get("VLLM_XPU_DSPARK_FIXED_M7_TARGET_INPUTS", "0") == "1"
         )
+        self._persistent_markov = (
+            os.environ.get("VLLM_XPU_DSPARK_PERSISTENT_MARKOV", "0") == "1"
+        )
         self._replicated_markov_w1: torch.Tensor | None = None
         self._replicated_markov_w2: torch.Tensor | None = None
         self._markov_partition_size = 0
+        self._persistent_local_w1: torch.Tensor | None = None
+        self._persistent_local_w2: torch.Tensor | None = None
+        self._persistent_embed: torch.Tensor | None = None
+        self._persistent_local_bias: torch.Tensor | None = None
+        self._persistent_gathered_bias: torch.Tensor | None = None
+        self._persistent_logits: torch.Tensor | None = None
+        self._persistent_prev: torch.Tensor | None = None
+        self._persistent_partition_start = 0
 
     def capture(self) -> None:
         if self._piecewise_sample_graph and self._sample_graph_runner is None:
@@ -172,6 +211,46 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        markov_head = model.model.markov_head
+        local_w1 = markov_head.markov_w1.weight
+        local_w2 = markov_head.markov_w2.weight
+        if self._persistent_markov:
+            if (
+                self.max_num_reqs != 1
+                or self.num_speculative_steps != 7
+                or self.draft_logits is not None
+                or getattr(model, "draft_id_to_target_id", None) is not None
+                or model.logits_processor.scale != 1.0
+                or model.logits_processor.soft_cap is not None
+                or local_w1.shape != local_w2.shape
+                or local_w1.shape[1] != 256
+                or local_w1.shape[0] * 4 != self.vocab_size
+            ):
+                raise RuntimeError(
+                    "persistent DSpark Markov requires greedy full-vocab "
+                    "TP4 decoding with max_num_reqs=1, M=7, rank=256, "
+                    "scale=1, and no soft cap"
+                )
+            partition = local_w1.shape[0]
+            rank = local_w1.shape[1]
+            self._persistent_local_w1 = local_w1
+            self._persistent_local_w2 = local_w2
+            self._persistent_embed = torch.empty(
+                (1, rank), dtype=local_w1.dtype, device=self.device
+            )
+            self._persistent_local_bias = torch.empty(
+                (1, partition), dtype=local_w2.dtype, device=self.device
+            )
+            self._persistent_gathered_bias = torch.empty(
+                (4, partition), dtype=local_w2.dtype, device=self.device
+            )
+            self._persistent_logits = torch.empty(
+                (1, self.vocab_size), dtype=local_w2.dtype, device=self.device
+            )
+            self._persistent_prev = torch.empty(
+                (1,), dtype=torch.int64, device=self.device
+            )
+            self._persistent_partition_start = get_tp_group().rank_in_group * partition
         if self._replicate_markov:
             if (
                 self.max_num_reqs != 1
@@ -185,9 +264,6 @@ class DSparkSpeculator(DFlashSpeculator):
                     "replicated DSpark Markov requires greedy full-vocab "
                     "TP decoding with max_num_reqs=1, M=7, scale=1, and no soft cap"
                 )
-            markov_head = model.model.markov_head
-            local_w1 = markov_head.markov_w1.weight
-            local_w2 = markov_head.markov_w2.weight
             if (
                 local_w1.shape != local_w2.shape
                 or local_w1.shape[1] != 256
@@ -266,55 +342,101 @@ class DSparkSpeculator(DFlashSpeculator):
 
         for i in range(n_spec):
             # Sequential stage: Markov bias from the previously sampled token.
-            if self._replicated_markov_w1 is not None:
-                assert self._replicated_markov_w2 is not None
-                markov_embed = F.embedding(prev, self._replicated_markov_w1)
-                # Keep each output GEMV at exactly the original TP partition
-                # width. Besides limiting workspace, this preserves the
-                # production reduction geometry for every vocabulary row.
-                bias = torch.cat(
-                    [
-                        F.linear(
-                            markov_embed,
-                            self._replicated_markov_w2.narrow(
-                                0,
-                                partition * self._markov_partition_size,
-                                self._markov_partition_size,
-                            ),
-                        )
-                        for partition in range(4)
-                    ],
+            if self._persistent_local_w1 is not None:
+                assert self._persistent_local_w2 is not None
+                assert self._persistent_embed is not None
+                assert self._persistent_local_bias is not None
+                assert self._persistent_gathered_bias is not None
+                assert self._persistent_logits is not None
+                assert self._persistent_prev is not None
+                _dspark_local_markov_embed_out_kernel[(num_reqs,)](
+                    prev,
+                    self._persistent_local_w1,
+                    self._persistent_embed,
+                    self._persistent_partition_start,
+                    self._persistent_local_w1.shape[0],
+                    markov_rank=self._persistent_local_w1.shape[1],
+                    BLOCK_SIZE=256,
+                )
+                dist.all_reduce(
+                    self._persistent_embed,
+                    group=get_tp_group().device_group,
+                )
+                torch.mm(
+                    self._persistent_embed,
+                    self._persistent_local_w2.t(),
+                    out=self._persistent_local_bias,
+                )
+                dist.all_gather_into_tensor(
+                    self._persistent_gathered_bias,
+                    self._persistent_local_bias,
+                    group=get_tp_group().device_group,
+                )
+                torch.add(
+                    base_logits[:, i],
+                    self._persistent_gathered_bias.view(1, self.vocab_size),
+                    out=self._persistent_logits,
+                )
+                torch.argmax(
+                    self._persistent_logits,
                     dim=-1,
+                    out=self._persistent_prev,
                 )
+                draft_sampled_i = self._persistent_prev
             else:
-                markov_embed = self.model.markov_embed(prev)
-                bias = self.model.markov_bias(markov_embed)
-            logits_i = base_logits[:, i] + bias
-            if self.draft_logits is not None:
-                # Probabilistic: sample in target vocab (a reduced draft vocab is
-                # scattered into its target columns; full vocab is already there).
-                if self._d2t_scatter_index is not None:
-                    assert self._draft_scatter_buf is not None
-                    buf = self._draft_scatter_buf[:num_reqs]
-                    buf.index_copy_(1, self._d2t_scatter_index, logits_i.to(buf.dtype))
-                    logits_i = buf
-                # sample_pos is the predicted token's position Q; the target
-                # verifies it with the predecessor's Gumbel key (Q-1). Pass Q-1.
-                draft_sampled_i = gumbel_sample(
-                    logits_i,
-                    idx_map[:, i],
-                    self.temperature,
-                    self.seeds,
-                    sample_pos[:, i] - 1,
-                    apply_temperature=True,
-                    output_processed_logits=self.draft_logits,
-                    output_processed_logits_col=self._step_cols[i],
-                    use_fp64=self.use_fp64_gumbel,
-                )
-            else:
-                draft_sampled_i = self.model.map_draft_to_target(
-                    logits_i.argmax(dim=-1)
-                )
+                if self._replicated_markov_w1 is not None:
+                    assert self._replicated_markov_w2 is not None
+                    markov_embed = F.embedding(prev, self._replicated_markov_w1)
+                    # Keep each output GEMV at exactly the original TP
+                    # partition width. Besides limiting workspace, this
+                    # preserves the production reduction geometry for every
+                    # vocabulary row.
+                    bias = torch.cat(
+                        [
+                            F.linear(
+                                markov_embed,
+                                self._replicated_markov_w2.narrow(
+                                    0,
+                                    partition * self._markov_partition_size,
+                                    self._markov_partition_size,
+                                ),
+                            )
+                            for partition in range(4)
+                        ],
+                        dim=-1,
+                    )
+                else:
+                    markov_embed = self.model.markov_embed(prev)
+                    bias = self.model.markov_bias(markov_embed)
+                logits_i = base_logits[:, i] + bias
+                if self.draft_logits is not None:
+                    # Probabilistic: sample in target vocab (a reduced draft
+                    # vocab is scattered into its target columns; full vocab
+                    # is already there).
+                    if self._d2t_scatter_index is not None:
+                        assert self._draft_scatter_buf is not None
+                        buf = self._draft_scatter_buf[:num_reqs]
+                        buf.index_copy_(
+                            1, self._d2t_scatter_index, logits_i.to(buf.dtype)
+                        )
+                        logits_i = buf
+                    # sample_pos is predicted position Q; verification keys
+                    # Gumbel by the predecessor (Q-1).
+                    draft_sampled_i = gumbel_sample(
+                        logits_i,
+                        idx_map[:, i],
+                        self.temperature,
+                        self.seeds,
+                        sample_pos[:, i] - 1,
+                        apply_temperature=True,
+                        output_processed_logits=self.draft_logits,
+                        output_processed_logits_col=self._step_cols[i],
+                        use_fp64=self.use_fp64_gumbel,
+                    )
+                else:
+                    draft_sampled_i = self.model.map_draft_to_target(
+                        logits_i.argmax(dim=-1)
+                    )
             self.draft_tokens[:num_reqs, i] = draft_sampled_i
             prev = draft_sampled_i
 
