@@ -106,6 +106,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_pos.zero_()
         self.sample_idx_mapping.zero_()
         assert self.query_cudagraph_manager is not None
+        if self.query_cudagraph_manager.use_breakable_cg:
+            self.query_cudagraph_manager.init_breakable_cg_runner(self.model)
         self.query_cudagraph_manager.capture(
             self._generate_draft,
             self.input_buffers,
@@ -198,11 +200,21 @@ class DFlashSpeculator(DraftModelSpeculator):
             slot_mapping=slot_mappings,
             batch_descriptor=batch_descriptor,
         ):
-            last_hidden_states = self.model(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
-                positions=self.input_buffers.positions[:num_tokens],
-                inputs_embeds=None,
-            )
+            model_inputs = {
+                "input_ids": self.input_buffers.input_ids[:num_tokens],
+                "positions": self.input_buffers.positions[:num_tokens],
+                "inputs_embeds": None,
+            }
+            if (
+                cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+                and self.query_cudagraph_manager is not None
+                and self.query_cudagraph_manager.use_breakable_cg
+            ):
+                last_hidden_states = self.query_cudagraph_manager.run_pw_graph(
+                    self.model, model_inputs
+                )
+            else:
+                last_hidden_states = self.model(**model_inputs)
         return last_hidden_states
 
     def _generate_draft(

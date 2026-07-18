@@ -31,6 +31,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
@@ -82,6 +83,19 @@ class DSparkSpeculator(DFlashSpeculator):
         # draft state under FULL replay, whereas eager DSpark is deterministic.
         if os.environ.get("VLLM_XPU_DSPARK_DISABLE_DRAFT_GRAPH", "0") == "1":
             cudagraph_mode = CUDAGraphMode.NONE
+        elif os.environ.get("VLLM_XPU_DSPARK_PIECEWISE_DRAFT_GRAPH", "0") == "1":
+            # DFlash defaults to FULL_DECODE_ONLY because CUDA/ROCm can capture
+            # the complete parallel draft.  XPU target execution instead uses
+            # the breakable PIECEWISE runner; give DSpark the same treatment so
+            # attention/collective boundaries are not baked into one unsafe
+            # Level Zero graph.
+            self.query_cudagraph_manager = DFlashCudaGraphManager(
+                self.vllm_config,
+                self.device,
+                CUDAGraphMode.PIECEWISE,
+                decode_query_len=self.num_query_per_req,
+            )
+            return
         super().init_cudagraph_manager(cudagraph_mode)
 
     def load_draft_model(
