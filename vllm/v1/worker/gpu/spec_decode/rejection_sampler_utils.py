@@ -1272,8 +1272,7 @@ def greedy_rejection_sample(
         num_logits, vocab_num_blocks, dtype=torch.float32
     )
     # The shared statistics kernel requires these outputs even though the
-    # greedy-only consumer does not read them. A follow-up native XPU boundary
-    # can remove that residual sum-exp work after this exact route is gated.
+    # greedy-only consumer does not read them.
     target_local_sumexp = target_logits.new_empty(
         num_logits, vocab_num_blocks, dtype=torch.float32
     )
@@ -1303,7 +1302,7 @@ def greedy_rejection_sample(
         expanded_local_pos,
         temperature,
         vocab_size,
-        num_speculative_steps,
+        num_speculative_steps + 1 if num_reqs == 1 else num_speculative_steps,
         BLOCK_SIZE=vocab_block_size,
         HAS_DRAFT_LOGITS=False,
     )
@@ -1313,26 +1312,33 @@ def greedy_rejection_sample(
     )
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
     num_rejected = sampled.new_empty(num_reqs, dtype=torch.int32)
-    bonus_block_size = 1024
-    bonus_num_blocks = triton.cdiv(vocab_size, bonus_block_size)
+    if num_reqs == 1:
+        # The fixed concurrency-one DSpark path already computed the bonus row
+        # with the draft rows. Reinterpret its final block statistics directly.
+        bonus_local_argmax = target_local_argmax[-1:]
+        bonus_local_max = target_local_max[-1:]
+        bonus_num_blocks = vocab_num_blocks
+    else:
+        bonus_block_size = 1024
+        bonus_num_blocks = triton.cdiv(vocab_size, bonus_block_size)
+        bonus_local_argmax = target_logits.new_empty(
+            num_reqs, bonus_num_blocks, dtype=torch.int64
+        )
+        bonus_local_max = target_logits.new_empty(
+            num_reqs, bonus_num_blocks, dtype=torch.float32
+        )
+        _greedy_bonus_local_argmax_kernel[(num_reqs, bonus_num_blocks)](
+            bonus_local_argmax,
+            bonus_local_argmax.stride(0),
+            bonus_local_max,
+            bonus_local_max.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            cu_num_logits,
+            vocab_size,
+            BLOCK_SIZE=bonus_block_size,
+        )
     padded_bonus_num_blocks = triton.next_power_of_2(bonus_num_blocks)
-    bonus_local_argmax = target_logits.new_empty(
-        num_reqs, bonus_num_blocks, dtype=torch.int64
-    )
-    bonus_local_max = target_logits.new_empty(
-        num_reqs, bonus_num_blocks, dtype=torch.float32
-    )
-    _greedy_bonus_local_argmax_kernel[(num_reqs, bonus_num_blocks)](
-        bonus_local_argmax,
-        bonus_local_argmax.stride(0),
-        bonus_local_max,
-        bonus_local_max.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        cu_num_logits,
-        vocab_size,
-        BLOCK_SIZE=bonus_block_size,
-    )
     _greedy_rejection_and_bonus_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
