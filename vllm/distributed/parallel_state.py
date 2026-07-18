@@ -162,6 +162,46 @@ def all_reduce_inplace_fake(tensor: torch.Tensor, group_name: str) -> None:
     return None
 
 
+def segmented_m2_all_reduce(
+    tensor: torch.Tensor,
+    group_name: str,
+) -> torch.Tensor:
+    """Out-of-place TP4 sum using qualified M=2 chunks and an M=1 tail."""
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    if (
+        group.world_size != 4
+        or tensor.device.type != "xpu"
+        or tensor.dtype != torch.bfloat16
+        or tensor.ndim != 2
+        or not 3 <= tensor.shape[0] <= 8
+        or tensor.shape[1] != 4096
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(
+            "segmented_m2_all_reduce requires TP4 contiguous XPU BF16 [M,4096] "
+            "with 3 <= M <= 8"
+        )
+
+    output = tensor.clone()
+    paired_rows = tensor.shape[0] - tensor.shape[0] % 2
+    for start in range(0, paired_rows, 2):
+        group._all_reduce_inplace(output[start : start + 2])
+    if paired_rows != tensor.shape[0]:
+        group._all_reduce_inplace(output[paired_rows:])
+    return output
+
+
+def segmented_m2_all_reduce_fake(
+    tensor: torch.Tensor,
+    group_name: str,
+) -> torch.Tensor:
+    del group_name
+    return torch.empty_like(tensor)
+
+
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
@@ -361,6 +401,12 @@ direct_register_custom_op(
     op_func=all_reduce_inplace,
     fake_impl=all_reduce_inplace_fake,
     mutates_args=["tensor"],
+)
+
+direct_register_custom_op(
+    op_name="segmented_m2_all_reduce",
+    op_func=segmented_m2_all_reduce,
+    fake_impl=segmented_m2_all_reduce_fake,
 )
 
 direct_register_custom_op(
@@ -715,11 +761,10 @@ class GroupCoordinator:
                 and input_.device.type == "xpu"
                 and input_.dtype == torch.bfloat16
                 and input_.ndim == 2
-                and input_.shape[0] in (4, 8)
+                and 3 <= input_.shape[0] <= 8
                 and input_.shape[0] <= _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M
                 and input_.shape[1] == 4096
                 and input_.is_contiguous()
-                and not torch.compiler.is_compiling()
             )
             capture_width = (
                 input_.shape[0]
@@ -757,11 +802,9 @@ class GroupCoordinator:
                 torch.ops.vllm.all_reduce_inplace(input_, group_name=self.unique_name)
                 output = input_
             if use_v4_segmented_m2:
-                for start in range(0, input_.shape[0], 2):
-                    torch.ops.vllm.all_reduce_inplace(
-                        input_[start : start + 2], group_name=self.unique_name
-                    )
-                output = input_
+                output = torch.ops.vllm.segmented_m2_all_reduce(
+                    input_, group_name=self.unique_name
+                )
             if not (
                 use_v4_inplace_m1 or use_v4_inplace_m2 or use_v4_segmented_m2
             ):

@@ -1008,6 +1008,25 @@ class DeepseekV4DecoderLayer(nn.Module):
                     f"Single-kernel M={width} MHC post/pre requires the custom "
                     f"mhc_post_pre_m{width}_out XPU operator"
                 )
+        if USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M >= 4:
+            segmented_max_m = int(
+                os.environ.get("VLLM_XPU_V4_SEGMENTED_ALLREDUCE_MAX_M", "0")
+            )
+            if (
+                get_tensor_model_parallel_world_size() != 4
+                or config.hidden_size != 4096
+                or config.hc_mult != 4
+                or segmented_max_m < USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M
+                or os.environ.get("VLLM_XPU_V4_INPLACE_ALLREDUCE_M2", "0") != "1"
+                or os.environ.get("VLLM_XPU_NATIVE_MHC", "0") != "1"
+                or os.environ.get("VLLM_XPU_V4_MHC_NORM_FUSION", "0") == "1"
+                or USE_TP4_RING_MHC_POST
+            ):
+                raise RuntimeError(
+                    "Fixed M=4/M=8 MHC requires TP4 H4096/HC4, native MHC, "
+                    "qualified segmented collectives through the same width, "
+                    "and no MHC norm or TP4 ring fusion"
+                )
         if USE_MHC_POST_PRE_M1_RMS and not hasattr(
             torch.ops._xpu_C, "mhc_post_pre_m1_rms_out"
         ):
