@@ -28,6 +28,7 @@ from typing import Any
 
 import torch
 
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -85,6 +86,14 @@ class DSparkSpeculator(DFlashSpeculator):
         self._piecewise_sample_graph = (
             os.environ.get("VLLM_XPU_DSPARK_PIECEWISE_SAMPLE_GRAPH", "0") == "1"
         )
+        self._sample_graph_runner: BreakableCUDAGraphWrapper | None = None
+
+    def capture(self) -> None:
+        if self._piecewise_sample_graph and self._sample_graph_runner is None:
+            self._sample_graph_runner = BreakableCUDAGraphWrapper(
+                self._run_sample_graph, self.vllm_config
+            )
+        super().capture()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Keep target PIECEWISE graphs enabled while allowing the DSpark draft
@@ -164,19 +173,8 @@ class DSparkSpeculator(DFlashSpeculator):
             )
         return model
 
-    def _piecewise_graph_runnable(self) -> torch.nn.Module | Any:
-        if self._piecewise_sample_graph:
-            return self._run_backbone_and_sample
-        return self.model
-
-    def _run_backbone_and_sample(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Fixed-M7 backbone plus sampler for private breakable replay."""
-        head_hidden = self.model(input_ids, positions, inputs_embeds)
+    def _run_sample_graph(self, head_hidden: torch.Tensor) -> torch.Tensor:
+        """Fixed-M7 sampler with caller-owned input/output buffers."""
         # The exact-query graph is restricted to one active request. Fail
         # closed if this experimental boundary is used with another geometry.
         if self.max_num_reqs != 1 or self.num_query_per_req != 7:
@@ -256,9 +254,12 @@ class DSparkSpeculator(DFlashSpeculator):
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,
             )
-        if not (
+        if (
             self._piecewise_sample_graph
             and cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
         ):
+            assert self._sample_graph_runner is not None
+            self._sample_graph_runner(head_hidden)
+        else:
             with record_function_or_nullcontext("dspark: markov_sample"):
                 self._sample_sequential(num_reqs, head_hidden)
