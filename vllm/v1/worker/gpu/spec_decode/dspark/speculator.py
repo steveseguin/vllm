@@ -95,6 +95,23 @@ class DSparkSpeculator(DFlashSpeculator):
                 CUDAGraphMode.PIECEWISE,
                 decode_query_len=self.num_query_per_req,
             )
+            # This private manager only ever sees one active request and a
+            # fixed DSpark query width.  Generic PIECEWISE initialization also
+            # schedules smaller 1/2/4-token warmups; those are unreachable at
+            # runtime and can accidentally enter K160-only M=2 fast paths while
+            # warming the 256-expert draft.  Capture only the smallest graph
+            # that can serve the fixed query width (M=8 for DSpark-7).
+            descs = self.query_cudagraph_manager._capture_descs.get(
+                CUDAGraphMode.PIECEWISE, []
+            )
+            eligible = [
+                desc for desc in descs if desc.num_tokens >= self.num_query_per_req
+            ]
+            if eligible:
+                selected = min(eligible, key=lambda desc: desc.num_tokens)
+                self.query_cudagraph_manager._capture_descs[
+                    CUDAGraphMode.PIECEWISE
+                ] = [selected]
             return
         super().init_cudagraph_manager(cudagraph_mode)
 
