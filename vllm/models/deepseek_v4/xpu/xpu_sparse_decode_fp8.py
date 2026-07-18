@@ -28,11 +28,10 @@ USE_SPLIT_FP8_ATTENTION = os.getenv("VLLM_XPU_V4_SPLIT_FP8_ATTN", "0") == "1"
 DIRECT_FP8_BLOCK_H = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_BLOCK_H", "16"))
 DIRECT_FP8_NUM_WARPS = int(os.getenv("VLLM_XPU_V4_DIRECT_FP8_NUM_WARPS", "8"))
 SPLIT_FP8_BLOCK_H = int(os.getenv("VLLM_XPU_V4_SPLIT_FP8_BLOCK_H", "16"))
-SPLIT_FP8_QK_NUM_WARPS = int(
-    os.getenv("VLLM_XPU_V4_SPLIT_FP8_QK_NUM_WARPS", "8")
-)
-SPLIT_FP8_PV_NUM_WARPS = int(
-    os.getenv("VLLM_XPU_V4_SPLIT_FP8_PV_NUM_WARPS", "4")
+SPLIT_FP8_QK_NUM_WARPS = int(os.getenv("VLLM_XPU_V4_SPLIT_FP8_QK_NUM_WARPS", "8"))
+SPLIT_FP8_PV_NUM_WARPS = int(os.getenv("VLLM_XPU_V4_SPLIT_FP8_PV_NUM_WARPS", "4"))
+USE_SPLIT_FP8_MWIDTH_GEOMETRY = (
+    os.getenv("VLLM_XPU_V4_SPLIT_FP8_MWIDTH_GEOMETRY", "0") == "1"
 )
 
 
@@ -664,12 +663,21 @@ def split_fp8_sparse_attention(
         (q.shape[0], q.shape[1], total_width), dtype=torch.float32, device=q.device
     )
     lse = torch.empty((q.shape[0], q.shape[1]), dtype=torch.float32, device=q.device)
-    block_h = SPLIT_FP8_BLOCK_H if block_h is None else block_h
+    use_mwidth_geometry = USE_SPLIT_FP8_MWIDTH_GEOMETRY and q.shape[0] >= 4
+    block_h = (
+        (4 if use_mwidth_geometry else SPLIT_FP8_BLOCK_H)
+        if block_h is None
+        else block_h
+    )
     qk_num_warps = (
-        SPLIT_FP8_QK_NUM_WARPS if qk_num_warps is None else qk_num_warps
+        (8 if use_mwidth_geometry else SPLIT_FP8_QK_NUM_WARPS)
+        if qk_num_warps is None
+        else qk_num_warps
     )
     pv_num_warps = (
-        SPLIT_FP8_PV_NUM_WARPS if pv_num_warps is None else pv_num_warps
+        (4 if use_mwidth_geometry else SPLIT_FP8_PV_NUM_WARPS)
+        if pv_num_warps is None
+        else pv_num_warps
     )
     assert block_h in (4, 8, 16)
     assert qk_num_warps in (4, 8, 16)
