@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
@@ -26,7 +27,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
-from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
@@ -333,12 +333,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                 hidden_states[:num_target_tokens]
             )
 
-            self._copy_request_inputs(
-                num_reqs,
-                input_batch.idx_mapping,
-                temperature,
-                seeds,
-            )
+            if not (
+                getattr(self, "_greedy_request_copy_elision", False)
+                and self.draft_logits is None
+            ):
+                self._copy_request_inputs(
+                    num_reqs,
+                    input_batch.idx_mapping,
+                    temperature,
+                    seeds,
+                )
 
         if dummy_run and skip_attn_for_dummy_run:
             # Memory profiling path: block_tables / kv_cache_config are not initialized.

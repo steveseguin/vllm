@@ -137,6 +137,12 @@ class DSparkSpeculator(DFlashSpeculator):
         self._replicate_markov_w1 = (
             os.environ.get("VLLM_XPU_DSPARK_REPLICATED_MARKOV_W1", "0") == "1"
         )
+        self._direct_draft_output = (
+            os.environ.get("VLLM_XPU_DSPARK_DIRECT_DRAFT_OUTPUT", "0") == "1"
+        )
+        self._greedy_request_copy_elision = (
+            os.environ.get("VLLM_XPU_DSPARK_GREEDY_COPY_ELISION", "0") == "1"
+        )
         self._replicated_markov_w1: torch.Tensor | None = None
         self._replicated_markov_w2: torch.Tensor | None = None
         self._markov_partition_size = 0
@@ -412,12 +418,20 @@ class DSparkSpeculator(DFlashSpeculator):
                     self._persistent_gathered_bias.view(1, self.vocab_size),
                     out=self._persistent_logits,
                 )
-                torch.argmax(
-                    self._persistent_logits,
-                    dim=-1,
-                    out=self._persistent_prev,
-                )
-                draft_sampled_i = self._persistent_prev
+                if self._direct_draft_output:
+                    draft_sampled_i = self.draft_tokens[:num_reqs, i]
+                    torch.argmax(
+                        self._persistent_logits,
+                        dim=-1,
+                        out=draft_sampled_i,
+                    )
+                else:
+                    torch.argmax(
+                        self._persistent_logits,
+                        dim=-1,
+                        out=self._persistent_prev,
+                    )
+                    draft_sampled_i = self._persistent_prev
             else:
                 if self._replicated_markov_w1 is not None:
                     assert self._replicated_markov_w2 is not None
@@ -472,7 +486,10 @@ class DSparkSpeculator(DFlashSpeculator):
                     draft_sampled_i = self.model.map_draft_to_target(
                         logits_i.argmax(dim=-1)
                     )
-            self.draft_tokens[:num_reqs, i] = draft_sampled_i
+            if not (
+                self._persistent_local_w1 is not None and self._direct_draft_output
+            ):
+                self.draft_tokens[:num_reqs, i] = draft_sampled_i
             prev = draft_sampled_i
 
     def _generate_draft(
