@@ -108,7 +108,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_idx_mapping.zero_()
         assert self.query_cudagraph_manager is not None
         if self.query_cudagraph_manager.use_breakable_cg:
-            self.query_cudagraph_manager.init_breakable_cg_runner(self.model)
+            self.query_cudagraph_manager.init_breakable_cg_runner(
+                self._piecewise_graph_runnable()
+            )
         self.query_cudagraph_manager.capture(
             self._generate_draft,
             self.input_buffers,
@@ -119,6 +121,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             causal=self._group_causal,
             progress_bar_desc=f"Capturing {self._speculator_name.lower()} CUDA graphs",
         )
+
+    def _piecewise_graph_runnable(self) -> nn.Module | Any:
+        """Return the callable captured by the private PIECEWISE graph.
+
+        Ordinary DFlash captures only the draft model. Subclasses with fixed,
+        persistent sampling buffers may extend this boundary while preserving
+        the same model-call signature.
+        """
+        return self.model
 
     def load_draft_model(
         self,
@@ -212,7 +223,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 and self.query_cudagraph_manager.use_breakable_cg
             ):
                 last_hidden_states = self.query_cudagraph_manager.run_pw_graph(
-                    self.model, model_inputs
+                    self._piecewise_graph_runnable(), model_inputs
                 )
             else:
                 last_hidden_states = self.model(**model_inputs)

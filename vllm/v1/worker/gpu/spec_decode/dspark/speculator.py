@@ -78,6 +78,14 @@ class DSparkSpeculator(DFlashSpeculator):
         self._d2t_scatter_index: torch.Tensor | None = None
         self._draft_scatter_buf: torch.Tensor | None = None
 
+        # The private XPU PIECEWISE graph can safely include the fixed-width
+        # sequential sampler as a trailing segment. Unlike monolithic FULL
+        # replay, the breakable graph keeps attention/collectives as explicit
+        # eager boundaries while graphing the launch-heavy pure tensor work.
+        self._piecewise_sample_graph = (
+            os.environ.get("VLLM_XPU_DSPARK_PIECEWISE_SAMPLE_GRAPH", "0") == "1"
+        )
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Keep target PIECEWISE graphs enabled while allowing the DSpark draft
         # graph to be isolated.  This is intentionally XPU/diagnostic opt-in:
@@ -156,6 +164,28 @@ class DSparkSpeculator(DFlashSpeculator):
             )
         return model
 
+    def _piecewise_graph_runnable(self) -> torch.nn.Module | Any:
+        if self._piecewise_sample_graph:
+            return self._run_backbone_and_sample
+        return self.model
+
+    def _run_backbone_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fixed-M7 backbone plus sampler for private breakable replay."""
+        head_hidden = self.model(input_ids, positions, inputs_embeds)
+        # The exact-query graph is restricted to one active request. Fail
+        # closed if this experimental boundary is used with another geometry.
+        if self.max_num_reqs != 1 or self.num_query_per_req != 7:
+            raise RuntimeError(
+                "DSpark PIECEWISE sample graph requires max_num_reqs=1 and M=7"
+            )
+        self._sample_sequential(1, head_hidden)
+        return head_hidden
+
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         # Sequential Markov sampling over the backbone's output hidden states.
         n_spec = self.num_speculative_steps
@@ -226,5 +256,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 num_tokens_across_dp,
                 cudagraph_runtime_mode,
             )
-        with record_function_or_nullcontext("dspark: markov_sample"):
-            self._sample_sequential(num_reqs, head_hidden)
+        if not (
+            self._piecewise_sample_graph
+            and cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        ):
+            with record_function_or_nullcontext("dspark: markov_sample"):
+                self._sample_sequential(num_reqs, head_hidden)
