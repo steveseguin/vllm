@@ -259,7 +259,8 @@ class DSparkSpeculator(DFlashSpeculator):
             and cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
         ):
             assert self._sample_graph_runner is not None
-            self._sample_graph_runner(head_hidden)
+            with record_function_or_nullcontext("dspark: markov_sample_graph"):
+                self._sample_graph_runner(head_hidden)
         else:
             with record_function_or_nullcontext("dspark: markov_sample"):
                 self._sample_sequential(num_reqs, head_hidden)
