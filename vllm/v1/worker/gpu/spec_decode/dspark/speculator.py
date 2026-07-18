@@ -30,6 +30,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -101,17 +102,32 @@ class DSparkSpeculator(DFlashSpeculator):
             # runtime and can accidentally enter K160-only M=2 fast paths while
             # warming the 256-expert draft.  Capture only the smallest graph
             # that can serve the fixed query width (M=8 for DSpark-7).
-            descs = self.query_cudagraph_manager._capture_descs.get(
-                CUDAGraphMode.PIECEWISE, []
-            )
-            eligible = [
-                desc for desc in descs if desc.num_tokens >= self.num_query_per_req
-            ]
-            if eligible:
-                selected = min(eligible, key=lambda desc: desc.num_tokens)
+            if os.environ.get("VLLM_XPU_DSPARK_EXACT_QUERY_CAPTURE", "0") == "1":
+                selected = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.PIECEWISE,
+                    num_tokens=self.num_query_per_req,
+                    num_reqs=None,
+                )
                 self.query_cudagraph_manager._capture_descs[
                     CUDAGraphMode.PIECEWISE
                 ] = [selected]
+                self.query_cudagraph_manager._candidates[
+                    (self.num_query_per_req, 0)
+                ] = [selected]
+            else:
+                descs = self.query_cudagraph_manager._capture_descs.get(
+                    CUDAGraphMode.PIECEWISE, []
+                )
+                eligible = [
+                    desc
+                    for desc in descs
+                    if desc.num_tokens >= self.num_query_per_req
+                ]
+                if eligible:
+                    selected = min(eligible, key=lambda desc: desc.num_tokens)
+                    self.query_cudagraph_manager._capture_descs[
+                        CUDAGraphMode.PIECEWISE
+                    ] = [selected]
             return
         super().init_cudagraph_manager(cudagraph_mode)
 
