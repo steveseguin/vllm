@@ -23,6 +23,14 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     causal = False
     draft_vllm_config = replace(
         vllm_config,
+        # DeepSeek V4 DSpark may have a different expert count from a
+        # compressed target (for example, the 256-expert DSpark draft paired
+        # with the 160-expert K160 target).  Model construction reads
+        # ``get_current_vllm_config().model_config`` inside the decoder/MoE
+        # layers, so passing only ``model_config=`` to ``get_model`` is not
+        # sufficient: the draft would otherwise inherit the target's expert
+        # map and fail while loading expert 160.
+        model_config=draft_model_config,
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=not causal,
