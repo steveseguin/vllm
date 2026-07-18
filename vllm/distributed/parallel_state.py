@@ -126,6 +126,11 @@ _USE_XPU_V4_INPLACE_ALLREDUCE = os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE", "0") 
 _USE_XPU_V4_INPLACE_ALLREDUCE_M2 = (
     os.getenv("VLLM_XPU_V4_INPLACE_ALLREDUCE_M2", "0") == "1"
 )
+_XPU_V4_SEGMENTED_ALLREDUCE_MAX_M = int(
+    os.getenv("VLLM_XPU_V4_SEGMENTED_ALLREDUCE_MAX_M", "0")
+)
+if _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M not in (0, 4, 8):
+    raise ValueError("VLLM_XPU_V4_SEGMENTED_ALLREDUCE_MAX_M must be 0, 4, or 8")
 
 
 def _register_group(group: "GroupCoordinator") -> None:
@@ -701,8 +706,28 @@ class GroupCoordinator:
                 and input_.is_contiguous()
                 and not torch.compiler.is_compiling()
             )
+            use_v4_segmented_m2 = (
+                _USE_XPU_V4_INPLACE_ALLREDUCE_M2
+                and _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M >= 4
+                and self.unique_name.startswith("tp:")
+                and self.world_size == 4
+                and input_.device.type == "xpu"
+                and input_.dtype == torch.bfloat16
+                and input_.ndim == 2
+                and input_.shape[0] in (4, 8)
+                and input_.shape[0] <= _XPU_V4_SEGMENTED_ALLREDUCE_MAX_M
+                and input_.shape[1] == 4096
+                and input_.is_contiguous()
+                and not torch.compiler.is_compiling()
+            )
             if use_v4_inplace_m1 or use_v4_inplace_m2:
                 torch.ops.vllm.all_reduce_inplace(input_, group_name=self.unique_name)
+                return input_
+            if use_v4_segmented_m2:
+                for start in range(0, input_.shape[0], 2):
+                    torch.ops.vllm.all_reduce_inplace(
+                        input_[start : start + 2], group_name=self.unique_name
+                    )
                 return input_
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:

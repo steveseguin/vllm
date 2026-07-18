@@ -79,6 +79,16 @@ USE_MHC_POST_PRE_M1_SINGLE_KERNEL = (
 USE_MHC_POST_PRE_M2_SINGLE_KERNEL = (
     os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M2_SINGLE_KERNEL", "0") == "1"
 )
+USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M = int(
+    os.environ.get(
+        "VLLM_XPU_V4_MHC_POST_PRE_FIXED_WIDTH_MAX_M",
+        "2" if USE_MHC_POST_PRE_M2_SINGLE_KERNEL else "0",
+    )
+)
+if USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M not in (0, 2, 4, 8):
+    raise ValueError(
+        "VLLM_XPU_V4_MHC_POST_PRE_FIXED_WIDTH_MAX_M must be 0, 2, 4, or 8"
+    )
 USE_MHC_POST_PRE_M1_RMS = os.environ.get("VLLM_XPU_V4_MHC_POST_PRE_M1_RMS", "0") == "1"
 USE_TP4_RING_MHC_POST = (
     os.environ.get("VLLM_XPU_V4_TP4_RING_MHC_POST", "0") == "1"
@@ -976,7 +986,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             tuple[tuple[int, ...], torch.dtype, torch.device],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
-        self._mhc_post_pre_m1_buffers: dict[
+        self._mhc_post_pre_fixed_buffers: dict[
             tuple[tuple[int, ...], torch.dtype, torch.device],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
@@ -987,13 +997,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "Single-kernel M=1 MHC post/pre requires the custom "
                 "mhc_post_pre_m1_out XPU operator"
             )
-        if USE_MHC_POST_PRE_M2_SINGLE_KERNEL and not hasattr(
-            torch.ops._xpu_C, "mhc_post_pre_m2_out"
-        ):
-            raise RuntimeError(
-                "Single-kernel M=2 MHC post/pre requires the custom "
-                "mhc_post_pre_m2_out XPU operator"
-            )
+        for width in (2, 4, 8):
+            if USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M >= width and not hasattr(
+                torch.ops._xpu_C, f"mhc_post_pre_m{width}_out"
+            ):
+                raise RuntimeError(
+                    f"Single-kernel M={width} MHC post/pre requires the custom "
+                    f"mhc_post_pre_m{width}_out XPU operator"
+                )
         if USE_MHC_POST_PRE_M1_RMS and not hasattr(
             torch.ops._xpu_C, "mhc_post_pre_m1_rms_out"
         ):
@@ -1231,11 +1242,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         use_m1_rms = USE_MHC_POST_PRE_M1_RMS and norm_weight is not None
-        use_m2_single = (
-            USE_MHC_POST_PRE_M2_SINGLE_KERNEL
+        fixed_width = x.shape[0] if x.ndim == 2 else 0
+        use_fixed_width = (
+            fixed_width in (2, 4, 8)
+            and fixed_width <= USE_MHC_POST_PRE_FIXED_WIDTH_MAX_M
             and norm_weight is None
-            and x.shape == (2, self.hidden_size)
-            and residual.shape == (2, self.hc_mult, self.hidden_size)
+            and x.shape == (fixed_width, self.hidden_size)
+            and residual.shape == (fixed_width, self.hc_mult, self.hidden_size)
         )
         if (
             (
@@ -1245,7 +1258,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     and x.shape == (1, self.hidden_size)
                     and residual.shape == (1, self.hc_mult, self.hidden_size)
                 )
-                or use_m2_single
+                or use_fixed_width
             )
             and x.dtype == torch.bfloat16
             and residual.dtype == torch.bfloat16
@@ -1261,7 +1274,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             and hc_base.is_contiguous()
         ):
             key = (tuple(residual.shape), residual.dtype, residual.device)
-            buffers = self._mhc_post_pre_m1_buffers.get(key)
+            buffers = self._mhc_post_pre_fixed_buffers.get(key)
             if buffers is None:
                 buffers = (
                     torch.empty_like(residual),
@@ -1269,7 +1282,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     torch.empty_like(comb),
                     torch.empty_like(x),
                 )
-                self._mhc_post_pre_m1_buffers[key] = buffers
+                self._mhc_post_pre_fixed_buffers[key] = buffers
             residual_cur, post_cur, comb_cur, layer_input = buffers
             if use_m1_rms:
                 torch.ops._xpu_C.mhc_post_pre_m1_rms_out(
@@ -1292,8 +1305,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                     self.hc_post_alpha,
                     self.hc_sinkhorn_iters,
                 )
-            elif use_m2_single:
-                torch.ops._xpu_C.mhc_post_pre_m2_out(
+            elif use_fixed_width:
+                fixed_op = getattr(
+                    torch.ops._xpu_C, f"mhc_post_pre_m{fixed_width}_out"
+                )
+                fixed_op(
                     x,
                     residual,
                     post,
