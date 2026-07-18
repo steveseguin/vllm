@@ -409,6 +409,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
             if self.model.context_wkv is not None and context_match is not None:
                 context_stage = int(context_match.group(1))
                 context_suffix = context_match.group(2)
+                if context_suffix == "scale":
+                    context_suffix = "weight_scale_inv"
                 context_name = f"model.context_wkv.{context_suffix}"
                 context_param = params_dict[context_name]
                 context_param.weight_loader(
