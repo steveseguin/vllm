@@ -27,16 +27,18 @@ import os
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
-from vllm.v1.utils import record_function_or_nullcontext
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -88,6 +90,20 @@ class DSparkSpeculator(DFlashSpeculator):
         )
         self._sample_graph_runner: BreakableCUDAGraphWrapper | None = None
 
+        # The ordinary TP4 Markov head performs an embedding all-reduce and a
+        # full-vocabulary logits all-gather at every sequential draft position.
+        # The two BF16 matrices are only 129280x256 each, so an experimental
+        # fixed-geometry path replicates them once at model load and preserves
+        # the original per-shard GEMV geometry locally. This removes fourteen
+        # decode-time collectives at the cost of about 99 MiB/rank beyond the
+        # already-loaded local shards.
+        self._replicate_markov = (
+            os.environ.get("VLLM_XPU_DSPARK_REPLICATED_MARKOV", "0") == "1"
+        )
+        self._replicated_markov_w1: torch.Tensor | None = None
+        self._replicated_markov_w2: torch.Tensor | None = None
+        self._markov_partition_size = 0
+
     def capture(self) -> None:
         if self._piecewise_sample_graph and self._sample_graph_runner is None:
             self._sample_graph_runner = BreakableCUDAGraphWrapper(
@@ -126,9 +142,9 @@ class DSparkSpeculator(DFlashSpeculator):
                     num_tokens=self.num_query_per_req,
                     num_reqs=None,
                 )
-                self.query_cudagraph_manager._capture_descs[
-                    CUDAGraphMode.PIECEWISE
-                ] = [selected]
+                self.query_cudagraph_manager._capture_descs[CUDAGraphMode.PIECEWISE] = [
+                    selected
+                ]
                 self.query_cudagraph_manager._candidates[
                     (self.num_query_per_req, 0)
                 ] = [selected]
@@ -137,9 +153,7 @@ class DSparkSpeculator(DFlashSpeculator):
                     CUDAGraphMode.PIECEWISE, []
                 )
                 eligible = [
-                    desc
-                    for desc in descs
-                    if desc.num_tokens >= self.num_query_per_req
+                    desc for desc in descs if desc.num_tokens >= self.num_query_per_req
                 ]
                 if eligible:
                     selected = min(eligible, key=lambda desc: desc.num_tokens)
@@ -155,6 +169,51 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        if self._replicate_markov:
+            if (
+                self.max_num_reqs != 1
+                or self.num_speculative_steps != 7
+                or self.draft_logits is not None
+                or model.draft_id_to_target_id is not None
+                or model.logits_processor.scale != 1.0
+                or model.logits_processor.soft_cap is not None
+            ):
+                raise RuntimeError(
+                    "replicated DSpark Markov requires greedy full-vocab "
+                    "TP decoding with max_num_reqs=1, M=7, scale=1, and no soft cap"
+                )
+            markov_head = model.model.markov_head
+            local_w1 = markov_head.markov_w1.weight
+            local_w2 = markov_head.markov_w2.weight
+            if (
+                local_w1.shape != local_w2.shape
+                or local_w1.shape[1] != 256
+                or local_w1.shape[0] * 4 != self.vocab_size
+            ):
+                raise RuntimeError(
+                    "unexpected DSpark Markov shard geometry: "
+                    f"w1={tuple(local_w1.shape)}, w2={tuple(local_w2.shape)}"
+                )
+            self._replicated_markov_w1 = tensor_model_parallel_all_gather(
+                local_w1, dim=0
+            ).contiguous()
+            self._replicated_markov_w2 = tensor_model_parallel_all_gather(
+                local_w2, dim=0
+            ).contiguous()
+            if (
+                self._replicated_markov_w1.shape
+                != (
+                    self.vocab_size,
+                    local_w1.shape[1],
+                )
+                or self._replicated_markov_w2.shape != self._replicated_markov_w1.shape
+            ):
+                raise RuntimeError(
+                    "replicated DSpark Markov gather produced unexpected geometry: "
+                    f"w1={tuple(self._replicated_markov_w1.shape)}, "
+                    f"w2={tuple(self._replicated_markov_w2.shape)}"
+                )
+            self._markov_partition_size = local_w2.shape[0]
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
@@ -204,8 +263,29 @@ class DSparkSpeculator(DFlashSpeculator):
 
         for i in range(n_spec):
             # Sequential stage: Markov bias from the previously sampled token.
-            markov_embed = self.model.markov_embed(prev)
-            bias = self.model.markov_bias(markov_embed)
+            if self._replicated_markov_w1 is not None:
+                assert self._replicated_markov_w2 is not None
+                markov_embed = F.embedding(prev, self._replicated_markov_w1)
+                # Keep each output GEMV at exactly the original TP partition
+                # width. Besides limiting workspace, this preserves the
+                # production reduction geometry for every vocabulary row.
+                bias = torch.cat(
+                    [
+                        F.linear(
+                            markov_embed,
+                            self._replicated_markov_w2.narrow(
+                                0,
+                                partition * self._markov_partition_size,
+                                self._markov_partition_size,
+                            ),
+                        )
+                        for partition in range(4)
+                    ],
+                    dim=-1,
+                )
+            else:
+                markov_embed = self.model.markov_embed(prev)
+                bias = self.model.markov_bias(markov_embed)
             logits_i = base_logits[:, i] + bias
             if self.draft_logits is not None:
                 # Probabilistic: sample in target vocab (a reduced draft vocab is
