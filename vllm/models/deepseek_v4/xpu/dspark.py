@@ -231,51 +231,32 @@ def _insert_context_kv(
         device=kv.device,
     )
     if cache_dtype == torch.uint8:
-        # fp8_ds_mla UE8M0 paged layout (the gfx950 aiter SWA cache path).
-        swa_2d = swa_cache.view(swa_cache.shape[0], -1)
-        torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-            dummy_q,
-            kv,
-            swa_2d,
-            slot_mapping,
-            positions,
-            cos_sin_cache,
-            attn.padded_heads,
-            attn.eps,
-            block_size,
-        )
+        cache = swa_cache.view(swa_cache.shape[0], -1)
+        kv_cache_dtype = "fp8_ds_mla"
     elif cache_dtype == torch.bfloat16:
-        swa_3d = swa_cache.view(-1, block_size, attn.head_dim)
-        torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert(
-            dummy_q,
-            kv,
-            swa_3d,
-            slot_mapping,
-            positions,
-            cos_sin_cache,
-            attn.eps,
-            block_size,
+        cache = swa_cache.view(-1, block_size, attn.head_dim)
+        kv_cache_dtype = "bf16"
+    else:
+        raise RuntimeError(
+            "XPU DSpark context insertion requires fp8_ds_mla or bf16 cache; "
+            f"got {cache_dtype}"
         )
-    else:  # per-tensor fp8 (torch.float8_e4m3fn)
-        # NOTE(rocm): unreachable on ROCm/aiter, where the SWA cache dtype is
-        # uint8 (fp8_ds_mla) or bfloat16. This branch relies on FlashInfer-only
-        # attributes (``_flashinfer_fp8_*``) that the aiter attention layer does
-        # not define; kept for parity with the nvidia path.
-        swa_3d = swa_cache.view(-1, block_size, attn.head_dim)
-        dummy_q_fp8 = torch.zeros_like(dummy_q, dtype=torch.float8_e4m3fn)
-        torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
-            dummy_q,
-            kv,
-            dummy_q_fp8,
-            swa_3d,
-            slot_mapping,
-            positions,
-            cos_sin_cache,
-            attn._flashinfer_fp8_kv_scale,
-            attn._flashinfer_fp8_q_scale_inv,
-            attn.eps,
-            block_size,
-        )
+
+    # The XPU SYCL operator handles arbitrary context widths and writes only
+    # the slots selected above.  Q is intentionally disposable here: DSpark
+    # needs the RoPE/quantized KV side effect for its sliding context, while
+    # ordinary target attention uses the same operator's in-place Q result.
+    torch.ops._xpu_C.deepseek_qnorm_rope_kv_insert(
+        dummy_q,
+        kv,
+        cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        attn.eps,
+        block_size,
+        kv_cache_dtype,
+    )
 
 
 class DSparkDeepseekV4ForCausalLM(nn.Module):
