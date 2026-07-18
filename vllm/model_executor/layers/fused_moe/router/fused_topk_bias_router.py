@@ -16,16 +16,17 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
-
-_USE_XPU_V4_M1_BIASED_TOPK = (
-    os.environ.get("VLLM_XPU_V4_M1_BIASED_TOPK", "0") == "1"
+_USE_XPU_V4_M1_BIASED_TOPK = os.environ.get("VLLM_XPU_V4_M1_BIASED_TOPK", "0") == "1"
+_USE_XPU_V4_M1_ROUTER_NORM = os.environ.get("VLLM_XPU_V4_M1_ROUTER_NORM", "0") == "1"
+_USE_XPU_V4_M2_ROUTER_NORM = os.environ.get("VLLM_XPU_V4_M2_ROUTER_NORM", "0") == "1"
+_USE_XPU_V4_ROUTER_NORM_MAX_M = int(
+    os.environ.get(
+        "VLLM_XPU_V4_ROUTER_NORM_MAX_M",
+        "2" if _USE_XPU_V4_M2_ROUTER_NORM else "0",
+    )
 )
-_USE_XPU_V4_M1_ROUTER_NORM = (
-    os.environ.get("VLLM_XPU_V4_M1_ROUTER_NORM", "0") == "1"
-)
-_USE_XPU_V4_M2_ROUTER_NORM = (
-    os.environ.get("VLLM_XPU_V4_M2_ROUTER_NORM", "0") == "1"
-)
+if _USE_XPU_V4_ROUTER_NORM_MAX_M not in (0, 2, 8):
+    raise ValueError("VLLM_XPU_V4_ROUTER_NORM_MAX_M must be 0, 2, or 8")
 
 
 def vllm_topk_softmax(
@@ -99,10 +100,11 @@ def _topk_softplus_sqrt_torch(
         weights = scores.gather(1, expert_ids.long())
     else:
         # Standard topk selection using biased scores
-        use_xpu_m2_router_norm = (
-            _USE_XPU_V4_M2_ROUTER_NORM and scores.shape[0] == 2
+        use_xpu_mwidth_router_norm = (
+            scores.shape[0] in (2, 8)
+            and scores.shape[0] <= _USE_XPU_V4_ROUTER_NORM_MAX_M
         )
-        if use_xpu_m2_router_norm:
+        if use_xpu_mwidth_router_norm:
             contract_ok = (
                 scores.shape[1] == 160
                 and topk == 6
@@ -116,8 +118,8 @@ def _topk_softplus_sqrt_torch(
             )
             if not contract_ok:
                 raise RuntimeError(
-                    "VLLM_XPU_V4_M2_ROUTER_NORM=1 received an unsupported "
-                    "M=2 router contract"
+                    "VLLM_XPU_V4_ROUTER_NORM_MAX_M received an unsupported "
+                    f"M={scores.shape[0]} router contract"
                 )
             torch.ops._xpu_C.deepseek_m2_biased_topk_norm_out(
                 topk_weights,
@@ -128,9 +130,7 @@ def _topk_softplus_sqrt_torch(
             )
             return topk_weights, topk_indices
 
-        use_xpu_m1_router_norm = (
-            _USE_XPU_V4_M1_ROUTER_NORM and scores.shape[0] == 1
-        )
+        use_xpu_m1_router_norm = _USE_XPU_V4_M1_ROUTER_NORM and scores.shape[0] == 1
         if use_xpu_m1_router_norm:
             contract_ok = (
                 scores.shape[1] == 160
@@ -146,7 +146,8 @@ def _topk_softplus_sqrt_torch(
             if not contract_ok:
                 raise RuntimeError(
                     "VLLM_XPU_V4_M1_ROUTER_NORM=1 received an unsupported "
-                    "M=1 router contract")
+                    "M=1 router contract"
+                )
             torch.ops._xpu_C.deepseek_m1_biased_topk_norm_out(
                 topk_weights,
                 topk_indices,
