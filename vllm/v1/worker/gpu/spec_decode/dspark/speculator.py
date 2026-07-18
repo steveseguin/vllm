@@ -174,7 +174,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.max_num_reqs != 1
                 or self.num_speculative_steps != 7
                 or self.draft_logits is not None
-                or model.draft_id_to_target_id is not None
+                or getattr(model, "draft_id_to_target_id", None) is not None
                 or model.logits_processor.scale != 1.0
                 or model.logits_processor.soft_cap is not None
             ):
