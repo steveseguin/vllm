@@ -134,6 +134,9 @@ class DSparkSpeculator(DFlashSpeculator):
         self._persistent_markov = (
             os.environ.get("VLLM_XPU_DSPARK_PERSISTENT_MARKOV", "0") == "1"
         )
+        self._replicate_markov_w1 = (
+            os.environ.get("VLLM_XPU_DSPARK_REPLICATED_MARKOV_W1", "0") == "1"
+        )
         self._replicated_markov_w1: torch.Tensor | None = None
         self._replicated_markov_w2: torch.Tensor | None = None
         self._markov_partition_size = 0
@@ -251,6 +254,22 @@ class DSparkSpeculator(DFlashSpeculator):
                 (1,), dtype=torch.int64, device=self.device
             )
             self._persistent_partition_start = get_tp_group().rank_in_group * partition
+            if self._replicate_markov_w1:
+                if self._replicate_markov:
+                    raise RuntimeError(
+                        "W1-only and full Markov replication are mutually exclusive"
+                    )
+                self._replicated_markov_w1 = tensor_model_parallel_all_gather(
+                    local_w1, dim=0
+                ).contiguous()
+                if self._replicated_markov_w1.shape != (
+                    self.vocab_size,
+                    rank,
+                ):
+                    raise RuntimeError(
+                        "replicated DSpark W1 gather produced unexpected geometry: "
+                        f"w1={tuple(self._replicated_markov_w1.shape)}"
+                    )
         if self._replicate_markov:
             if (
                 self.max_num_reqs != 1
@@ -349,19 +368,35 @@ class DSparkSpeculator(DFlashSpeculator):
                 assert self._persistent_gathered_bias is not None
                 assert self._persistent_logits is not None
                 assert self._persistent_prev is not None
+                markov_w1 = (
+                    self._replicated_markov_w1
+                    if self._replicate_markov_w1
+                    else self._persistent_local_w1
+                )
+                partition_start = (
+                    0
+                    if self._replicate_markov_w1
+                    else self._persistent_partition_start
+                )
+                partition_size = (
+                    self.vocab_size
+                    if self._replicate_markov_w1
+                    else self._persistent_local_w1.shape[0]
+                )
                 _dspark_local_markov_embed_out_kernel[(num_reqs,)](
                     prev,
-                    self._persistent_local_w1,
+                    markov_w1,
                     self._persistent_embed,
-                    self._persistent_partition_start,
-                    self._persistent_local_w1.shape[0],
+                    partition_start,
+                    partition_size,
                     markov_rank=self._persistent_local_w1.shape[1],
                     BLOCK_SIZE=256,
                 )
-                dist.all_reduce(
-                    self._persistent_embed,
-                    group=get_tp_group().device_group,
-                )
+                if not self._replicate_markov_w1:
+                    dist.all_reduce(
+                        self._persistent_embed,
+                        group=get_tp_group().device_group,
+                    )
                 torch.mm(
                     self._persistent_embed,
                     self._persistent_local_w2.t(),
