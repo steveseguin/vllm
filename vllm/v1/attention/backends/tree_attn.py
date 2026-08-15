@@ -3,16 +3,19 @@
 """Attention layer with TreeAttention."""
 
 import ast
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
+import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import (
+    AttentionCGSupport,
     AttentionBackend,
     AttentionImpl,
     AttentionMetadataBuilder,
@@ -91,6 +94,7 @@ class TreeAttentionMetadata:
     num_decodes: int = 0
 
     tree_attn_bias: torch.Tensor | None = None
+    xpu_sdpa_keep_mask: torch.Tensor | None = None
 
     # Cached Prefill/decode metadata.
     _cached_prefill_metadata: "TreeAttentionMetadata | None" = None
@@ -134,21 +138,52 @@ class TreeAttentionMetadata:
         q_start_loc = self.query_start_loc[: self.num_decodes + 1]
         q_seqlens = torch.diff(q_start_loc)
         kv_seqlens = self.seq_lens[: self.num_decodes]
+        if (
+            q_start_loc.device.type == "xpu"
+            and os.environ.get("VLLM_XPU_DDTREE_FULL_GRAPH", "0") == "1"
+        ):
+            # FULL XPU graph capture cannot wait on a device event, which
+            # Tensor.item() does here. The builder already computed these
+            # Python integers for the enclosing all-decode metadata.
+            max_query_len = self.max_query_len
+            max_seq_len = self.max_seq_len
+        else:
+            max_query_len = int(q_seqlens.max().item())
+            max_seq_len = int(kv_seqlens.max().item())
         # Construct & cache decode-phase attention metadata structure
         self._cached_decode_metadata = TreeAttentionMetadata(
             num_actual_tokens=self.num_decode_tokens,
-            max_query_len=int(q_seqlens.max().item()),
+            max_query_len=max_query_len,
             query_start_loc=q_start_loc,
-            max_seq_len=int(kv_seqlens.max().item()),
+            max_seq_len=max_seq_len,
             seq_lens=kv_seqlens,
             block_table=self.block_table[: self.num_decodes],
             slot_mapping=self.slot_mapping[: self.num_decode_tokens],
             tree_attn_bias=self.tree_attn_bias,
+            xpu_sdpa_keep_mask=self.xpu_sdpa_keep_mask,
         )
         return self._cached_decode_metadata
 
 
 class TreeAttentionMetadataBuilder(AttentionMetadataBuilder[TreeAttentionMetadata]):
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+    ) -> AttentionCGSupport:
+        del kv_cache_spec
+        if (
+            vllm_config.device_config.device_type == "xpu"
+            and os.environ.get("VLLM_XPU_DDTREE_FULL_GRAPH", "0") == "1"
+            and (
+                os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN", "0") == "1"
+                or os.environ.get("VLLM_XPU_TREE_ATTN_BOOL_SDPA", "0") == "1"
+            )
+        ):
+            return AttentionCGSupport.UNIFORM_BATCH
+        return AttentionCGSupport.NEVER
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -175,7 +210,54 @@ class TreeAttentionMetadataBuilder(AttentionMetadataBuilder[TreeAttentionMetadat
             dtype=torch.float32,
             device=device,
         )
+        self._static_tree_attn_bias = self.tree_attn_bias.clone()
+        self._xpu_full_graph_seq_capacity = 0
+        self._xpu_full_graph_keep_mask: torch.Tensor | None = None
+        if (
+            device.type == "xpu"
+            and os.environ.get("VLLM_XPU_DDTREE_FULL_GRAPH", "0") == "1"
+            and os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN", "0") != "1"
+            and os.environ.get("VLLM_XPU_TREE_ATTN_BOOL_SDPA", "0") == "1"
+        ):
+            capacity = int(
+                os.environ.get(
+                    "VLLM_XPU_DDTREE_GRAPH_SEQ_CAPACITY", str(self.block_size)
+                )
+            )
+            if capacity < self.tree_attn_bias.shape[0]:
+                raise ValueError(
+                    "VLLM_XPU_DDTREE_GRAPH_SEQ_CAPACITY must cover the full "
+                    f"tree: capacity={capacity}, rows={self.tree_attn_bias.shape[0]}"
+                )
+            if capacity > self.block_size:
+                raise ValueError(
+                    "The first graph-static DDTree attention path supports one "
+                    f"KV page: capacity={capacity}, block_size={self.block_size}"
+                )
+            self._xpu_full_graph_seq_capacity = capacity
+            self._xpu_full_graph_keep_mask = torch.zeros(
+                (1, 1, self.tree_attn_bias.shape[0], capacity),
+                dtype=torch.bool,
+                device=device,
+            )
 
+        self.reorder_batch_threshold = self.tree_attn_bias.shape[0]
+
+    def set_dynamic_parents(self, parents: list[int] | None) -> None:
+        """Install a root-plus-node tree mask while preserving its GPU address."""
+
+        if parents is None:
+            dynamic_bias = self._static_tree_attn_bias
+        else:
+            dynamic_bias = _prepare_tree_attn_bias_from_parents(
+                parents,
+                dtype=self.tree_attn_bias.dtype,
+                device=self.tree_attn_bias.device,
+            )
+        if dynamic_bias.shape == self.tree_attn_bias.shape:
+            self.tree_attn_bias.copy_(dynamic_bias)
+        else:
+            self.tree_attn_bias = dynamic_bias
         self.reorder_batch_threshold = self.tree_attn_bias.shape[0]
 
     def build(
@@ -199,6 +281,49 @@ class TreeAttentionMetadataBuilder(AttentionMetadataBuilder[TreeAttentionMetadat
         block_table = common_attn_metadata.block_table_tensor
         slot_mapping = common_attn_metadata.slot_mapping
 
+        xpu_sdpa_keep_mask = None
+        context_len = max_seq_len - max_query_len
+        if (
+            self.tree_attn_bias.device.type == "xpu"
+            and os.environ.get("VLLM_XPU_TREE_ATTN_BOOL_SDPA", "0") == "1"
+            and os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN", "0") != "1"
+            and num_decodes == 1
+            and num_prefills == 0
+            and context_len >= 0
+            and self.tree_attn_bias.numel() > 0
+        ):
+            tree_keep = torch.isfinite(
+                self.tree_attn_bias[:max_query_len, :max_query_len]
+            )
+            if self._xpu_full_graph_keep_mask is not None:
+                capacity = self._xpu_full_graph_seq_capacity
+                if max_seq_len > capacity:
+                    raise ValueError(
+                        "DDTree request exceeds the graph-static attention "
+                        f"capacity: seq_len={max_seq_len}, capacity={capacity}"
+                    )
+                # Preserve one pointer and shape across capture/replay. The
+                # metadata builder runs before graph dispatch, so these writes
+                # refresh the live context/tree mask on the same XPU stream.
+                keep_mask = self._xpu_full_graph_keep_mask
+                keep_mask.fill_(False)
+                if context_len:
+                    keep_mask[..., :max_query_len, :context_len].fill_(True)
+                keep_mask[
+                    ..., :max_query_len, context_len : context_len + max_query_len
+                ].copy_(tree_keep)
+                xpu_sdpa_keep_mask = keep_mask[..., :max_query_len, :]
+                max_seq_len = capacity
+            else:
+                context_keep = torch.ones(
+                    (max_query_len, context_len),
+                    dtype=torch.bool,
+                    device=self.tree_attn_bias.device,
+                )
+                xpu_sdpa_keep_mask = torch.cat((context_keep, tree_keep), dim=1).view(
+                    1, 1, max_query_len, max_seq_len
+                )
+
         return TreeAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
             num_prefill_tokens=num_prefill_tokens,
@@ -212,6 +337,7 @@ class TreeAttentionMetadataBuilder(AttentionMetadataBuilder[TreeAttentionMetadat
             block_table=block_table,
             slot_mapping=slot_mapping,
             tree_attn_bias=self.tree_attn_bias,
+            xpu_sdpa_keep_mask=xpu_sdpa_keep_mask,
         )
 
     def build_for_drafting(
@@ -291,6 +417,34 @@ def _prepare_tree_attn_bias(
     return tree_attn_mask
 
 
+def _prepare_tree_attn_bias_from_parents(
+    parents: list[int],
+    dtype: torch.dtype | None,
+    device: torch.device | None,
+) -> torch.Tensor:
+    """Build an ancestor mask from a topologically ordered parent table."""
+
+    if not parents or parents[0] != -1:
+        raise ValueError("A dynamic tree must start with parent -1 at row 0")
+    tree_len = len(parents)
+    mask = torch.full((tree_len, tree_len), -torch.inf, dtype=dtype)
+    for row in range(tree_len):
+        cursor = row
+        visited = 0
+        while cursor >= 0:
+            if cursor > row:
+                raise ValueError(
+                    "Dynamic tree parents must be topologically ordered: "
+                    f"row={row}, parent={cursor}"
+                )
+            mask[row, cursor] = 0
+            cursor = parents[cursor]
+            visited += 1
+            if visited > tree_len:
+                raise ValueError("Dynamic tree parent table contains a cycle")
+    return mask.to(device=device)
+
+
 class TreeAttentionImpl(AttentionImpl):
     def __init__(
         self,
@@ -331,6 +485,154 @@ class TreeAttentionImpl(AttentionImpl):
                 "are not implemented for "
                 "TreeAttentionImpl."
             )
+
+    def _use_xpu_bool_sdpa(self, metadata: TreeAttentionMetadata) -> bool:
+        """Use XPU's fast masked SDPA for the single-request DDTree lane.
+
+        XPU flash SDPA currently misapplies additive float masks but honors
+        boolean keep masks exactly. Keep the path tightly gated until broader
+        batch, ALiBi, sliding-window, and quantized-cache cases are covered.
+        """
+
+        return (
+            os.environ.get("VLLM_XPU_TREE_ATTN_BOOL_SDPA", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+            and metadata.query_start_loc.shape[0] == 2
+            and metadata.num_prefills == 0
+            and metadata.tree_attn_bias is not None
+            and metadata.xpu_sdpa_keep_mask is not None
+            and self.alibi_slopes is None
+            and self.sliding_window == (-1, -1)
+            and self.logits_soft_cap == 0
+            and self.kv_cache_dtype in ("auto", "bfloat16", "float16")
+        )
+
+    def _use_xpu_native_paged_attention(self, metadata: TreeAttentionMetadata) -> bool:
+        """Use the graph-safe native paged DDTree attention operator."""
+
+        return (
+            os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN", "0") == "1"
+            and metadata.query_start_loc.shape[0] == 2
+            and metadata.num_prefills == 0
+            and metadata.tree_attn_bias is not None
+            and self.head_size == 256
+            and self.alibi_slopes is None
+            and self.sliding_window == (-1, -1)
+            and self.logits_soft_cap == 0
+            and self.kv_cache_dtype in ("auto", "bfloat16", "float16")
+        )
+
+    def _forward_xpu_native_paged_attention(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        metadata: TreeAttentionMetadata,
+        output: torch.Tensor,
+    ) -> None:
+        tree_bias = metadata.tree_attn_bias
+        assert tree_bias is not None
+        diag_sync = (
+            os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN_DIAG_SYNC", "0") == "1"
+            and not torch.xpu.is_current_stream_capturing()
+        )
+        if diag_sync:
+            torch.xpu.synchronize()
+            logger.warning(
+                "DDTree native attention diagnostic: query=%s/%s/%s "
+                "key=%s/%s/%s value=%s/%s/%s output=%s/%s/%s "
+                "block_table=%s seq_lens=%s finite_tree=%s scale=%s",
+                tuple(query.shape),
+                tuple(query.stride()),
+                query.dtype,
+                tuple(key_cache.shape),
+                tuple(key_cache.stride()),
+                key_cache.dtype,
+                tuple(value_cache.shape),
+                tuple(value_cache.stride()),
+                value_cache.dtype,
+                tuple(output.shape),
+                tuple(output.stride()),
+                output.dtype,
+                metadata.block_table.detach().cpu().tolist(),
+                metadata.seq_lens.detach().cpu().tolist(),
+                int(torch.isfinite(tree_bias).sum().item()),
+                self.scale,
+            )
+        torch.ops._xpu_C.paged_tree_attention_xpu(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            metadata.block_table,
+            metadata.seq_lens,
+            tree_bias,
+            self.scale,
+        )
+        if diag_sync:
+            torch.xpu.synchronize()
+
+    def _forward_xpu_bool_sdpa(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        metadata: TreeAttentionMetadata,
+        output: torch.Tensor,
+    ) -> None:
+        query_len = metadata.max_query_len
+        seq_len = metadata.max_seq_len
+        context_len = seq_len - query_len
+        if query_len <= 0 or context_len < 0:
+            raise ValueError(
+                f"Invalid XPU tree attention lengths: {query_len=}, {seq_len=}"
+            )
+
+        block_size = key_cache.shape[1]
+        num_blocks = (seq_len + block_size - 1) // block_size
+        block_ids = metadata.block_table[0, :num_blocks]
+        keys = key_cache.index_select(0, block_ids).reshape(
+            -1, self.num_kv_heads, self.head_size
+        )[:seq_len]
+        values = value_cache.index_select(0, block_ids).reshape(
+            -1, self.num_kv_heads, self.head_size
+        )[:seq_len]
+
+        keep_mask = metadata.xpu_sdpa_keep_mask
+        assert keep_mask is not None
+        q = query[:query_len].permute(1, 0, 2).unsqueeze(0)
+        k = keys.permute(1, 0, 2).unsqueeze(0)
+        v = values.permute(1, 0, 2).unsqueeze(0)
+        if os.environ.get("VLLM_XPU_DDTREE_FULL_GRAPH", "0") == "1":
+            # XPU flash SDPA is exact for boolean masks but its TLA kernel
+            # depends on an event created outside the command graph. The math
+            # backend is graph-capturable and remains exact; keep this premium
+            # confined to the experimental full-target graph lane.
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                result = F.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=keep_mask,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=self.scale,
+                    enable_gqa=self.num_heads != self.num_kv_heads,
+                )
+        else:
+            result = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=keep_mask,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=self.scale,
+                enable_gqa=self.num_heads != self.num_kv_heads,
+            )
+        output[:query_len].view(query_len, self.num_heads, self.head_size).copy_(
+            result.squeeze(0).permute(1, 0, 2)
+        )
 
     def do_kv_cache_update(
         self,
@@ -419,24 +721,43 @@ class TreeAttentionImpl(AttentionImpl):
             )
 
         if decode_meta := attn_metadata.decode_metadata:
-            unified_attention(
-                q=query[:num_decode_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_decode_tokens],
-                cu_seqlens_q=decode_meta.query_start_loc,
-                max_seqlen_q=decode_meta.max_query_len,
-                seqused_k=decode_meta.seq_lens,
-                max_seqlen_k=decode_meta.max_seq_len,
-                softmax_scale=self.scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                qq_bias=decode_meta.tree_attn_bias,
-                window_size=self.sliding_window,
-                block_table=decode_meta.block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=None,  # Not supported
-                k_descale=layer._k_scale.expand(descale_shape),
-                v_descale=layer._v_scale.expand(descale_shape),
-            )
+            if query.device.type == "xpu" and self._use_xpu_native_paged_attention(
+                decode_meta
+            ):
+                self._forward_xpu_native_paged_attention(
+                    query[:num_decode_tokens],
+                    key_cache,
+                    value_cache,
+                    decode_meta,
+                    output[:num_decode_tokens],
+                )
+            elif query.device.type == "xpu" and self._use_xpu_bool_sdpa(decode_meta):
+                self._forward_xpu_bool_sdpa(
+                    query[:num_decode_tokens],
+                    key_cache,
+                    value_cache,
+                    decode_meta,
+                    output[:num_decode_tokens],
+                )
+            else:
+                unified_attention(
+                    q=query[:num_decode_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_decode_tokens],
+                    cu_seqlens_q=decode_meta.query_start_loc,
+                    max_seqlen_q=decode_meta.max_query_len,
+                    seqused_k=decode_meta.seq_lens,
+                    max_seqlen_k=decode_meta.max_seq_len,
+                    softmax_scale=self.scale,
+                    causal=True,
+                    alibi_slopes=self.alibi_slopes,
+                    qq_bias=decode_meta.tree_attn_bias,
+                    window_size=self.sliding_window,
+                    block_table=decode_meta.block_table,
+                    softcap=self.logits_soft_cap,
+                    q_descale=None,  # Not supported
+                    k_descale=layer._k_scale.expand(descale_shape),
+                    v_descale=layer._v_scale.expand(descale_shape),
+                )
         return output

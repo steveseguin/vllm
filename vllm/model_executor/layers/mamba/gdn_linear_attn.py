@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import time
 
 import torch
@@ -108,8 +109,12 @@ def _gdn_row_trace_wanted_exec_indices() -> set[int] | None:
 
 
 def _xpu_gdn_spec_state_offset_plus_one_enabled() -> bool:
-    return _gdn_row_trace_bool_env(
-        "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", False)
+    return (
+        _gdn_row_trace_bool_env(
+            "VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", False)
+        or _gdn_row_trace_bool_env(
+            "VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE", False)
+    )
 
 
 def _xpu_gdn_replayssm_spec_enabled() -> bool:
@@ -471,6 +476,26 @@ def _gdn_row_trace_write(
 
     global _XPU_GDN_ROW_TRACE_LINES
     try:
+        req_ids: list[str] = []
+        matched_req_ids: list[str] = []
+        req_regex = os.environ.get("VLLM_XPU_GDN_ROW_TRACE_REQ_REGEX", "")
+        try:
+            forward_context = get_forward_context()
+            extra = getattr(forward_context, "additional_kwargs", {}) or {}
+            req_ids = [str(req_id) for req_id in extra.get("xpu_req_ids", [])]
+            matched_req_ids = req_ids
+            if req_regex:
+                matched_req_ids = [
+                    req_id for req_id in req_ids if re.search(req_regex, req_id)
+                ]
+                if not matched_req_ids:
+                    return
+        except re.error:
+            return
+        except Exception:
+            if req_regex:
+                return
+
         try:
             tp_rank = get_tensor_model_parallel_rank()
         except Exception:
@@ -502,6 +527,8 @@ def _gdn_row_trace_write(
             "layer": layer_name,
             "layer_idx": layer_idx,
             "trace_exec_idx": trace_exec_idx,
+            "req_ids": req_ids,
+            "matched_req_ids": matched_req_ids,
             "metadata": {
                 "num_prefills": int(getattr(attn_metadata, "num_prefills", 0)),
                 "num_decodes": int(getattr(attn_metadata, "num_decodes", 0)),
@@ -556,6 +583,110 @@ def _gdn_row_trace_write(
         _XPU_GDN_ROW_TRACE_LINES += 1
     except Exception:
         logger.exception("Failed to write XPU GDN row trace")
+
+
+def _gdn_row_trace_int_list(tensor: torch.Tensor | None,
+                            limit: int = 16) -> object:
+    if tensor is None:
+        return None
+    try:
+        return [int(x) for x in tensor.detach().to(torch.int64).cpu().flatten()
+                [:limit].tolist()]
+    except Exception as exc:
+        return {"error": repr(exc)}
+
+
+def _gdn_replayssm_commit_trace(
+    *,
+    stage: str,
+    layer_name: str,
+    layer_idx: int | None,
+    num_accepted_tokens: torch.Tensor | None,
+    state_indices: torch.Tensor | None,
+    conv_state: torch.Tensor | None = None,
+    d_cache: torch.Tensor | None = None,
+    k_cache: torch.Tensor | None = None,
+    g_cache: torch.Tensor | None = None,
+    conv_pending: torch.Tensor | None = None,
+    write_pos: torch.Tensor | None,
+    cache_base: torch.Tensor | None,
+    is_flush: torch.Tensor | None,
+    pending: torch.Tensor | None,
+    pending_len: torch.Tensor | None,
+) -> None:
+    stage_filter = os.environ.get("VLLM_XPU_GDN_ROW_TRACE_STAGES", "")
+    if stage_filter:
+        wanted_stages = {
+            item.strip() for item in stage_filter.split(",") if item.strip()
+        }
+        if stage not in wanted_stages:
+            return
+    if not _gdn_row_trace_enabled(layer_name, layer_idx):
+        return
+
+    global _XPU_GDN_ROW_TRACE_LINES
+    try:
+        try:
+            tp_rank = get_tensor_model_parallel_rank()
+        except Exception:
+            tp_rank = int(os.environ.get("RANK", "0") or "0")
+
+        slots = None
+        if state_indices is not None:
+            slots = state_indices.detach().to(torch.long).flatten()
+            slots = slots[slots > 0]
+        slot_limit = max(1, _gdn_row_trace_int_env(
+            "VLLM_XPU_GDN_ROW_TRACE_STATE_LIMIT", 4))
+        if slots is not None:
+            slots = slots[:slot_limit]
+
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "tp_rank": tp_rank,
+            "stage": stage,
+            "layer": layer_name,
+            "layer_idx": layer_idx,
+            "num_accepted_tokens": _gdn_row_trace_int_list(num_accepted_tokens),
+            "state_indices": _gdn_row_trace_int_list(state_indices),
+            "slots_sample": _gdn_row_trace_int_list(slots),
+            "write_pos": _gdn_row_trace_int_list(
+                None if write_pos is None or slots is None
+                else write_pos.index_select(0, slots.to(write_pos.device))),
+            "cache_base": _gdn_row_trace_int_list(
+                None if cache_base is None or slots is None
+                else cache_base.index_select(0, slots.to(cache_base.device))),
+            "is_flush": _gdn_row_trace_int_list(
+                None if is_flush is None or slots is None
+                else is_flush.index_select(0, slots.to(is_flush.device))),
+            "pending": _gdn_row_trace_int_list(
+                None if pending is None or slots is None
+                else pending.index_select(0, slots.to(pending.device))),
+            "pending_len": _gdn_row_trace_int_list(
+                None if pending_len is None or slots is None
+                else pending_len.index_select(0, slots.to(pending_len.device))),
+        }
+        if _gdn_row_trace_bool_env(
+            "VLLM_XPU_GDN_ROW_TRACE_REPLAYSSM_STATE", False
+        ):
+            record["replayssm_state"] = {
+                "conv_state": _gdn_row_trace_selected_states(
+                    conv_state, slots),
+                "d_cache": _gdn_row_trace_selected_states(d_cache, slots),
+                "k_cache": _gdn_row_trace_selected_states(k_cache, slots),
+                "g_cache": _gdn_row_trace_selected_states(g_cache, slots),
+                "conv_pending": _gdn_row_trace_selected_states(
+                    conv_pending, slots),
+            }
+        trace_file = os.environ["VLLM_XPU_GDN_ROW_TRACE_FILE"]
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        _XPU_GDN_ROW_TRACE_LINES += 1
+    except Exception:
+        logger.exception("Failed to write XPU GDN ReplaySSM commit trace")
 
 
 def _xpu_gdn_promote_running_state(
@@ -615,7 +746,12 @@ def _xpu_gdn_spec_accepted_state_indices(
     )
     if n <= 0:
         return None
-    max_state_col = min(int(spec_state_indices_tensor.size(1)), max_query_len) - 1
+    if _xpu_gdn_spec_state_offset_plus_one_enabled():
+        max_state_col = min(int(spec_state_indices_tensor.size(1)) - 1,
+                            max_query_len)
+    else:
+        max_state_col = min(int(spec_state_indices_tensor.size(1)),
+                            max_query_len) - 1
     if max_state_col < 0:
         return None
     offsets = num_accepted_tokens[:n].to(torch.long)
@@ -643,7 +779,11 @@ def _xpu_gdn_publish_spec_conv_states(
         int(spec_query_start_loc.numel()) - 1,
         int(base_conv_state.size(0)),
     )
-    max_query_len = min(max_query_len, int(spec_state_indices_tensor.size(1)))
+    state_col_offset = 1 if _xpu_gdn_spec_state_offset_plus_one_enabled() else 0
+    max_query_len = min(
+        max_query_len,
+        int(spec_state_indices_tensor.size(1)) - state_col_offset,
+    )
     if n <= 0 or max_query_len <= 0:
         return
 
@@ -681,7 +821,9 @@ def _xpu_gdn_publish_spec_conv_states(
     windows = flat_windows.reshape(
         n, max_query_len, state_len, dim).permute(0, 1, 3, 2).contiguous()
 
-    dest_indices = spec_state_indices_tensor[:n, :max_query_len].to(torch.long)
+    dest_indices = spec_state_indices_tensor[
+        :n, state_col_offset:state_col_offset + max_query_len
+    ].to(torch.long)
     valid = valid_tokens & (dest_indices > 0)
     if not torch.any(valid):
         return
@@ -708,7 +850,11 @@ def _xpu_gdn_publish_spec_recurrent_states(
         int(spec_state_indices_tensor.size(0)),
         int(spec_query_start_loc.numel()) - 1,
     )
-    max_query_len = min(max_query_len, int(spec_state_indices_tensor.size(1)))
+    state_col_offset = 1 if _xpu_gdn_spec_state_offset_plus_one_enabled() else 0
+    max_query_len = min(
+        max_query_len,
+        int(spec_state_indices_tensor.size(1)) - state_col_offset,
+    )
     if n <= 0 or max_query_len <= 0:
         return
 
@@ -718,7 +864,9 @@ def _xpu_gdn_publish_spec_recurrent_states(
     seq_ends = spec_query_start_loc[1:n + 1].to(torch.long)
     token_indices = seq_starts.unsqueeze(1) + seq_offsets.unsqueeze(0)
     valid = token_indices < seq_ends.unsqueeze(1)
-    dest_indices = spec_state_indices_tensor[:n, :max_query_len].to(torch.long)
+    dest_indices = spec_state_indices_tensor[
+        :n, state_col_offset:state_col_offset + max_query_len
+    ].to(torch.long)
     valid = valid & (dest_indices > 0)
     if not torch.any(valid):
         return
@@ -811,47 +959,52 @@ def _xpu_gdn_replayssm_commit_pending(
         )
         return
     slots = state_indices[:n].to(torch.long)
-    safe_slots = torch.clamp(slots, min=0)
-    active = (slots > 0) & (pending.index_select(0, safe_slots) != 0)
+    valid = (slots > 0) & (slots < int(write_pos.numel()))
+    if not torch.any(valid):
+        return
+    slots = slots[valid]
+    active = pending.index_select(0, slots) != 0
+    if not torch.any(active):
+        return
+    slots = slots[active]
     accepted = num_accepted_tokens[:n].to(
-        dtype=torch.long, device=slots.device)
-    prev_len = pending_len.index_select(0, safe_slots).to(torch.long)
+        dtype=torch.long, device=slots.device)[valid][active]
+    prev_len = pending_len.index_select(0, slots).to(torch.long)
     accepted = torch.clamp(accepted, min=0)
     accepted = torch.minimum(accepted, prev_len)
-    accepted = torch.where(active, accepted, torch.zeros_like(accepted))
 
     if conv_base_len > 0:
         old_conv = conv_state.index_select(
-            0, safe_slots)[:, :, :conv_base_len]
-        raw = conv_pending.index_select(0, safe_slots)
+            0, slots)[:, :, :conv_base_len]
+        raw = conv_pending.index_select(0, slots)
         history = torch.cat((old_conv.transpose(1, 2).contiguous(), raw), dim=1)
         offsets = torch.arange(conv_base_len, device=slots.device, dtype=torch.long)
         window = accepted.unsqueeze(1) + offsets.unsqueeze(0)
         new_conv = history.gather(
             1, window.unsqueeze(-1).expand(-1, -1, history.size(-1)))
         conv_state.index_copy_(
-            0, safe_slots, torch.cat(
+            0, slots, torch.cat(
                 (
                     new_conv.transpose(1, 2).to(conv_state.dtype),
                     conv_state.index_select(
-                        0, safe_slots)[:, :, conv_base_len:],
+                        0, slots)[:, :, conv_base_len:],
                 ),
                 dim=2,
             ))
 
-    old_wp = write_pos.index_select(0, safe_slots).to(torch.long)
-    old_base = cache_base.index_select(0, safe_slots).to(torch.long)
-    old_flush = is_flush.index_select(0, safe_slots) != 0
+    old_wp = write_pos.index_select(0, slots).to(torch.long)
+    old_base = cache_base.index_select(0, slots).to(torch.long)
+    old_flush = is_flush.index_select(0, slots) != 0
     flush_now = (accepted > 0) & old_flush
     new_base = torch.where(flush_now, (old_base + old_wp) % max_cache_len,
                            old_base)
     new_wp = torch.where(old_flush, accepted, old_wp + accepted)
     next_flush = (new_wp + 2 * max_spec_len) > max_cache_len
 
-    write_pos.index_copy_(0, safe_slots, new_wp.to(write_pos.dtype))
-    cache_base.index_copy_(0, safe_slots, new_base.to(cache_base.dtype))
-    is_flush.index_copy_(0, safe_slots, next_flush.to(is_flush.dtype))
-    pending.index_fill_(0, safe_slots, 0)
+    write_pos.index_copy_(0, slots, new_wp.to(write_pos.dtype))
+    cache_base.index_copy_(0, slots, new_base.to(cache_base.dtype))
+    is_flush.index_copy_(0, slots, next_flush.to(is_flush.dtype))
+    pending.index_fill_(0, slots, 0)
 
 
 def _xpu_gdn_replayssm_flush_slots(
@@ -937,6 +1090,9 @@ def gdn_replayssm_spec_decode(
     write_pos: torch.Tensor,
     cache_base: torch.Tensor,
     is_flush: torch.Tensor,
+    pending: torch.Tensor,
+    pending_len: torch.Tensor,
+    write_pending_metadata: bool,
     max_cache_len: int,
     max_spec_len: int,
     scale: float | None = None,
@@ -975,8 +1131,8 @@ def gdn_replayssm_spec_decode(
         not _gdn_row_trace_bool_env(
             "VLLM_XPU_GDN_REPLAYSSM_TORCH_FALLBACK", False)
         and hasattr(torch.ops._xpu_C, "gdn_replayssm_spec_decode")
-        and max_spec_len <= 2
-        and max_cache_len in (2, 4)
+        and max_spec_len <= 4
+        and max_cache_len in (2, 4, 8)
     ):
         sync_trace("native_entry")
         torch.ops._xpu_C.gdn_replayssm_spec_decode(
@@ -997,6 +1153,9 @@ def gdn_replayssm_spec_decode(
             write_pos,
             cache_base,
             is_flush,
+            pending,
+            pending_len,
+            write_pending_metadata,
             max_cache_len,
             max_spec_len,
             float(scale),
@@ -1205,6 +1364,12 @@ def gdn_replayssm_spec_decode(
     g_slots.scatter_(2, g_index, g_updates)
     g_cache.index_copy_(0, slots, g_slots)
     sync_trace("g_cache_write")
+    if write_pending_metadata:
+        seq_lens = (query_start_loc[1:B + 1] - query_start_loc[:B]).to(
+            pending_len.dtype)
+        active_slots = slots[valid_slots]
+        pending.index_fill_(0, active_slots, 1)
+        pending_len.index_copy_(0, active_slots, seq_lens[valid_slots])
     return out
 
 
@@ -1788,6 +1953,28 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         device = self._gdn_replayssm_write_pos.device
         src = torch.tensor([src_state_index], dtype=torch.long, device=device)
         dst = torch.tensor([dst_state_index], dtype=torch.long, device=device)
+        if (
+            not _gdn_row_trace_bool_env(
+                "VLLM_XPU_GDN_REPLAYSSM_SLOT_MGMT_TORCH_FALLBACK",
+                False,
+            )
+            and hasattr(torch.ops._xpu_C, "gdn_replayssm_copy_slots")
+        ):
+            torch.ops._xpu_C.gdn_replayssm_copy_slots(
+                self._gdn_replayssm_d_cache,
+                self._gdn_replayssm_k_cache,
+                self._gdn_replayssm_g_cache,
+                self._gdn_replayssm_write_pos,
+                self._gdn_replayssm_cache_base,
+                self._gdn_replayssm_is_flush,
+                self._gdn_replayssm_pending,
+                self._gdn_replayssm_pending_len,
+                self._gdn_replayssm_conv_pending,
+                src,
+                dst,
+                0,
+            )
+            return
         self._gdn_replayssm_d_cache.index_copy_(
             0, dst, self._gdn_replayssm_d_cache.index_select(0, src))
         self._gdn_replayssm_k_cache.index_copy_(
@@ -1824,14 +2011,33 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         slots = slots[slots > 0]
         if int(slots.numel()) == 0:
             return
-        self._gdn_replayssm_write_pos.index_fill_(0, slots, 0)
-        self._gdn_replayssm_cache_base.index_fill_(0, slots, 0)
         init_flush = (
             1
             if 2 * self._gdn_replayssm_spec_max_spec_len
             > self._gdn_replayssm_spec_cache_len
             else 0
         )
+        slots = slots.contiguous()
+        if (
+            not _gdn_row_trace_bool_env(
+                "VLLM_XPU_GDN_REPLAYSSM_SLOT_MGMT_TORCH_FALLBACK",
+                False,
+            )
+            and hasattr(torch.ops._xpu_C, "gdn_replayssm_reset_slots")
+        ):
+            torch.ops._xpu_C.gdn_replayssm_reset_slots(
+                self._gdn_replayssm_write_pos,
+                self._gdn_replayssm_cache_base,
+                self._gdn_replayssm_is_flush,
+                self._gdn_replayssm_pending,
+                self._gdn_replayssm_pending_len,
+                slots,
+                init_flush,
+                0,
+            )
+            return
+        self._gdn_replayssm_write_pos.index_fill_(0, slots, 0)
+        self._gdn_replayssm_cache_base.index_fill_(0, slots, 0)
         self._gdn_replayssm_is_flush.index_fill_(0, slots, init_flush)
         self._gdn_replayssm_pending.index_fill_(0, slots, 0)
         self._gdn_replayssm_pending_len.index_fill_(0, slots, 0)
@@ -1904,6 +2110,23 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             or self._gdn_replayssm_conv_pending is None
         ):
             return
+        _gdn_replayssm_commit_trace(
+            stage="replayssm_commit_pending_before",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            num_accepted_tokens=num_accepted_tokens,
+            state_indices=state_indices,
+            conv_state=conv_state,
+            d_cache=self._gdn_replayssm_d_cache,
+            k_cache=self._gdn_replayssm_k_cache,
+            g_cache=self._gdn_replayssm_g_cache,
+            conv_pending=self._gdn_replayssm_conv_pending,
+            write_pos=self._gdn_replayssm_write_pos,
+            cache_base=self._gdn_replayssm_cache_base,
+            is_flush=self._gdn_replayssm_is_flush,
+            pending=self._gdn_replayssm_pending,
+            pending_len=self._gdn_replayssm_pending_len,
+        )
         _xpu_gdn_replayssm_commit_pending(
             conv_state=conv_state,
             write_pos=self._gdn_replayssm_write_pos,
@@ -1917,6 +2140,23 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             max_cache_len=self._gdn_replayssm_spec_cache_len,
             max_spec_len=self._gdn_replayssm_spec_max_spec_len,
             conv_base_len=self.conv_kernel_size - 1,
+        )
+        _gdn_replayssm_commit_trace(
+            stage="replayssm_commit_pending_after",
+            layer_name=self.prefix,
+            layer_idx=self.layer_idx,
+            num_accepted_tokens=num_accepted_tokens,
+            state_indices=state_indices,
+            conv_state=conv_state,
+            d_cache=self._gdn_replayssm_d_cache,
+            k_cache=self._gdn_replayssm_k_cache,
+            g_cache=self._gdn_replayssm_g_cache,
+            conv_pending=self._gdn_replayssm_conv_pending,
+            write_pos=self._gdn_replayssm_write_pos,
+            cache_base=self._gdn_replayssm_cache_base,
+            is_flush=self._gdn_replayssm_is_flush,
+            pending=self._gdn_replayssm_pending,
+            pending_len=self._gdn_replayssm_pending_len,
         )
 
     def _flush_gdn_replayssm_slots(
@@ -2225,8 +2465,13 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         trace_enabled = False
         trace_context = {}
         trace_attn_metadata = None
-        if os.environ.get("VLLM_XPU_GDN_TRACE_FILE") or os.environ.get(
-            "VLLM_XPU_GDN_ROW_TRACE_FILE"
+        ddtree_enabled = bool(
+            int(os.environ.get("VLLM_XPU_DFLASH_DDTREE_BUDGET", "0") or 0)
+        )
+        if (
+            ddtree_enabled
+            or os.environ.get("VLLM_XPU_GDN_TRACE_FILE")
+            or os.environ.get("VLLM_XPU_GDN_ROW_TRACE_FILE")
         ):
             try:
                 forward_context = get_forward_context()
@@ -2658,6 +2903,7 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         replayssm_a_spec = None
         replayssm_b_spec = None
         core_attn_out_spec_serial = None
+        replayssm_direct_core_out = False
 
         # 1.1: Process the multi-query part
         if spec_sequence_masks is not None:
@@ -2802,14 +3048,15 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                     spec_state_indices_tensor[:num_spec_decodes, 0].to(
                         torch.long))
                 if xpu_replayssm_spec_decode:
-                    self._ensure_gdn_replayssm_spec_state(
-                        conv_state, ssm_state, spec_sequence_max_query_len)
-                    if _xpu_gdn_replayssm_commit_in_forward_enabled():
-                        self._commit_gdn_replayssm_pending(
-                            conv_state,
-                            num_accepted_tokens,
-                            spec_sequence_running_state_indices,
-                        )
+                    with timed_region("qwen3_next.gdn.replayssm_commit"):
+                        self._ensure_gdn_replayssm_spec_state(
+                            conv_state, ssm_state, spec_sequence_max_query_len)
+                        if _xpu_gdn_replayssm_commit_in_forward_enabled():
+                            self._commit_gdn_replayssm_pending(
+                                conv_state,
+                                num_accepted_tokens,
+                                spec_sequence_running_state_indices,
+                            )
                     assert self._gdn_replayssm_conv_pending is not None
                     use_native_stage = (
                         not _gdn_row_trace_bool_env(
@@ -2829,57 +3076,64 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                         total_spec_tokens = int(spec_token_indx.numel())
                         local_num_k_heads = self.num_k_heads // self.tp_size
                         local_num_v_heads = self.num_v_heads // self.tp_size
-                        replayssm_query_spec = torch.empty(
-                            (
-                                1,
-                                total_spec_tokens,
-                                local_num_k_heads,
-                                self.head_k_dim,
-                            ),
-                            dtype=mixed_qkv.dtype,
-                            device=mixed_qkv.device,
-                        )
-                        replayssm_key_spec = torch.empty_like(
-                            replayssm_query_spec)
-                        replayssm_value_spec = torch.empty(
-                            (
-                                1,
-                                total_spec_tokens,
-                                local_num_v_heads,
-                                self.head_v_dim,
-                            ),
-                            dtype=mixed_qkv.dtype,
-                            device=mixed_qkv.device,
-                        )
-                        replayssm_a_spec = torch.empty(
-                            (total_spec_tokens, local_num_v_heads),
-                            dtype=a.dtype,
-                            device=a.device,
-                        )
-                        replayssm_b_spec = torch.empty_like(replayssm_a_spec)
-                        torch.ops._xpu_C.gdn_replayssm_stage_conv(
-                            replayssm_query_spec,
-                            replayssm_key_spec,
-                            replayssm_value_spec,
-                            replayssm_a_spec,
-                            replayssm_b_spec,
-                            mixed_qkv,
-                            a,
-                            b,
-                            conv_state,
-                            conv_weights,
-                            self.conv1d.bias,
-                            self._gdn_replayssm_conv_pending,
-                            spec_token_indx.contiguous(),
-                            spec_query_start_loc[:num_spec_decodes + 1]
-                            .contiguous(),
-                            spec_sequence_running_state_indices.contiguous(),
-                            num_spec_decodes,
-                            num_actual_tokens,
-                            spec_sequence_max_query_len,
-                            self.activation,
-                            0,
-                        )
+                        with timed_region(
+                            "qwen3_next.gdn.replayssm_stage_alloc"
+                        ):
+                            replayssm_query_spec = torch.empty(
+                                (
+                                    1,
+                                    total_spec_tokens,
+                                    local_num_k_heads,
+                                    self.head_k_dim,
+                                ),
+                                dtype=mixed_qkv.dtype,
+                                device=mixed_qkv.device,
+                            )
+                            replayssm_key_spec = torch.empty_like(
+                                replayssm_query_spec)
+                            replayssm_value_spec = torch.empty(
+                                (
+                                    1,
+                                    total_spec_tokens,
+                                    local_num_v_heads,
+                                    self.head_v_dim,
+                                ),
+                                dtype=mixed_qkv.dtype,
+                                device=mixed_qkv.device,
+                            )
+                            replayssm_a_spec = torch.empty(
+                                (total_spec_tokens, local_num_v_heads),
+                                dtype=a.dtype,
+                                device=a.device,
+                            )
+                            replayssm_b_spec = torch.empty_like(
+                                replayssm_a_spec)
+                        with timed_region(
+                            "qwen3_next.gdn.replayssm_stage_conv"
+                        ):
+                            torch.ops._xpu_C.gdn_replayssm_stage_conv(
+                                replayssm_query_spec,
+                                replayssm_key_spec,
+                                replayssm_value_spec,
+                                replayssm_a_spec,
+                                replayssm_b_spec,
+                                mixed_qkv,
+                                a,
+                                b,
+                                conv_state,
+                                conv_weights,
+                                self.conv1d.bias,
+                                self._gdn_replayssm_conv_pending,
+                                spec_token_indx.contiguous(),
+                                spec_query_start_loc[:num_spec_decodes + 1]
+                                .contiguous(),
+                                spec_sequence_running_state_indices.contiguous(),
+                                num_spec_decodes,
+                                num_actual_tokens,
+                                spec_sequence_max_query_len,
+                                self.activation,
+                                0,
+                            )
                         mixed_qkv_spec = None
                     else:
                         raw_mixed_qkv_spec = mixed_qkv_spec
@@ -2931,6 +3185,23 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                             spec_sequence_running_state_indices,
                             raw_pad.to(self._gdn_replayssm_conv_pending.dtype),
                         )
+                    _gdn_replayssm_commit_trace(
+                        stage="replayssm_after_stage_conv",
+                        layer_name=self.prefix,
+                        layer_idx=self.layer_idx,
+                        num_accepted_tokens=num_accepted_tokens,
+                        state_indices=spec_sequence_running_state_indices,
+                        conv_state=conv_state,
+                        d_cache=self._gdn_replayssm_d_cache,
+                        k_cache=self._gdn_replayssm_k_cache,
+                        g_cache=self._gdn_replayssm_g_cache,
+                        conv_pending=self._gdn_replayssm_conv_pending,
+                        write_pos=self._gdn_replayssm_write_pos,
+                        cache_base=self._gdn_replayssm_cache_base,
+                        is_flush=self._gdn_replayssm_is_flush,
+                        pending=self._gdn_replayssm_pending,
+                        pending_len=self._gdn_replayssm_pending_len,
+                    )
                 else:
                     accepted_state_indices = _xpu_gdn_spec_accepted_state_indices(
                         spec_state_indices_tensor,
@@ -3467,46 +3738,87 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 assert self._gdn_replayssm_pending is not None
                 assert self._gdn_replayssm_pending_len is not None
                 num_spec_decodes = attn_metadata.num_spec_decodes
-                core_attn_out_spec = torch.empty(
-                    (1, query_spec.size(1), self.num_v_heads // self.tp_size,
-                     self.head_v_dim),
-                    dtype=query_spec.dtype,
-                    device=query_spec.device,
+                fuse_pending_metadata = _gdn_row_trace_bool_env(
+                    "VLLM_XPU_GDN_REPLAYSSM_FUSE_PENDING_METADATA", False)
+                replayssm_direct_core_out = (
+                    _gdn_row_trace_bool_env(
+                        "VLLM_XPU_GDN_REPLAYSSM_DIRECT_CORE_OUT", False)
+                    and attn_metadata.num_prefills == 0
+                    and attn_metadata.num_decodes == 0
+                    and int(query_spec.size(1)) == int(num_actual_tokens)
                 )
-                core_attn_out_spec = gdn_replayssm_spec_decode(
-                    A_log=self.A_log,
-                    a=a_spec,
-                    b=b_spec,
-                    dt_bias=self.dt_bias,
-                    q=query_spec,
-                    k=key_spec,
-                    v=value_spec,
-                    checkpoint_state=ssm_state,
+                if replayssm_direct_core_out:
+                    core_attn_out_spec = core_attn_out[
+                        :num_actual_tokens].unsqueeze(0)
+                else:
+                    with timed_region(
+                        "qwen3_next.gdn.replayssm_recurrent_alloc"
+                    ):
+                        core_attn_out_spec = torch.empty(
+                            (1, query_spec.size(1),
+                             self.num_v_heads // self.tp_size,
+                             self.head_v_dim),
+                            dtype=query_spec.dtype,
+                            device=query_spec.device,
+                        )
+                with timed_region("qwen3_next.gdn.replayssm_recurrent"):
+                    core_attn_out_spec = gdn_replayssm_spec_decode(
+                        A_log=self.A_log,
+                        a=a_spec,
+                        b=b_spec,
+                        dt_bias=self.dt_bias,
+                        q=query_spec,
+                        k=key_spec,
+                        v=value_spec,
+                        checkpoint_state=ssm_state,
+                        d_cache=self._gdn_replayssm_d_cache,
+                        k_cache=self._gdn_replayssm_k_cache,
+                        g_cache=self._gdn_replayssm_g_cache,
+                        out=core_attn_out_spec,
+                        query_start_loc=spec_query_start_loc[
+                            : num_spec_decodes + 1],
+                        ssm_state_indices=spec_sequence_running_state_indices,
+                        write_pos=self._gdn_replayssm_write_pos,
+                        cache_base=self._gdn_replayssm_cache_base,
+                        is_flush=self._gdn_replayssm_is_flush,
+                        pending=self._gdn_replayssm_pending,
+                        pending_len=self._gdn_replayssm_pending_len,
+                        write_pending_metadata=fuse_pending_metadata,
+                        max_cache_len=self._gdn_replayssm_spec_cache_len,
+                        max_spec_len=spec_sequence_max_query_len,
+                        scale=self.head_k_dim**-0.5,
+                        use_qk_l2norm_in_kernel=True,
+                        layer_name=self.prefix,
+                        layer_idx=self.layer_idx,
+                    )
+                with timed_region("qwen3_next.gdn.replayssm_pending_metadata"):
+                    seq_lens = None
+                    if not fuse_pending_metadata:
+                        seq_lens = (
+                            spec_query_start_loc[1:num_spec_decodes + 1]
+                            - spec_query_start_loc[:num_spec_decodes]
+                        ).to(torch.int32)
+                        self._gdn_replayssm_pending.index_fill_(
+                            0, spec_sequence_running_state_indices, 1)
+                        self._gdn_replayssm_pending_len.index_copy_(
+                            0, spec_sequence_running_state_indices, seq_lens)
+                _gdn_replayssm_commit_trace(
+                    stage="replayssm_after_spec_decode",
+                    layer_name=self.prefix,
+                    layer_idx=self.layer_idx,
+                    num_accepted_tokens=seq_lens,
+                    state_indices=spec_sequence_running_state_indices,
+                    conv_state=conv_state,
                     d_cache=self._gdn_replayssm_d_cache,
                     k_cache=self._gdn_replayssm_k_cache,
                     g_cache=self._gdn_replayssm_g_cache,
-                    out=core_attn_out_spec,
-                    query_start_loc=spec_query_start_loc[
-                        : num_spec_decodes + 1],
-                    ssm_state_indices=spec_sequence_running_state_indices,
+                    conv_pending=self._gdn_replayssm_conv_pending,
                     write_pos=self._gdn_replayssm_write_pos,
                     cache_base=self._gdn_replayssm_cache_base,
                     is_flush=self._gdn_replayssm_is_flush,
-                    max_cache_len=self._gdn_replayssm_spec_cache_len,
-                    max_spec_len=spec_sequence_max_query_len,
-                    scale=self.head_k_dim**-0.5,
-                    use_qk_l2norm_in_kernel=True,
-                    layer_name=self.prefix,
-                    layer_idx=self.layer_idx,
+                    pending=self._gdn_replayssm_pending,
+                    pending_len=self._gdn_replayssm_pending_len,
                 )
-                seq_lens = (
-                    spec_query_start_loc[1:num_spec_decodes + 1]
-                    - spec_query_start_loc[:num_spec_decodes]
-                ).to(torch.int32)
-                self._gdn_replayssm_pending.index_fill_(
-                    0, spec_sequence_running_state_indices, 1)
-                self._gdn_replayssm_pending_len.index_copy_(
-                    0, spec_sequence_running_state_indices, seq_lens)
                 last_recurrent_state = None
             elif xpu_sequence_spec_decode:
                 assert spec_query_start_loc is not None
@@ -3746,19 +4058,29 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
-        if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
-            )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
-        elif spec_sequence_masks is not None:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
-        else:
-            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        with timed_region("qwen3_next.gdn.core_output_merge"):
+            if (
+                spec_sequence_masks is not None
+                and core_attn_out_non_spec is not None
+            ):
+                merged_out = torch.empty(
+                    (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
+                    dtype=core_attn_out_non_spec.dtype,
+                    device=core_attn_out_non_spec.device,
+                )
+                merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
+                merged_out.index_copy_(
+                    1, non_spec_token_indx, core_attn_out_non_spec)
+                core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
+            elif (
+                spec_sequence_masks is not None
+                and not replayssm_direct_core_out
+            ):
+                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+            elif spec_sequence_masks is None:
+                assert core_attn_out_non_spec is not None
+                core_attn_out[:num_actual_tokens] = (
+                    core_attn_out_non_spec.squeeze(0))
         _xpu_gdn_touch_state_after_fallback_core(
             self.prefix,
             self.layer_idx,

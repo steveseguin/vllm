@@ -13,11 +13,30 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_gather,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.platforms import current_platform
 from vllm.utils.xpu_decode_timing import timed_region
 from vllm.utils.xpu_finite_trace import trace_tensor
+
+logger = init_logger(__name__)
+
+
+def _xpu_logits_sync_debug_stage(stage: str) -> None:
+    stages = {
+        item.strip()
+        for item in os.environ.get("VLLM_XPU_LOGITS_SYNC_DEBUG_STAGES", "").split(",")
+        if item.strip()
+    }
+    if "*" not in stages and stage not in stages:
+        return
+    logger.info("XPU logits sync debug stage begin: %s", stage)
+    try:
+        torch.xpu.synchronize()
+    except Exception as exc:
+        raise RuntimeError(f"XPU logits sync failed at {stage}") from exc
+    logger.info("XPU logits sync debug stage end: %s", stage)
 
 
 # --8<-- [start:logits_processor]
@@ -171,9 +190,10 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
         tp_size = get_tensor_model_parallel_world_size()
-
+        _xpu_logits_sync_debug_stage("before_local_argmax_lm_head")
         logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
         trace_tensor("logits_processor.local_argmax_logits", logits)
+        _xpu_logits_sync_debug_stage("after_local_argmax_lm_head")
         if self.soft_cap is not None:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:
@@ -189,11 +209,57 @@ class LogitsProcessor(PluggableLayer):
                 posinf=torch.finfo(logits.dtype).max,
                 neginf=-float("inf"),
             )
+        _xpu_logits_sync_debug_stage("after_local_argmax_transform")
 
         # Mask out padding entries beyond org_vocab_size on this shard.
         num_pad = lm_head.shard_indices.num_org_vocab_padding
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
+        _xpu_logits_sync_debug_stage("after_local_argmax_padding")
+
+        if (
+            os.environ.get("VLLM_XPU_LOCAL_ARGMAX_CPU_REDUCE", "0") == "1"
+            and logits.device.type == "xpu"
+        ):
+            with timed_region("logits.local_argmax_cpu_reduce"):
+                _xpu_logits_sync_debug_stage("before_local_argmax_cpu_copy")
+                local_logits_cpu = logits.detach().float().cpu()
+                _xpu_logits_sync_debug_stage("after_local_argmax_cpu_copy")
+                local_max_vals_cpu, local_max_indices_cpu = local_logits_cpu.max(
+                    dim=-1
+                )
+                vocab_start = lm_head.shard_indices.org_vocab_start_index
+                global_indices_cpu = local_max_indices_cpu.to(torch.int64) + vocab_start
+                local_vals = local_max_vals_cpu.reshape(-1).tolist()
+                local_indices = global_indices_cpu.reshape(-1).tolist()
+                local_obj = [
+                    (float(value), int(index))
+                    for value, index in zip(local_vals, local_indices, strict=True)
+                ]
+                gathered_obj: list[list[tuple[float, int]] | None] = [None] * tp_size
+                dist.all_gather_object(
+                    gathered_obj, local_obj, group=get_tp_group().cpu_group
+                )
+                top_tokens: list[int] = []
+                for batch_idx in range(len(local_obj)):
+                    best_value = None
+                    best_token = 0
+                    for rank_obj in gathered_obj:
+                        if rank_obj is None:
+                            continue
+                        value, token = rank_obj[batch_idx]
+                        if best_value is None or value > best_value:
+                            best_value = value
+                            best_token = token
+                    top_tokens.append(best_token)
+                result = torch.tensor(
+                    top_tokens, dtype=torch.int64, device=hidden_states.device
+                )
+            trace_tensor(
+                "logits_processor.local_argmax_cpu_reduce_top_tokens",
+                result,
+            )
+            return result
 
         with timed_region("logits.local_argmax_local_max"):
             local_max_vals, local_max_indices = logits.max(dim=-1)
@@ -509,6 +575,73 @@ class LogitsProcessor(PluggableLayer):
             top_tokens = top_tokens.squeeze(-1).to(torch.int64)
         trace_tensor("logits_processor.local_argmax_top_tokens", top_tokens)
         return top_tokens
+
+    def get_hot_vocab_tokens(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        hot_token_ids: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Approximate greedy IDs over a fixed hot vocabulary.
+
+        This is intended only for speculative draft generation, where proposal
+        quality affects speed but not final correctness. Target verification
+        must still use the full target vocabulary.
+        """
+        if embedding_bias is not None:
+            raise ValueError("hot-vocab draft head does not support bias")
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size != 1:
+            raise ValueError("hot-vocab draft head currently supports TP1 only")
+        if self.soft_cap is not None:
+            raise ValueError("hot-vocab draft head does not support soft cap")
+        if hot_token_ids.device != hidden_states.device:
+            hot_token_ids = hot_token_ids.to(hidden_states.device)
+        hot_token_ids = hot_token_ids.to(torch.long).contiguous()
+
+        cached_ids = getattr(lm_head, "_xpu_draft_hot_vocab_token_ids", None)
+        cached_weight = getattr(lm_head, "_xpu_draft_hot_vocab_weight", None)
+        if (
+            cached_ids is None
+            or cached_weight is None
+            or cached_ids.device != hot_token_ids.device
+            or cached_ids.shape != hot_token_ids.shape
+            or not torch.equal(cached_ids, hot_token_ids)
+        ):
+            if hot_token_ids.numel() == 0:
+                raise ValueError("hot-vocab draft head got an empty vocabulary")
+            if int(hot_token_ids.min().item()) < 0:
+                raise ValueError("hot-vocab token IDs must be non-negative")
+            if int(hot_token_ids.max().item()) >= lm_head.weight.shape[0]:
+                raise ValueError(
+                    "hot-vocab token ID exceeds local TP1 lm_head rows")
+            with torch.no_grad():
+                cached_ids = hot_token_ids.clone()
+                cached_weight = lm_head.weight.index_select(0, cached_ids)
+                cached_weight = cached_weight.contiguous()
+            for name, tensor in (
+                ("_xpu_draft_hot_vocab_token_ids", cached_ids),
+                ("_xpu_draft_hot_vocab_weight", cached_weight),
+            ):
+                if name in lm_head._buffers:
+                    lm_head._buffers[name] = tensor
+                else:
+                    lm_head.register_buffer(name, tensor, persistent=False)
+            logger.info(
+                "Prepared XPU draft hot-vocab head: rows=%d hidden=%d dtype=%s",
+                cached_weight.shape[0],
+                cached_weight.shape[1],
+                cached_weight.dtype,
+            )
+
+        with timed_region("logits.hot_vocab_lm_head"):
+            logits = torch.nn.functional.linear(hidden_states, cached_weight)
+        if self.scale != 1.0:
+            logits = logits * self.scale
+        with timed_region("logits.hot_vocab_argmax"):
+            hot_indices = logits.argmax(dim=-1)
+        return cached_ids[hot_indices]
 
     def extra_repr(self) -> str:
         s = f"vocab_size={self.vocab_size}"

@@ -127,6 +127,11 @@ class SamplerOutput:
     # unset.
     xpu_suppressed_bonus_mask: torch.Tensor | None = None
     xpu_suppressed_replacement_mask: torch.Tensor | None = None
+    # Dynamic DDTree diagnostics/state-commit data. Path entries are local
+    # verifier row indices for accepted candidate nodes; winner is the last
+    # processed verifier row whose state must be committed.
+    xpu_ddtree_path_indices: torch.Tensor | None = None
+    xpu_ddtree_winner_indices: torch.Tensor | None = None
 
 
 @dataclass
@@ -231,6 +236,10 @@ class DraftTokenIds:
     req_ids: list[str]
     # num_reqs x num_draft_tokens
     draft_token_ids: list[list[int]]
+    # Optional root-plus-node DDTree topology, one row per request. Parent row
+    # zero is the target-owned root; draft node i occupies row i+1.
+    draft_parent_indices: list[list[int]] | None = None
+    draft_depths: list[list[int]] | None = None
 
 
 def make_empty_encoder_model_runner_output(

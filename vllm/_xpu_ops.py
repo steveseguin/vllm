@@ -23,6 +23,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 _XPU_GDN_TRACE_LINES = 0
+_XPU_GDN_STATE_COPY_TRACE_LINES = 0
 
 if TYPE_CHECKING:
 
@@ -177,6 +178,30 @@ def _xpu_gdn_decode_layer_fallback_enabled(layer_name: str) -> bool:
 
     layer_regex = os.environ.get(
         "VLLM_XPU_GDN_NATIVE_FALLBACK_DECODE_LAYER_REGEX", ""
+    )
+    if layer_regex:
+        try:
+            return re.search(layer_regex, layer_name) is not None
+        except re.error:
+            return False
+    return False
+
+
+def _xpu_gdn_spec_serial_layer_enabled(layer_name: str) -> bool:
+    if _xpu_gdn_layer_list_match(
+        layer_name, "VLLM_XPU_GDN_NATIVE_SPEC_DECODE_SERIAL_LAYERS"
+    ):
+        return True
+
+    max_layer = _xpu_gdn_trace_int_env(
+        "VLLM_XPU_GDN_NATIVE_SPEC_DECODE_SERIAL_MAX_LAYER", -1
+    )
+    layer_idx = _xpu_gdn_layer_index(layer_name)
+    if max_layer >= 0 and layer_idx is not None and layer_idx <= max_layer:
+        return True
+
+    layer_regex = os.environ.get(
+        "VLLM_XPU_GDN_NATIVE_SPEC_DECODE_SERIAL_LAYER_REGEX", ""
     )
     if layer_regex:
         try:
@@ -534,24 +559,103 @@ def _xpu_gdn_mirror_prefill_spec_state_native(
                               ssm_state.index_select(0, src).clone())
 
 
+def _xpu_gdn_state_copy_trace_enabled() -> bool:
+    trace_file = os.environ.get("VLLM_XPU_GDN_STATE_COPY_TRACE_FILE", "")
+    if not trace_file:
+        return False
+    try:
+        max_lines = int(
+            os.environ.get("VLLM_XPU_GDN_STATE_COPY_TRACE_MAX_LINES", "2000")
+            or "2000")
+    except ValueError:
+        max_lines = 2000
+    return (max_lines <= 0
+            or _XPU_GDN_STATE_COPY_TRACE_LINES < max_lines)
+
+
+def _xpu_gdn_state_copy_trace(record: dict[str, Any]) -> None:
+    global _XPU_GDN_STATE_COPY_TRACE_LINES
+    if not _xpu_gdn_state_copy_trace_enabled():
+        return
+    trace_file = os.environ["VLLM_XPU_GDN_STATE_COPY_TRACE_FILE"]
+    trace_dir = os.path.dirname(trace_file)
+    if trace_dir:
+        os.makedirs(trace_dir, exist_ok=True)
+    record.setdefault("ts", time.time())
+    record.setdefault("pid", os.getpid())
+    try:
+        with open(trace_file, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        _XPU_GDN_STATE_COPY_TRACE_LINES += 1
+    except Exception:
+        return
+
+
 def _xpu_gdn_copy_state_rows_native(
     *,
     conv_state: torch.Tensor,
     ssm_state: torch.Tensor,
     dest_indices: torch.Tensor,
     src_indices: torch.Tensor,
+    trace_stage: str = "copy_state_rows_native",
+    copy_conv: bool = True,
 ) -> None:
+    trace_enabled = _xpu_gdn_state_copy_trace_enabled()
+    trace_sync = (
+        trace_enabled
+        and os.environ.get("VLLM_XPU_GDN_STATE_COPY_TRACE_SYNC", "0") == "1"
+        and torch.xpu.is_available()
+    )
     dest = dest_indices.to(torch.long)
     src = src_indices.to(torch.long)
     copy_mask = (dest > 0) & (src > 0) & (dest != src)
     if not torch.any(copy_mask):
+        if trace_enabled:
+            _xpu_gdn_state_copy_trace({
+                "stage": trace_stage,
+                "copied_rows": 0,
+                "requested_rows": int(min(dest.numel(), src.numel())),
+                "conv_shape": list(conv_state.shape),
+                "ssm_shape": list(ssm_state.shape),
+                "reason": "empty_or_same",
+            })
         return
     dest = dest[copy_mask]
     src = src[copy_mask]
-    conv_state.index_copy_(0, dest,
-                           conv_state.index_select(0, src).clone())
+    copied_rows = int(dest.numel()) if trace_enabled else 0
+    bytes_per_row = 0
+    start_ns = time.perf_counter_ns() if trace_enabled else 0
+    if trace_enabled:
+        bytes_per_row = int(ssm_state[0].numel()) * int(ssm_state.element_size())
+        if copy_conv:
+            bytes_per_row += (
+                int(conv_state[0].numel()) * int(conv_state.element_size()))
+        if trace_sync:
+            torch.xpu.synchronize()
+            start_ns = time.perf_counter_ns()
+    if copy_conv:
+        conv_state.index_copy_(0, dest,
+                               conv_state.index_select(0, src).clone())
     ssm_state.index_copy_(0, dest,
                           ssm_state.index_select(0, src).clone())
+    if trace_enabled:
+        if trace_sync:
+            torch.xpu.synchronize()
+        _xpu_gdn_state_copy_trace({
+            "stage": trace_stage,
+            "copied_rows": copied_rows,
+            "requested_rows": int(min(dest_indices.numel(),
+                                      src_indices.numel())),
+            "copy_bytes": int(copied_rows * bytes_per_row),
+            "bytes_per_row": int(bytes_per_row),
+            "copy_conv": bool(copy_conv),
+            "conv_shape": list(conv_state.shape),
+            "ssm_shape": list(ssm_state.shape),
+            "elapsed_ms_sync": (
+                (time.perf_counter_ns() - start_ns) / 1e6
+                if trace_sync else None
+            ),
+        })
 
 
 def _xpu_gdn_promote_running_state_native(
@@ -561,17 +665,27 @@ def _xpu_gdn_promote_running_state_native(
     dest_indices: torch.Tensor | None,
     source_indices: torch.Tensor | None,
     num_tokens: int,
+    promote_conv: bool | None = None,
 ) -> None:
     if source_indices is None or dest_indices is None or num_tokens <= 0:
         return
     n = min(num_tokens, int(dest_indices.numel()), int(source_indices.numel()))
     if n <= 0:
         return
+    if promote_conv is None:
+        promote_conv = (
+            os.environ.get("VLLM_XPU_GDN_NATIVE_PROMOTE_CONV_STATE", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+        )
     _xpu_gdn_copy_state_rows_native(
         conv_state=conv_state,
         ssm_state=ssm_state,
         dest_indices=dest_indices[:n],
         src_indices=source_indices[:n],
+        trace_stage="promote_running_state_native",
+        copy_conv=promote_conv,
     )
 
 
@@ -699,6 +813,84 @@ def _gdn_attention_core_xpu_impl(
     assert isinstance(attn_metadata_raw, dict)
     attn_metadata = attn_metadata_raw[self.prefix]
     assert isinstance(attn_metadata, GDNAttentionMetadata)
+    if attn_metadata.num_tree_nodes > 0:
+        # Keep DDTree dispatch inside this registered graph-splitting op.
+        # Branching in the compiled model body specializes the backbone on
+        # whichever metadata happened to be present during its first trace,
+        # causing captured decode to replay the ordinary linear spec kernel.
+        from vllm.model_executor.layers.mamba.mamba_utils import (
+            is_conv_state_dim_first,
+        )
+
+        tree_token_indices = attn_metadata.tree_token_indices
+        tree_state_indices = attn_metadata.tree_state_indices
+        tree_source_state_indices = attn_metadata.tree_source_state_indices
+        if (
+            tree_token_indices is None
+            or tree_state_indices is None
+            or tree_source_state_indices is None
+        ):
+            raise RuntimeError("DDTree GDN metadata is missing native index tables")
+        conv_state = (
+            self.kv_cache[0].transpose(-1, -2)
+            if is_conv_state_dim_first()
+            else self.kv_cache[0]
+        )
+        conv_weights = self.conv1d.weight.view(
+            self.conv1d.weight.size(0), self.conv1d.weight.size(2)
+        )
+        diag_sync = (
+            os.environ.get("VLLM_XPU_DDTREE_GDN_DIAG_SYNC", "0") == "1"
+            and not torch.xpu.is_current_stream_capturing()
+        )
+        if diag_sync:
+            torch.xpu.synchronize()
+            logger.warning(
+                "DDTree GDN diagnostic: prefix=%s qkvz=%s/%s ba=%s/%s "
+                "conv=%s/%s ssm=%s/%s tokens=%s states=%s sources=%s "
+                "nodes=%s actual=%s",
+                self.prefix,
+                tuple(projected_states_qkvz.shape),
+                projected_states_qkvz.dtype,
+                tuple(projected_states_ba.shape),
+                projected_states_ba.dtype,
+                tuple(conv_state.shape),
+                tuple(conv_state.stride()),
+                tuple(self.kv_cache[1].shape),
+                tuple(self.kv_cache[1].stride()),
+                tree_token_indices.detach().cpu().tolist(),
+                tree_state_indices.detach().cpu().tolist(),
+                tree_source_state_indices.detach().cpu().tolist(),
+                attn_metadata.num_tree_nodes,
+                attn_metadata.num_actual_tokens,
+            )
+        torch.ops._xpu_C.gdn_attention_tree_indexed_decode(
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_k_dim,
+            self.head_v_dim,
+            conv_state,
+            self.kv_cache[1],
+            conv_weights,
+            self.conv1d.bias,
+            self.activation,
+            self.A_log,
+            self.dt_bias,
+            tree_token_indices,
+            tree_state_indices,
+            tree_source_state_indices,
+            attn_metadata.num_tree_nodes,
+            attn_metadata.num_actual_tokens,
+            self.tp_size,
+            True,
+        )
+        if diag_sync:
+            torch.xpu.synchronize()
+        return
     initial_decode_fallback_steps = _xpu_gdn_trace_int_env(
         "VLLM_XPU_GDN_NATIVE_FALLBACK_INITIAL_DECODE_STEPS", 0
     )
@@ -806,14 +998,19 @@ def _gdn_attention_core_xpu_impl(
         in ("0", "false", "no", "off")
         or _xpu_gdn_truthy_env("VLLM_XPU_GDN_REPLAYSSM_SPEC")
     )
+    native_spec_decode_serial = _xpu_gdn_truthy_env(
+        "VLLM_XPU_GDN_NATIVE_SPEC_DECODE_SERIAL"
+    ) or _xpu_gdn_spec_serial_layer_enabled(self.prefix)
     native_spec_decode = (
         attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
         and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
         and not native_spec_decode_disabled
+        and not native_spec_decode_serial
     )
     if (
         attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
         and not native_spec_decode
+        and not native_spec_decode_serial
     ):
         mixed_qkv, z_generic, b, a = unpack_projected_states()
         z.copy_(z_generic)
@@ -944,6 +1141,24 @@ def _gdn_attention_core_xpu_impl(
                 tp_size=self.tp_size,
                 reorder_input=not self.gqa_interleaved_layout,
             )
+            if (
+                _xpu_gdn_truthy_env(
+                    "VLLM_XPU_GDN_SYNC_AFTER_NATIVE_SPEC_DECODE")
+                or _xpu_gdn_layer_list_match(
+                    self.prefix,
+                    "VLLM_XPU_GDN_SYNC_AFTER_NATIVE_SPEC_DECODE_LAYERS",
+                )
+            ):
+                logger.info(
+                    "Synchronizing after native XPU GDN spec decode for %s",
+                    self.prefix,
+                )
+                try:
+                    torch.xpu.synchronize()
+                except Exception as exc:
+                    raise RuntimeError(
+                        "XPU sync failed after native GDN spec decode for "
+                        f"{self.prefix}") from exc
 
         if (
             attn_metadata.num_decodes > 0  # type: ignore[attr-defined]
@@ -984,7 +1199,10 @@ def _gdn_attention_core_xpu_impl(
         return
 
     if (
-        _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")
+        (
+            native_spec_decode_serial
+            or _xpu_gdn_truthy_env("VLLM_XPU_GDN_NATIVE_SPEC_DECODE")
+        )
         and attn_metadata.spec_sequence_masks is not None  # type: ignore[attr-defined]
         and attn_metadata.num_prefills == 0  # type: ignore[attr-defined]
     ):

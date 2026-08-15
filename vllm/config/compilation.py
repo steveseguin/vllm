@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import os
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import field, fields
@@ -1149,6 +1150,59 @@ class CompilationConfig:
                     self.cudagraph_mode = CUDAGraphMode.FULL
                 self.splitting_ops = []
 
+            if (
+                os.environ.get("VLLM_XPU_DDTREE_CAPTURE_GDN_CORE", "0") == "1"
+                and self.splitting_ops is not None
+            ):
+                # The XPU GDN custom op dispatches from live attention metadata.
+                # Keeping it in each compiled segment lets graph capture record
+                # the branch-aware DDTree kernels instead of paying one eager
+                # Python boundary per GDN layer. This remains opt-in because the
+                # op also mutates layer-owned recurrent state outside its schema.
+                self.splitting_ops = [
+                    op
+                    for op in self.splitting_ops
+                    if op != "vllm::gdn_attention_core_xpu"
+                ]
+
+            if (
+                os.environ.get("VLLM_XPU_SPLIT_C10D_COLLECTIVES", "0") == "1"
+                and self.splitting_ops is not None
+            ):
+                # XCCL collectives cannot currently be captured in an XPU
+                # command graph. Keep the collectives and their wait as eager
+                # piecewise boundaries while retaining graph capture for the
+                # compute segments around them. This covers both sharded MTP
+                # gathers and TP row-parallel reductions.
+                for op in (
+                    "_c10d_functional::all_gather_into_tensor",
+                    "_c10d_functional::all_reduce",
+                    "_c10d_functional::wait_tensor",
+                    "vllm::all_reduce_inplace",
+                ):
+                    if op not in self.splitting_ops:
+                        self.splitting_ops.append(op)
+                logger.warning_once(
+                    "Keeping c10d all-gather/all-reduce/wait and vLLM "
+                    "in-place all-reduce outside XPU command graphs "
+                    "under VLLM_XPU_SPLIT_C10D_COLLECTIVES=1."
+                )
+
+            if (
+                os.environ.get(
+                    "VLLM_XPU_COMPILE_ALLREDUCE_STATIC_INPLACE", "0"
+                )
+                == "1"
+                and self.splitting_ops is not None
+                and "vllm::all_reduce_inplace" not in self.splitting_ops
+            ):
+                self.splitting_ops.append("vllm::all_reduce_inplace")
+                logger.warning_once(
+                    "Using graph-owned clone buffers with eager in-place XPU "
+                    "all-reduce boundaries under "
+                    "VLLM_XPU_COMPILE_ALLREDUCE_STATIC_INPLACE=1."
+                )
+
         if (
             not self.use_inductor_graph_partition
             and (self.pass_config.enable_sp or self.pass_config.fuse_gemm_comms)
@@ -1207,8 +1261,13 @@ class CompilationConfig:
         )
 
     def splitting_ops_contain_attention(self) -> bool:
+        attention_ops = self._attention_ops
+        if os.environ.get("VLLM_XPU_DDTREE_CAPTURE_GDN_CORE", "0") == "1":
+            attention_ops = [
+                op for op in attention_ops if op != "vllm::gdn_attention_core_xpu"
+            ]
         return self.splitting_ops is not None and all(
-            op in self.splitting_ops for op in self._attention_ops
+            op in self.splitting_ops for op in attention_ops
         )
 
     def splitting_ops_contain_kv_cache_update(self) -> bool:

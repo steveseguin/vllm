@@ -68,7 +68,9 @@ def update_dflash(config_dict: dict, pre_trained_config: dict) -> None:
     aux_layer_ids = config_dict["aux_hidden_state_layer_ids"]
     pre_trained_config["eagle_aux_hidden_state_layer_ids"] = aux_layer_ids
 
+    # DFlash configs use pre-layer indexing; the runner converts these back
+    # to the post-layer hidden-state indices captured from the target.
     pre_trained_config["dflash_config"] = {
         "mask_token_id": config_dict["mask_token_id"],
-        "target_layer_ids": aux_layer_ids,
+        "target_layer_ids": [i - 1 for i in aux_layer_ids],
     }

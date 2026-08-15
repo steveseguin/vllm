@@ -503,6 +503,7 @@ class SpeculativeConfig:
         # default.
 
         # infer method from user args
+        explicit_method = self.method
         if self.method is None:
             if self.model in ("ngram", "[ngram]"):
                 self.method = "ngram"
@@ -613,6 +614,12 @@ class SpeculativeConfig:
             self.prompt_lookup_min = 0
 
             if self.model is not None:
+                draft_hf_overrides = (
+                    {}
+                    if self.method == "draft_model"
+                    and explicit_method == "draft_model"
+                    else SpeculativeConfig.hf_config_override
+                )
                 self.draft_model_config = ModelConfig(
                     model=self.model,
                     runner="draft",
@@ -630,7 +637,7 @@ class SpeculativeConfig:
                     quantization=self.quantization,
                     enforce_eager=self.target_model_config.enforce_eager,
                     max_logprobs=self.target_model_config.max_logprobs,
-                    hf_overrides=SpeculativeConfig.hf_config_override,
+                    hf_overrides=draft_hf_overrides,
                     config_format=self.target_model_config.config_format,
                 )
 
@@ -651,6 +658,8 @@ class SpeculativeConfig:
                     self.method = "medusa"
                 elif self.draft_model_config.hf_config.model_type == "mlp_speculator":
                     self.method = "mlp_speculator"
+                elif self.method == "draft_model" and explicit_method == "draft_model":
+                    pass
                 elif self.draft_model_config.hf_config.model_type in get_args(
                     MTPModelTypes
                 ):

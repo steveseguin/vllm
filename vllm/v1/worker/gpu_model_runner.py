@@ -139,6 +139,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
+from vllm.v1.attention.backends.tree_attn import TreeAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     create_fast_prefill_custom_backend,
@@ -249,6 +250,94 @@ def _select_sample_hidden_states(
     return hidden_states[logits_indices]
 
 
+def _compute_logits(
+    model: nn.Module, sample_hidden_states: torch.Tensor
+) -> torch.Tensor:
+    chunk_rows_s = os.environ.get("VLLM_XPU_CHUNKED_COMPUTE_LOGITS_ROWS", "0")
+    try:
+        chunk_rows = int(chunk_rows_s)
+    except ValueError:
+        chunk_rows = 0
+    if (
+        chunk_rows <= 0
+        or sample_hidden_states.device.type != "xpu"
+        or sample_hidden_states.shape[0] <= chunk_rows
+    ):
+        logits = model.compute_logits(sample_hidden_states)
+        _xpu_sync_debug_stage("after_compute_logits_direct")
+        return logits
+
+    logits: torch.Tensor | None = None
+    for start in range(0, sample_hidden_states.shape[0], chunk_rows):
+        end = min(start + chunk_rows, sample_hidden_states.shape[0])
+        logits_chunk = model.compute_logits(sample_hidden_states[start:end])
+        _xpu_sync_debug_stage(f"after_compute_logits_chunk_{start}_{end}")
+        if logits is None:
+            logits = torch.empty(
+                (sample_hidden_states.shape[0],) + tuple(logits_chunk.shape[1:]),
+                dtype=logits_chunk.dtype,
+                device=logits_chunk.device,
+            )
+            _xpu_sync_debug_stage("after_compute_logits_alloc")
+        logits[start:end].copy_(logits_chunk)
+        _xpu_sync_debug_stage(f"after_compute_logits_copy_{start}_{end}")
+
+    assert logits is not None
+    return logits
+
+
+def _get_top_tokens(
+    model: nn.Module, sample_hidden_states: torch.Tensor
+) -> torch.Tensor:
+    chunk_rows_s = os.environ.get("VLLM_XPU_CHUNKED_LOCAL_ARGMAX_ROWS", "0")
+    try:
+        chunk_rows = int(chunk_rows_s)
+    except ValueError:
+        chunk_rows = 0
+    if (
+        chunk_rows <= 0
+        or sample_hidden_states.device.type != "xpu"
+        or sample_hidden_states.shape[0] <= chunk_rows
+    ):
+        sampled_token_ids = model.get_top_tokens(sample_hidden_states)
+        _xpu_sync_debug_stage("after_local_argmax_direct")
+        return sampled_token_ids
+
+    sampled_token_ids: torch.Tensor | None = None
+    for start in range(0, sample_hidden_states.shape[0], chunk_rows):
+        end = min(start + chunk_rows, sample_hidden_states.shape[0])
+        chunk_token_ids = model.get_top_tokens(sample_hidden_states[start:end])
+        _xpu_sync_debug_stage(f"after_local_argmax_chunk_{start}_{end}")
+        if sampled_token_ids is None:
+            sampled_token_ids = torch.empty(
+                (sample_hidden_states.shape[0],) + tuple(chunk_token_ids.shape[1:]),
+                dtype=chunk_token_ids.dtype,
+                device=chunk_token_ids.device,
+            )
+            _xpu_sync_debug_stage("after_local_argmax_alloc")
+        sampled_token_ids[start:end].copy_(chunk_token_ids)
+        _xpu_sync_debug_stage(f"after_local_argmax_copy_{start}_{end}")
+
+    assert sampled_token_ids is not None
+    return sampled_token_ids
+
+
+def _xpu_sync_debug_stage(stage: str) -> None:
+    stages = {
+        item.strip()
+        for item in os.environ.get("VLLM_XPU_SYNC_DEBUG_STAGES", "").split(",")
+        if item.strip()
+    }
+    if "*" not in stages and stage not in stages:
+        return
+    logger.info("XPU sync debug stage begin: %s", stage)
+    try:
+        torch.xpu.synchronize()
+    except Exception as exc:
+        raise RuntimeError(f"XPU sync failed at {stage}") from exc
+    logger.info("XPU sync debug stage end: %s", stage)
+
+
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
@@ -296,9 +385,7 @@ def _copy_stream_context(stream, device_type: str):
     return torch.cuda.stream(stream)
 
 
-_XPU_ASYNC_OUTPUT_TIMING = (
-    os.environ.get("VLLM_XPU_ASYNC_OUTPUT_TIMING", "0") == "1"
-)
+_XPU_ASYNC_OUTPUT_TIMING = os.environ.get("VLLM_XPU_ASYNC_OUTPUT_TIMING", "0") == "1"
 _XPU_ASYNC_OUTPUT_TIMING_PRINT_EVERY = max(
     1, int(os.environ.get("VLLM_XPU_ASYNC_OUTPUT_TIMING_PRINT_EVERY", "1") or "1")
 )
@@ -338,9 +425,7 @@ _XPU_FORWARD_BOUNDARY_SKIP_FIRST = max(
 )
 _XPU_FORWARD_BOUNDARY_RANK = os.environ.get("VLLM_XPU_FORWARD_BOUNDARY_RANK")
 _XPU_FORWARD_BOUNDARY_SEEN = 0
-_XPU_STAGE_BOUNDARY_SYNC = (
-    os.environ.get("VLLM_XPU_STAGE_BOUNDARY_SYNC", "0") == "1"
-)
+_XPU_STAGE_BOUNDARY_SYNC = os.environ.get("VLLM_XPU_STAGE_BOUNDARY_SYNC", "0") == "1"
 _XPU_STAGE_BOUNDARY_PRINT_EVERY = max(
     1, int(os.environ.get("VLLM_XPU_STAGE_BOUNDARY_PRINT_EVERY", "1") or "1")
 )
@@ -394,9 +479,7 @@ def _xpu_async_output_should_print() -> tuple[bool, int, str]:
     event_id = _XPU_ASYNC_OUTPUT_SEEN
     should_print = (
         event_id > _XPU_ASYNC_OUTPUT_TIMING_SKIP_FIRST
-        and (
-            event_id - _XPU_ASYNC_OUTPUT_TIMING_SKIP_FIRST
-        )
+        and (event_id - _XPU_ASYNC_OUTPUT_TIMING_SKIP_FIRST)
         % _XPU_ASYNC_OUTPUT_TIMING_PRINT_EVERY
         == 0
     )
@@ -414,10 +497,7 @@ def _xpu_forward_boundary_rank_enabled(rank: str) -> bool:
 def _xpu_forward_boundary_should_print() -> tuple[bool, int, str]:
     global _XPU_FORWARD_BOUNDARY_SEEN
     rank = _xpu_async_output_rank_label()
-    if (
-        not _XPU_FORWARD_BOUNDARY_SYNC
-        or not _xpu_forward_boundary_rank_enabled(rank)
-    ):
+    if not _XPU_FORWARD_BOUNDARY_SYNC or not _xpu_forward_boundary_rank_enabled(rank):
         return False, 0, rank
     _XPU_FORWARD_BOUNDARY_SEEN += 1
     event_id = _XPU_FORWARD_BOUNDARY_SEEN
@@ -449,10 +529,7 @@ def _xpu_stage_boundary_rank_enabled(rank: str) -> bool:
 def _xpu_stage_boundary_should_print() -> tuple[bool, int, str]:
     global _XPU_STAGE_BOUNDARY_SEEN
     rank = _xpu_async_output_rank_label()
-    if (
-        not _XPU_STAGE_BOUNDARY_SYNC
-        or not _xpu_stage_boundary_rank_enabled(rank)
-    ):
+    if not _XPU_STAGE_BOUNDARY_SYNC or not _xpu_stage_boundary_rank_enabled(rank):
         return False, 0, rank
     _XPU_STAGE_BOUNDARY_SEEN += 1
     event_id = _XPU_STAGE_BOUNDARY_SEEN
@@ -512,8 +589,7 @@ def _xpu_async_output_record_boundary_event(event_key: str, device_type: str):
     )
     record_for_forward = _XPU_FORWARD_BOUNDARY_SYNC and is_forward_boundary
     record_for_stage = (
-        _XPU_STAGE_BOUNDARY_SYNC
-        and event_key in _XPU_STAGE_BOUNDARY_EVENTS
+        _XPU_STAGE_BOUNDARY_SYNC and event_key in _XPU_STAGE_BOUNDARY_EVENTS
     )
     if not (record_for_pre_sampler or record_for_forward or record_for_stage):
         return None
@@ -689,9 +765,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             self.async_copy_ready_event = _DeferredXpuOutputCopyEvent(self)
             copy_end_ns = time.perf_counter_ns()
             self._xpu_async_output_copy_submit_end_ns = copy_end_ns
-            self._xpu_async_output_copy_submit_ms = (
-                copy_end_ns - copy_start_ns
-            ) / 1e6
+            self._xpu_async_output_copy_submit_ms = (copy_end_ns - copy_start_ns) / 1e6
             return
 
         if (
@@ -715,9 +789,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             self.async_copy_ready_event = _CompletedCopyEvent()
             copy_end_ns = time.perf_counter_ns()
             self._xpu_async_output_copy_submit_end_ns = copy_end_ns
-            self._xpu_async_output_copy_submit_ms = (
-                copy_end_ns - copy_start_ns
-            ) / 1e6
+            self._xpu_async_output_copy_submit_ms = (copy_end_ns - copy_start_ns) / 1e6
             return
 
         reuse_requested = (
@@ -772,9 +844,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 self.async_copy_ready_event.record()
             copy_end_ns = time.perf_counter_ns()
             self._xpu_async_output_copy_submit_end_ns = copy_end_ns
-            self._xpu_async_output_copy_submit_ms = (
-                copy_end_ns - copy_start_ns
-            ) / 1e6
+            self._xpu_async_output_copy_submit_ms = (copy_end_ns - copy_start_ns) / 1e6
             return
 
         # Initiate the copy on a separate stream, but do not synchronize it.
@@ -825,13 +895,9 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         copy_submit_start_ns = getattr(
             self, "_xpu_async_output_copy_submit_start_ns", None
         )
-        copy_submit_end_ns = getattr(
-            self, "_xpu_async_output_copy_submit_end_ns", None
-        )
+        copy_submit_end_ns = getattr(self, "_xpu_async_output_copy_submit_end_ns", None)
         created_to_get_output_ms = (
-            (total_start_ns - created_ns) / 1e6
-            if isinstance(created_ns, int)
-            else None
+            (total_start_ns - created_ns) / 1e6 if isinstance(created_ns, int) else None
         )
         copy_start_to_get_output_ms = (
             (total_start_ns - copy_submit_start_ns) / 1e6
@@ -846,18 +912,15 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
         sync_start_ns = time.perf_counter_ns()
         device_timeline = getattr(self, "_xpu_async_output_device_timeline", {})
-        sync_stage_split_enabled = (
-            os.environ.get("VLLM_XPU_ASYNC_OUTPUT_SYNC_STAGE_SPLIT", "0") == "1"
-            and isinstance(device_timeline, dict)
-        )
+        sync_stage_split_enabled = os.environ.get(
+            "VLLM_XPU_ASYNC_OUTPUT_SYNC_STAGE_SPLIT", "0"
+        ) == "1" and isinstance(device_timeline, dict)
         pre_sampler_stage_sync_ms: dict[str, float] | None = None
         pre_sampler_device_elapsed_ms: dict[str, float | None] | None = None
         pre_sampler_metadata: dict[str, object] | None = None
-        sync_pre_sampler_split_enabled = (
-            os.environ.get("VLLM_XPU_ASYNC_OUTPUT_SYNC_PRE_SAMPLER_SPLIT", "0")
-            == "1"
-            and isinstance(device_timeline, dict)
-        )
+        sync_pre_sampler_split_enabled = os.environ.get(
+            "VLLM_XPU_ASYNC_OUTPUT_SYNC_PRE_SAMPLER_SPLIT", "0"
+        ) == "1" and isinstance(device_timeline, dict)
         stage_sample_end_sync_ms = None
         stage_state_update_sync_ms = None
         stage_bookkeeping_sync_ms = None
@@ -865,23 +928,19 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
         sampler_stage_sync_ms: dict[str, float] | None = None
         sampler_device_elapsed_ms: dict[str, float | None] | None = None
         sampler_metadata: dict[str, object] | None = None
-        sync_sampler_split_enabled = (
-            os.environ.get("VLLM_XPU_ASYNC_OUTPUT_SYNC_SAMPLER_SPLIT", "0") == "1"
-            and isinstance(device_timeline, dict)
-        )
+        sync_sampler_split_enabled = os.environ.get(
+            "VLLM_XPU_ASYNC_OUTPUT_SYNC_SAMPLER_SPLIT", "0"
+        ) == "1" and isinstance(device_timeline, dict)
         sync_split_enabled = (
-            (
-                os.environ.get("VLLM_XPU_ASYNC_OUTPUT_SYNC_SPLIT", "0") == "1"
-                or sync_stage_split_enabled
-                or sync_sampler_split_enabled
-                or sync_pre_sampler_split_enabled
-            )
-            and (
-                self._xpu_async_output_default_before_copy_event is not None
-                or sync_pre_sampler_split_enabled
-                or sync_sampler_split_enabled
-                or sync_stage_split_enabled
-            )
+            os.environ.get("VLLM_XPU_ASYNC_OUTPUT_SYNC_SPLIT", "0") == "1"
+            or sync_stage_split_enabled
+            or sync_sampler_split_enabled
+            or sync_pre_sampler_split_enabled
+        ) and (
+            self._xpu_async_output_default_before_copy_event is not None
+            or sync_pre_sampler_split_enabled
+            or sync_sampler_split_enabled
+            or sync_stage_split_enabled
         )
         default_ready_sync_ms = None
         copy_after_default_sync_ms = None
@@ -910,8 +969,8 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                         continue
                     pre_sampler_sync_start_ns = time.perf_counter_ns()
                     event.synchronize()
-                    pre_sampler_stage_sync_ms[timing_key] = (
-                        _xpu_async_output_ms_since(pre_sampler_sync_start_ns)
+                    pre_sampler_stage_sync_ms[timing_key] = _xpu_async_output_ms_since(
+                        pre_sampler_sync_start_ns
                     )
             if sync_sampler_split_enabled:
                 sampler_events = (
@@ -969,9 +1028,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 )
             copy_sync_start_ns = time.perf_counter_ns()
             self.async_copy_ready_event.synchronize()
-            copy_after_default_sync_ms = _xpu_async_output_ms_since(
-                copy_sync_start_ns
-            )
+            copy_after_default_sync_ms = _xpu_async_output_ms_since(copy_sync_start_ns)
         else:
             self.async_copy_ready_event.synchronize()
         sync_end_ns = time.perf_counter_ns()
@@ -1013,13 +1070,11 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
             if isinstance(device_timeline, dict)
             else None,
         )
-        device_pre_async_wrap_to_default_before_copy_ms = (
-            _xpu_async_output_elapsed_ms(
-                device_timeline.get("pre_async_wrap_event")
-                if isinstance(device_timeline, dict)
-                else None,
-                self._xpu_async_output_default_before_copy_event,
-            )
+        device_pre_async_wrap_to_default_before_copy_ms = _xpu_async_output_elapsed_ms(
+            device_timeline.get("pre_async_wrap_event")
+            if isinstance(device_timeline, dict)
+            else None,
+            self._xpu_async_output_default_before_copy_event,
         )
         device_copy_stream_entry_to_ready_ms = _xpu_async_output_elapsed_ms(
             self._xpu_async_output_copy_stream_entry_event,
@@ -1181,9 +1236,7 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 list_mode = "fast_scalar"
                 list_start_ns = time.perf_counter_ns()
                 with timed_region("gpu_model_runner.async_output_fast_list"):
-                    valid_sampled_token_ids = [
-                        [int(self.sampled_token_ids_cpu[0, 0])]
-                    ]
+                    valid_sampled_token_ids = [[int(self.sampled_token_ids_cpu[0, 0])]]
                 token_list_ms = _xpu_async_output_ms_since(list_start_ns)
             else:
                 list_mode = "tolist"
@@ -1231,18 +1284,14 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                     "event": "get_output",
                     "event_id": event_id,
                     "rank": rank,
-                    "object_id": getattr(
-                        self, "_xpu_async_output_object_id", None
-                    ),
+                    "object_id": getattr(self, "_xpu_async_output_object_id", None),
                     "copy_mode": self._xpu_async_output_copy_mode,
                     "copy_submit_ms": self._xpu_async_output_copy_submit_ms,
                     "created_to_get_output_ms": created_to_get_output_ms,
                     "copy_start_to_get_output_ms": copy_start_to_get_output_ms,
                     "copy_end_to_get_output_ms": copy_end_to_get_output_ms,
                     "copy_end_to_sync_done_ms": copy_end_to_sync_done_ms,
-                    "sync_pre_sampler_split_enabled": (
-                        sync_pre_sampler_split_enabled
-                    ),
+                    "sync_pre_sampler_split_enabled": (sync_pre_sampler_split_enabled),
                     "sync_stage_split_enabled": sync_stage_split_enabled,
                     "sync_sampler_split_enabled": sync_sampler_split_enabled,
                     "sync_split_enabled": sync_split_enabled,
@@ -1377,9 +1426,11 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
         async_output_copy_stream: torch.cuda.Stream,
     ):
         self._model_runner_output = model_runner_output
-        device_type = raw_pooler_output.device.type if isinstance(
-            raw_pooler_output, torch.Tensor
-        ) else "cuda"
+        device_type = (
+            raw_pooler_output.device.type
+            if isinstance(raw_pooler_output, torch.Tensor)
+            else "cuda"
+        )
 
         # Event on the copy stream so we can synchronize the non-blocking copy.
         self.async_copy_ready_event = _new_copy_event(device_type)
@@ -1487,6 +1538,11 @@ class GPUModelRunner(
             os.environ.get("VLLM_XPU_MODEL_INPUT_TRACE_MAX_LINES", "0") or "0"
         )
         self.xpu_model_input_trace_lines = 0
+        self.xpu_draft_fit_trace_file = os.environ.get("VLLM_XPU_DRAFT_FIT_TRACE_FILE")
+        self.xpu_draft_fit_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_DRAFT_FIT_TRACE_MAX_LINES", "0") or "0"
+        )
+        self.xpu_draft_fit_trace_lines = 0
         self.xpu_model_input_trace_rank = os.environ.get(
             "VLLM_XPU_MODEL_INPUT_TRACE_RANK", ""
         ).strip()
@@ -1510,15 +1566,10 @@ class GPUModelRunner(
             os.environ.get("VLLM_XPU_REPLAY_MICROSCOPE_TOPK", "8") or "8"
         )
         self.xpu_replay_microscope_min_tokens_no_spec = int(
-            os.environ.get(
-                "VLLM_XPU_REPLAY_MICROSCOPE_MIN_TOKENS_NO_SPEC", "0"
-            )
-            or "0"
+            os.environ.get("VLLM_XPU_REPLAY_MICROSCOPE_MIN_TOKENS_NO_SPEC", "0") or "0"
         )
         self.xpu_replay_microscope_max_tokens_no_spec = int(
-            os.environ.get(
-                "VLLM_XPU_REPLAY_MICROSCOPE_MAX_TOKENS_NO_SPEC", "-1"
-            )
+            os.environ.get("VLLM_XPU_REPLAY_MICROSCOPE_MAX_TOKENS_NO_SPEC", "-1")
             or "-1"
         )
         self.xpu_cow_worker_trace_file = os.environ.get(
@@ -1531,30 +1582,50 @@ class GPUModelRunner(
         self.xpu_cow_worker_trace_rank = os.environ.get(
             "VLLM_XPU_COW_WORKER_TRACE_RANK", ""
         ).strip()
+        self.xpu_spec_state_transition_trace_step_id = 0
         self._xpu_dummy_logit_indices_device: torch.Tensor | None = None
         self._xpu_dummy_logit_indices_cpu: torch.Tensor | None = None
+        self._xpu_dummy_logit_indices_key: tuple[int, ...] | None = None
+        self._xpu_dummy_logit_indices_cache: dict[tuple[int, ...], torch.Tensor] = {}
+        self._xpu_dummy_metadata_cache: dict[
+            tuple[tuple[int, ...], tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._xpu_dummy_static_graph_context = False
         try:
             self.tp_rank = get_tp_group().rank_in_group
         except Exception:
             self.tp_rank = int(os.environ.get("LOCAL_RANK", "0") or "0")
-        self.xpu_eagle_data_dump_dir = os.environ.get(
-            "VLLM_XPU_EAGLE_DATA_DUMP_DIR"
-        )
+        self.xpu_eagle_data_dump_dir = os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_DIR")
         self.xpu_eagle_data_dump_rank = int(
             os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_RANK", "0") or "0"
         )
         self.xpu_eagle_data_dump_max_steps = int(
             os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_MAX_STEPS", "0") or "0"
         )
-        self.xpu_eagle_data_dump_dtype = os.environ.get(
-            "VLLM_XPU_EAGLE_DATA_DUMP_DTYPE", "bfloat16"
-        ).strip().lower()
+        self.xpu_eagle_data_dump_dtype = (
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_DTYPE", "bfloat16").strip().lower()
+        )
         self.xpu_eagle_data_dump_single_token_only = (
-            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_SINGLE_TOKEN_ONLY", "1")
-            != "0"
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_SINGLE_TOKEN_ONLY", "1") != "0"
+        )
+        self.xpu_eagle_data_dump_full_context = (
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_FULL_CONTEXT", "0") == "1"
         )
         self.xpu_eagle_data_dump_step = 0
         self.xpu_eagle_data_dump_error_logged = False
+        self.xpu_eagle_data_dump_debug_file = os.environ.get(
+            "VLLM_XPU_EAGLE_DATA_DUMP_DEBUG_FILE"
+        )
+        self.xpu_eagle_data_dump_debug_max_lines = int(
+            os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_DEBUG_MAX_LINES", "200") or "200"
+        )
+        aux_layer_env = os.environ.get("VLLM_XPU_EAGLE_DATA_DUMP_AUX_LAYERS", "")
+        self.xpu_eagle_data_dump_aux_layers: tuple[int, ...] = ()
+        if aux_layer_env.strip():
+            self.xpu_eagle_data_dump_aux_layers = tuple(
+                int(part.strip()) for part in aux_layer_env.split(",") if part.strip()
+            )
+        self.xpu_eagle_data_dump_debug_lines = 0
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
         self.max_num_reqs = scheduler_config.max_num_seqs
 
@@ -1624,7 +1695,7 @@ class GPUModelRunner(
         # Encoder CUDA graph manager (initialized after model load if enabled)
         self.encoder_cudagraph_manager: EncoderCudaGraphManager | None = None
 
-        self.use_aux_hidden_state_outputs = False
+        self.use_aux_hidden_state_outputs = bool(self.xpu_eagle_data_dump_aux_layers)
         # Set up speculative decoding.
         # NOTE(Jiayi): currently we put the entire draft model on
         # the last PP rank. This is not ideal if there are many
@@ -1899,10 +1970,10 @@ class GPUModelRunner(
         self.xpu_decode_cudagraph_eager_seen_req_ids: set[str] = set()
         self.xpu_decode_cudagraph_eager_req_ids: set[str] = set()
         self.xpu_spec_decode_eager_replacement_recovery_req_ids: set[str] = set()
-        self.xpu_spec_decode_eager_replacement_recovery_remaining: dict[
-            str, int] = {}
+        self.xpu_spec_decode_eager_replacement_recovery_remaining: dict[str, int] = {}
         self.xpu_spec_decode_state_snapshots: dict[
-            str, list[tuple[torch.Tensor, int, torch.Tensor]]] = {}
+            str, list[tuple[torch.Tensor, int, torch.Tensor]]
+        ] = {}
 
         self.mm_budget = (
             MultiModalBudget(self.vllm_config, self.mm_registry)
@@ -2109,11 +2180,11 @@ class GPUModelRunner(
         return self._mamba_copy_bufs
 
     def _initialize_gdn_replayssm_spec_state(self) -> None:
-        if (
-            os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
-            .strip()
-            .lower()
-            not in ("1", "true", "yes", "on")
+        if os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+            "on",
         ):
             return
         if self.num_spec_tokens <= 0:
@@ -2134,18 +2205,17 @@ class GPUModelRunner(
             num_initialized += 1
         if num_initialized > 0:
             logger.info_once(
-                "Preallocated ReplaySSM spec rings for %d GDN layers "
-                "(max_spec_len=%d)",
+                "Preallocated ReplaySSM spec rings for %d GDN layers (max_spec_len=%d)",
                 num_initialized,
                 max_spec_len,
             )
 
     def _clear_gdn_replayssm_spec_dummy_state(self, reason: str) -> None:
-        if (
-            os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
-            .strip()
-            .lower()
-            not in ("1", "true", "yes", "on")
+        if os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "").strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+            "on",
         ):
             return
         if self.num_spec_tokens <= 0:
@@ -2326,9 +2396,7 @@ class GPUModelRunner(
             self.speculative_config is not None
             and self.speculative_config.use_ngram_gpu()
         )
-        has_ngram_gpu_buffers = is_ngram_gpu and hasattr(
-            self, "token_ids_gpu_tensor"
-        )
+        has_ngram_gpu_buffers = is_ngram_gpu and hasattr(self, "token_ids_gpu_tensor")
         if has_ngram_gpu_buffers:
             ngram_gpu_new_reqs: list[CachedRequestState] = []
 
@@ -2473,13 +2541,9 @@ class GPUModelRunner(
                     req_index=req_index,
                     extra={
                         "scheduled_cached_index": int(i),
-                        "scheduler_num_computed_tokens": int(
-                            num_computed_tokens
-                        ),
+                        "scheduler_num_computed_tokens": int(num_computed_tokens),
                         "scheduler_num_output_tokens": int(num_output_tokens),
-                        "resumed_from_preemption": bool(
-                            resumed_from_preemption
-                        ),
+                        "resumed_from_preemption": bool(resumed_from_preemption),
                         "new_block_ids_lens": None
                         if new_block_ids is None
                         else [len(ids) for ids in new_block_ids],
@@ -2542,9 +2606,7 @@ class GPUModelRunner(
                     req_index=req_index,
                     extra={
                         "scheduled_cached_index": int(i),
-                        "scheduler_num_computed_tokens": int(
-                            num_computed_tokens
-                        ),
+                        "scheduler_num_computed_tokens": int(num_computed_tokens),
                         "scheduled_spec_len": len(
                             scheduled_spec_tokens.get(req_id, ())
                         ),
@@ -2646,9 +2708,7 @@ class GPUModelRunner(
                     req_index=req_index,
                     extra={
                         "scheduled_cached_index": int(i),
-                        "scheduler_num_computed_tokens": int(
-                            num_computed_tokens
-                        ),
+                        "scheduler_num_computed_tokens": int(num_computed_tokens),
                         "new_block_ids_lens": None
                         if new_block_ids is None
                         else [len(ids) for ids in new_block_ids],
@@ -2742,16 +2802,12 @@ class GPUModelRunner(
                     prev_req_index = prev_req_id_to_index.get(req_id)
                     if prev_req_index is None:
                         continue
-                    if (
-                        os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
-                        .strip()
-                        .lower()
-                        in ("1", "true", "yes", "on")
-                    ):
+                    if os.environ.get(
+                        "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", ""
+                    ).strip().lower() in ("1", "true", "yes", "on"):
                         num_accepted = valid_sampled_token_count[prev_req_index]
                     else:
-                        num_accepted = (
-                            valid_sampled_token_count[prev_req_index] - 1)
+                        num_accepted = valid_sampled_token_count[prev_req_index] - 1
                     correction = optimistic_num_accepted - num_accepted
                     req_state.num_computed_tokens -= correction
                     cur_req_index = self.input_batch.req_id_to_index.get(req_id)
@@ -2769,47 +2825,27 @@ class GPUModelRunner(
             return None
 
     def _xpu_spec_replay_state_restore_enabled(self) -> bool:
-        return (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RESTORE_REPLAYED_GDN_STATE", ""
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        return os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RESTORE_REPLAYED_GDN_STATE", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
 
     def _xpu_draft_full_reject_state_restore_enabled(self) -> bool:
-        return (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_REJECT_GDN_STATE",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        return os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_REJECT_GDN_STATE",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
 
     def _xpu_draft_partial_reject_state_restore_enabled(self) -> bool:
-        return (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_PARTIAL_REJECT_GDN_STATE",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        return os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_PARTIAL_REJECT_GDN_STATE",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
 
     def _xpu_draft_full_accept_state_restore_enabled(self) -> bool:
-        return (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        return os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
 
     def _xpu_mamba_snapshot_records(
         self,
@@ -2832,7 +2868,8 @@ class GPUModelRunner(
             if include_current:
                 try:
                     record["current"] = self._cow_worker_tensor_head(
-                        state[int(block_id)], limit=8)
+                        state[int(block_id)], limit=8
+                    )
                 except Exception as exc:
                     record["current_error"] = repr(exc)
             records.append(record)
@@ -2859,9 +2896,9 @@ class GPUModelRunner(
                 if block_index >= len(block_ids):
                     continue
                 block_id = int(block_ids[block_index])
-                layer_names = (
-                    self.kv_cache_config.kv_cache_groups[
-                        mamba_group_id].layer_names)
+                layer_names = self.kv_cache_config.kv_cache_groups[
+                    mamba_group_id
+                ].layer_names
                 for layer_name in layer_names:
                     attention = forward_context[layer_name]
                     for state_idx, state in enumerate(attention.kv_cache):
@@ -2874,7 +2911,8 @@ class GPUModelRunner(
                             "state_shape": list(state.shape),
                             "state_dtype": str(state.dtype),
                             "saved": self._cow_worker_tensor_head(
-                                state[block_id].detach(), limit=8),
+                                state[block_id].detach(), limit=8
+                            ),
                         }
                         records.append(record)
                         if len(records) >= limit:
@@ -2904,8 +2942,7 @@ class GPUModelRunner(
             mamba_group_ids = copy_bufs.mamba_group_ids
             forward_context = self.compilation_config.static_forward_context
             self.xpu_spec_decode_state_snapshots.clear()
-            for req_index, req_id in enumerate(
-                    self.input_batch.req_ids[:num_reqs]):
+            for req_index, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                 if (
                     req_id is None
                     or not scheduler_output.scheduled_spec_decode_tokens.get(req_id)
@@ -2922,17 +2959,13 @@ class GPUModelRunner(
                     if state_idx >= len(block_ids):
                         continue
                     block_id = int(block_ids[state_idx])
-                    layer_names = (
-                        self.kv_cache_config.kv_cache_groups[
-                            mamba_group_id
-                        ].layer_names
-                    )
+                    layer_names = self.kv_cache_config.kv_cache_groups[
+                        mamba_group_id
+                    ].layer_names
                     for layer_name in layer_names:
                         attention = forward_context[layer_name]
                         for state in attention.kv_cache:
-                            snapshots.append(
-                                (state, block_id, state[block_id].clone())
-                            )
+                            snapshots.append((state, block_id, state[block_id].clone()))
                 if snapshots:
                     self.xpu_spec_decode_state_snapshots[req_id_str] = snapshots
                     if self._xpu_cow_worker_trace_enabled():
@@ -2946,18 +2979,16 @@ class GPUModelRunner(
                                 "num_reqs": int(num_reqs),
                                 "state_idx": int(state_idx),
                                 "mamba_group_ids": [
-                                    int(group_id)
-                                    for group_id in mamba_group_ids
+                                    int(group_id) for group_id in mamba_group_ids
                                 ],
                                 "snapshot_count": len(snapshots),
-                                "snapshots":
-                                self._xpu_mamba_snapshot_records(
-                                    snapshots, include_current=False),
+                                "snapshots": self._xpu_mamba_snapshot_records(
+                                    snapshots, include_current=False
+                                ),
                             },
                         )
         except Exception:
-            logger.exception(
-                "Failed to snapshot XPU speculative GDN/Mamba state")
+            logger.exception("Failed to snapshot XPU speculative GDN/Mamba state")
 
     def _xpu_restore_mamba_running_states_for_replay(
         self,
@@ -2972,15 +3003,10 @@ class GPUModelRunner(
             or xpu_suppressed_replacement_mask is None
         ):
             return
-        replay_suppressed_replacement_accepted = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        replay_suppressed_replacement_accepted = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
         if not replay_suppressed_replacement_accepted:
             return
         try:
@@ -2991,15 +3017,13 @@ class GPUModelRunner(
                     or not _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
                 ):
                     continue
-                snapshots = self.xpu_spec_decode_state_snapshots.pop(
-                    str(req_id), None)
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
                 if not snapshots:
                     continue
                 for state, block_id, saved in snapshots:
                     state[block_id].copy_(saved)
         except Exception:
-            logger.exception(
-                "Failed to restore XPU speculative GDN/Mamba state")
+            logger.exception("Failed to restore XPU speculative GDN/Mamba state")
         finally:
             for req_id in scheduler_output.scheduled_spec_decode_tokens:
                 self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
@@ -3023,8 +3047,8 @@ class GPUModelRunner(
             for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                 if req_id is None:
                     continue
-                scheduled_spec_ids = (
-                    scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                scheduled_spec_ids = scheduler_output.scheduled_spec_decode_tokens.get(
+                    req_id
                 )
                 if not scheduled_spec_ids:
                     continue
@@ -3061,16 +3085,15 @@ class GPUModelRunner(
                             extra={
                                 "num_reqs": int(num_reqs),
                                 "accepted_count": int(accepted_count),
-                                "scheduled_spec_ids":
-                                list(scheduled_spec_ids),
-                                "accepted_row": accepted_row.detach().to(
-                                    "cpu").tolist(),
+                                "scheduled_spec_ids": list(scheduled_spec_ids),
+                                "accepted_row": accepted_row.detach()
+                                .to("cpu")
+                                .tolist(),
                             },
                         )
                     continue
 
-                snapshots = self.xpu_spec_decode_state_snapshots.pop(
-                    str(req_id), None)
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
                 if not snapshots:
                     if self._xpu_cow_worker_trace_enabled():
                         self._trace_xpu_cow_worker_event(
@@ -3082,10 +3105,10 @@ class GPUModelRunner(
                             extra={
                                 "num_reqs": int(num_reqs),
                                 "accepted_count": int(accepted_count),
-                                "scheduled_spec_ids":
-                                list(scheduled_spec_ids),
-                                "accepted_row": accepted_row.detach().to(
-                                    "cpu").tolist(),
+                                "scheduled_spec_ids": list(scheduled_spec_ids),
+                                "accepted_row": accepted_row.detach()
+                                .to("cpu")
+                                .tolist(),
                             },
                         )
                     continue
@@ -3100,12 +3123,11 @@ class GPUModelRunner(
                             "num_reqs": int(num_reqs),
                             "accepted_count": int(accepted_count),
                             "scheduled_spec_ids": list(scheduled_spec_ids),
-                            "accepted_row": accepted_row.detach().to(
-                                "cpu").tolist(),
+                            "accepted_row": accepted_row.detach().to("cpu").tolist(),
                             "snapshot_count": len(snapshots),
-                            "snapshots":
-                            self._xpu_mamba_snapshot_records(
-                                snapshots, include_current=True),
+                            "snapshots": self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True
+                            ),
                         },
                     )
                 for state, block_id, saved in snapshots:
@@ -3122,9 +3144,9 @@ class GPUModelRunner(
                             "accepted_count": int(accepted_count),
                             "scheduled_spec_ids": list(scheduled_spec_ids),
                             "snapshot_count": len(snapshots),
-                            "snapshots":
-                            self._xpu_mamba_snapshot_records(
-                                snapshots, include_current=True),
+                            "snapshots": self._xpu_mamba_snapshot_records(
+                                snapshots, include_current=True
+                            ),
                         },
                     )
                 if corrected_counts is accepted_token_counts:
@@ -3136,8 +3158,7 @@ class GPUModelRunner(
                 restored_req_ids.add(str(req_id))
             return corrected_counts, restored_req_ids
         except Exception:
-            logger.exception(
-                "Failed to restore draft partial-reject GDN/Mamba state")
+            logger.exception("Failed to restore draft partial-reject GDN/Mamba state")
             return accepted_token_counts, restored_req_ids
 
     def _xpu_restore_mamba_running_states_for_draft_full_accept(
@@ -3159,8 +3180,8 @@ class GPUModelRunner(
             for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                 if req_id is None:
                     continue
-                scheduled_spec_ids = (
-                    scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+                scheduled_spec_ids = scheduler_output.scheduled_spec_decode_tokens.get(
+                    req_id
                 )
                 if not scheduled_spec_ids:
                     continue
@@ -3176,22 +3197,20 @@ class GPUModelRunner(
                     device=output_token_ids.device,
                 )
                 accepted_row = output_token_ids[i, :accepted_count]
-                direct_full_accept = (
-                    accepted_count == len(scheduled_spec_ids)
-                    and torch.equal(accepted_row, scheduled_tensor)
-                )
+                direct_full_accept = accepted_count == len(
+                    scheduled_spec_ids
+                ) and torch.equal(accepted_row, scheduled_tensor)
                 shifted_full_accept = (
                     len(scheduled_spec_ids) > 1
                     and accepted_count == len(scheduled_spec_ids) - 1
                     and torch.equal(
                         accepted_row,
-                        scheduled_tensor[1:1 + accepted_count],
+                        scheduled_tensor[1 : 1 + accepted_count],
                     )
                 )
                 if not direct_full_accept and not shifted_full_accept:
                     continue
-                snapshots = self.xpu_spec_decode_state_snapshots.pop(
-                    str(req_id), None)
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
                 if not snapshots:
                     if self._xpu_cow_worker_trace_enabled():
                         self._trace_xpu_cow_worker_event(
@@ -3204,10 +3223,10 @@ class GPUModelRunner(
                                 "num_reqs": int(num_reqs),
                                 "accepted_count": int(accepted_count),
                                 "scheduled_spec_ids": list(scheduled_spec_ids),
-                                "accepted_row": accepted_row.detach().to(
-                                    "cpu").tolist(),
-                                "shifted_full_accept": bool(
-                                    shifted_full_accept),
+                                "accepted_row": accepted_row.detach()
+                                .to("cpu")
+                                .tolist(),
+                                "shifted_full_accept": bool(shifted_full_accept),
                             },
                         )
                     continue
@@ -3222,12 +3241,12 @@ class GPUModelRunner(
                             "num_reqs": int(num_reqs),
                             "accepted_count": int(accepted_count),
                             "scheduled_spec_ids": list(scheduled_spec_ids),
-                            "accepted_row": accepted_row.detach().to(
-                                "cpu").tolist(),
+                            "accepted_row": accepted_row.detach().to("cpu").tolist(),
                             "shifted_full_accept": bool(shifted_full_accept),
                             "snapshot_count": len(snapshots),
                             "snapshots": self._xpu_mamba_snapshot_records(
-                                snapshots, include_current=True),
+                                snapshots, include_current=True
+                            ),
                         },
                     )
                 for state, block_id, saved in snapshots:
@@ -3246,7 +3265,8 @@ class GPUModelRunner(
                             "shifted_full_accept": bool(shifted_full_accept),
                             "snapshot_count": len(snapshots),
                             "snapshots": self._xpu_mamba_snapshot_records(
-                                snapshots, include_current=True),
+                                snapshots, include_current=True
+                            ),
                         },
                     )
                 if corrected_counts is accepted_token_counts:
@@ -3255,8 +3275,7 @@ class GPUModelRunner(
                 restored_req_ids.add(str(req_id))
             return corrected_counts, restored_req_ids
         except Exception:
-            logger.exception(
-                "Failed to restore draft full-accept GDN/Mamba state")
+            logger.exception("Failed to restore draft full-accept GDN/Mamba state")
             return accepted_token_counts, restored_req_ids
 
     def _xpu_restore_mamba_running_states_for_draft_full_reject(
@@ -3285,8 +3304,7 @@ class GPUModelRunner(
                     accepted_count = 1
                 if accepted_count != 0:
                     continue
-                snapshots = self.xpu_spec_decode_state_snapshots.pop(
-                    str(req_id), None)
+                snapshots = self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
                 if not snapshots:
                     continue
                 for state, block_id, saved in snapshots:
@@ -3300,12 +3318,187 @@ class GPUModelRunner(
                 corrected_counts[i] = 1
             return corrected_counts
         except Exception:
-            logger.exception(
-                "Failed to restore draft full-reject GDN/Mamba state")
+            logger.exception("Failed to restore draft full-reject GDN/Mamba state")
             return accepted_token_counts
         finally:
             for req_id in scheduler_output.scheduled_spec_decode_tokens:
                 self.xpu_spec_decode_state_snapshots.pop(str(req_id), None)
+
+    def _xpu_commit_ddtree_winner(
+        self,
+        path_indices: torch.Tensor | None,
+        winner_indices: torch.Tensor | None,
+    ) -> set[str]:
+        if path_indices is None or winner_indices is None:
+            return set()
+        if len(self.input_batch.req_ids) != 1:
+            raise NotImplementedError(
+                "The first DDTree cache commit supports one request"
+            )
+        if os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            raise ValueError("DDTree owns GDN state forks and cannot use ReplaySSM")
+
+        valid_path = path_indices[0][path_indices[0] >= 0]
+        winner = int(winner_indices[0].item())
+        state_indices_by_group = self._xpu_ddtree_gdn_state_indices_by_group
+        base_state_index_by_group = self._xpu_ddtree_gdn_base_state_index_by_group
+        if not state_indices_by_group or not base_state_index_by_group:
+            raise RuntimeError("Missing DDTree GDN state indices after target forward")
+
+        commit_sync = os.environ.get(
+            "VLLM_XPU_DDTREE_COMMIT_SYNC", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        if commit_sync:
+            torch.xpu.synchronize()
+
+        forward_context = self.compilation_config.static_forward_context
+        for gid, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
+            if not isinstance(kv_cache_group.kv_cache_spec, MambaSpec):
+                continue
+            state_indices = state_indices_by_group[gid]
+            base_state_index = base_state_index_by_group[gid]
+            source_state = int(state_indices[winner].item())
+            destination_state = int(base_state_index[0].item())
+            for layer_name in kv_cache_group.layer_names:
+                layer = forward_context[layer_name]
+                for state in layer.kv_cache:
+                    state[destination_state].copy_(state[source_state])
+
+        slot_mappings = self._xpu_ddtree_slot_mappings_by_group
+        if slot_mappings is None:
+            raise RuntimeError("Missing DDTree physical slot mappings")
+        accepted_depth = int(valid_path.numel())
+        if accepted_depth:
+            native_kv_copy = os.environ.get(
+                "VLLM_XPU_DDTREE_NATIVE_KV_COPY", "0"
+            ).strip().lower() in ("1", "true", "yes", "on")
+            for gid, attn_groups in enumerate(self.attn_groups):
+                mapping = slot_mappings.get(gid)
+                if mapping is None:
+                    continue
+                source_slots = mapping.index_select(0, valid_path.to(torch.long))
+                destination_slots = mapping[1 : accepted_depth + 1]
+                if not native_kv_copy:
+                    source_slot_list = source_slots.detach().cpu().tolist()
+                    destination_slot_list = destination_slots.detach().cpu().tolist()
+                for attn_group in attn_groups:
+                    if attn_group.backend.get_name() != "TREE_ATTN":
+                        continue
+                    for layer_name in attn_group.layer_names:
+                        kv_cache = forward_context[layer_name].kv_cache
+                        if native_kv_copy:
+                            torch.ops._xpu_C.kv_cache_copy_slots(
+                                kv_cache,
+                                source_slots.to(torch.long),
+                                destination_slots.to(torch.long),
+                            )
+                            continue
+                        block_size = kv_cache.shape[2]
+                        for source_slot, destination_slot in zip(
+                            source_slot_list, destination_slot_list
+                        ):
+                            source_block, source_offset = divmod(
+                                int(source_slot), block_size
+                            )
+                            destination_block, destination_offset = divmod(
+                                int(destination_slot), block_size
+                            )
+                            staged = kv_cache[:, source_block, source_offset].clone()
+                            kv_cache[:, destination_block, destination_offset].copy_(
+                                staged
+                            )
+
+        if commit_sync:
+            torch.xpu.synchronize()
+
+        trace_file = os.environ.get("VLLM_XPU_DDTREE_COMMIT_TRACE_FILE")
+        if trace_file:
+            try:
+                record = {
+                    "ts": time.time(),
+                    "req_id": str(self.input_batch.req_ids[0]),
+                    "num_computed_tokens": int(
+                        self.input_batch.num_computed_tokens_cpu[0]
+                    ),
+                    "path_indices": [
+                        int(index) for index in valid_path.detach().cpu().tolist()
+                    ],
+                    "winner_index": winner,
+                    "accepted_depth": accepted_depth,
+                    "gdn_state_indices_by_group": {
+                        str(gid): [
+                            int(index) for index in indices.detach().cpu().tolist()
+                        ]
+                        for gid, indices in state_indices_by_group.items()
+                    },
+                    "gdn_base_state_index_by_group": {
+                        str(gid): int(indices[0].item())
+                        for gid, indices in base_state_index_by_group.items()
+                    },
+                    "slot_mappings_by_group": {
+                        str(gid): [
+                            int(index) for index in mapping.detach().cpu().tolist()
+                        ]
+                        for gid, mapping in slot_mappings.items()
+                    },
+                }
+                with open(trace_file, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record, sort_keys=True) + "\n")
+            except Exception:
+                logger.exception("Failed to write DDTree commit trace")
+
+        return {str(self.input_batch.req_ids[0])}
+
+    def _xpu_dump_ddtree_target_context(
+        self,
+        *,
+        target_token_ids: torch.Tensor,
+        target_positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        path_indices: torch.Tensor | None,
+        num_rejected_tokens_gpu: torch.Tensor | None,
+    ) -> None:
+        """Dump the compacted target rows passed to DFlash for diagnostics."""
+
+        dump_dir = os.environ.get("VLLM_XPU_DDTREE_TARGET_HIDDEN_DUMP_DIR")
+        if not dump_dir:
+            return
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            step = int(getattr(self, "_xpu_ddtree_target_hidden_dump_step", 0))
+            self._xpu_ddtree_target_hidden_dump_step = step + 1
+            payload = {
+                "req_id": str(self.input_batch.req_ids[0]),
+                "num_computed_tokens": int(
+                    self.input_batch.num_computed_tokens_cpu[0]
+                ),
+                "target_token_ids": target_token_ids.detach().to("cpu"),
+                "target_positions": target_positions.detach().to("cpu"),
+                "target_hidden_states": target_hidden_states.detach()
+                .to(torch.bfloat16)
+                .to("cpu"),
+                "path_indices": (
+                    path_indices.detach().to("cpu")
+                    if path_indices is not None
+                    else None
+                ),
+                "num_rejected_tokens": (
+                    num_rejected_tokens_gpu.detach().to("cpu")
+                    if num_rejected_tokens_gpu is not None
+                    else None
+                ),
+            }
+            torch.save(
+                payload,
+                os.path.join(dump_dir, f"step-{os.getpid()}-{step:08d}.pt"),
+            )
+        except Exception:
+            logger.exception("Failed to dump DDTree target context")
 
     def _update_states_after_model_execute(
         self,
@@ -3313,6 +3506,8 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         xpu_suppressed_bonus_mask: torch.Tensor | None = None,
         xpu_suppressed_replacement_mask: torch.Tensor | None = None,
+        ddtree_path_indices: torch.Tensor | None = None,
+        ddtree_winner_indices: torch.Tensor | None = None,
     ) -> None:
         """Update the cached states after model execution.
 
@@ -3333,7 +3528,63 @@ class GPUModelRunner(
         # tokens gives us the first -1 position (i.e., number of accepted).
         num_reqs = output_token_ids.size(0)
         accepted_token_counts = (output_token_ids != -1).sum(dim=1)
+        raw_accepted_token_counts = accepted_token_counts.clone()
+        ddtree_committed_req_ids = self._xpu_commit_ddtree_winner(
+            ddtree_path_indices, ddtree_winner_indices
+        )
+        if ddtree_committed_req_ids:
+            # The exact winner state is already in the running slot. Keep the
+            # next Mamba preprocess neutral; the target-owned tail remains an
+            # ordinary uncomputed next token.
+            accepted_token_counts[: len(ddtree_committed_req_ids)] = 1
         scheduled_spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
+        spec_state_trace_step_id: int | None = None
+        if self._xpu_cow_worker_trace_enabled():
+            self.xpu_spec_state_transition_trace_step_id += 1
+            spec_state_trace_step_id = self.xpu_spec_state_transition_trace_step_id
+            try:
+                output_rows = []
+                raw_counts_cpu = raw_accepted_token_counts.detach().cpu()
+                for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                    row = output_token_ids[i].detach().cpu().tolist()
+                    output_rows.append(
+                        {
+                            "row": int(i),
+                            "req_id": None if req_id is None else str(req_id),
+                            "raw_accepted_count": int(raw_counts_cpu[i].item()),
+                            "output_token_ids": [
+                                int(tok)
+                                for tok in row
+                                if int(tok) != int(PLACEHOLDER_TOKEN_ID)
+                            ],
+                            "scheduled_spec_ids": list(
+                                scheduled_spec_decode_tokens.get(req_id, ())
+                                if req_id is not None
+                                else ()
+                            ),
+                            "num_tokens_no_spec": int(
+                                self.input_batch.num_tokens_no_spec[i]
+                            ),
+                            "num_computed_tokens_cpu": int(
+                                self.input_batch.num_computed_tokens_cpu[i]
+                            ),
+                            "num_accepted_tokens_cpu": int(
+                                self.input_batch.num_accepted_tokens_cpu[i]
+                            ),
+                        }
+                    )
+                self._trace_xpu_cow_worker_event(
+                    stage="mamba_state_update_begin",
+                    scheduler_output=scheduler_output,
+                    extra={
+                        "spec_state_trace_step_id": int(spec_state_trace_step_id),
+                        "num_reqs": int(num_reqs),
+                        "rows": output_rows,
+                    },
+                )
+            except Exception:
+                logger.exception("Failed to trace XPU spec state update begin")
+        _xpu_sync_debug_stage("after_accepted_count")
         accepted_token_counts, draft_partial_restore_req_ids = (
             self._xpu_restore_mamba_running_states_for_draft_partial_reject(
                 scheduler_output,
@@ -3362,24 +3613,14 @@ class GPUModelRunner(
                 num_reqs,
             )
         )
-        draft_only_full_accept_placeholder = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        draft_only_full_accept_gdn_visible_count = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_GDN_VISIBLE_COUNT",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        draft_only_full_accept_placeholder = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
+        draft_only_full_accept_gdn_visible_count = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_GDN_VISIBLE_COUNT",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
         if (
             draft_only_full_accept_placeholder
             and scheduled_spec_decode_tokens
@@ -3410,15 +3651,11 @@ class GPUModelRunner(
                 )
                 shifted_accept = (
                     accepted_count < num_scheduled_spec_ids
-                    and torch.equal(
-                        accepted_row,
-                        full_expected[1:1 + accepted_count])
+                    and torch.equal(accepted_row, full_expected[1 : 1 + accepted_count])
                 )
                 if direct_accept or shifted_accept:
                     visible_accepted = (
-                        accepted_count + 1
-                        if shifted_accept
-                        else accepted_count
+                        accepted_count + 1 if shifted_accept else accepted_count
                     )
                     # Draft-only placeholder rows can sample the scheduled
                     # draft group directly or, after a lookahead placeholder,
@@ -3461,47 +3698,33 @@ class GPUModelRunner(
                             extra={
                                 "accepted_count": int(accepted_count),
                                 "visible_accepted": int(visible_accepted),
-                                "corrected_count": int(
-                                    corrected_counts[i].item()),
+                                "corrected_count": int(corrected_counts[i].item()),
                                 "gdn_visible_count": bool(
-                                    draft_only_full_accept_gdn_visible_count),
+                                    draft_only_full_accept_gdn_visible_count
+                                ),
                                 "direct_accept": bool(direct_accept),
                                 "shifted_accept": bool(shifted_accept),
-                                "scheduled_spec_ids":
-                                list(scheduled_spec_ids),
-                                "running_block_snapshots":
-                                self._xpu_mamba_block_snapshot_records(
-                                    str(req_id), 0, limit=8),
-                                "visible_slot_index": int(
-                                    visible_slot_index),
-                                "visible_slot_snapshots":
-                                self._xpu_mamba_block_snapshot_records(
-                                    str(req_id),
-                                    visible_slot_index,
-                                    limit=8),
-                                "plus_one_slot_index": int(
-                                    plus_one_slot_index),
-                                "plus_one_slot_snapshots":
-                                self._xpu_mamba_block_snapshot_records(
-                                    str(req_id),
-                                    plus_one_slot_index,
-                                    limit=8),
+                                "scheduled_spec_ids": list(scheduled_spec_ids),
+                                "running_block_snapshots": self._xpu_mamba_block_snapshot_records(
+                                    str(req_id), 0, limit=8
+                                ),
+                                "visible_slot_index": int(visible_slot_index),
+                                "visible_slot_snapshots": self._xpu_mamba_block_snapshot_records(
+                                    str(req_id), visible_slot_index, limit=8
+                                ),
+                                "plus_one_slot_index": int(plus_one_slot_index),
+                                "plus_one_slot_snapshots": self._xpu_mamba_block_snapshot_records(
+                                    str(req_id), plus_one_slot_index, limit=8
+                                ),
                             },
                         )
             accepted_token_counts = corrected_counts
-        replay_suppressed_replacement_accepted = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        replay_suppressed_replacement_accepted = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
         if (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", ""
-            )
+            os.environ.get("VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", "")
             .strip()
             .lower()
             in ("1", "true", "yes", "on")
@@ -3523,14 +3746,10 @@ class GPUModelRunner(
                     self.xpu_spec_decode_eager_replacement_recovery_req_ids.add(
                         str(req_id)
                     )
-                    if (
-                        replay_suppressed_replacement_accepted
-                        and os.environ.get(
-                            "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
-                            "",
-                        ).strip().lower()
-                        in ("1", "true", "yes", "on")
-                    ):
+                    if replay_suppressed_replacement_accepted and os.environ.get(
+                        "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
+                        "",
+                    ).strip().lower() in ("1", "true", "yes", "on"):
                         # The scheduler will replay the accepted prefix plus
                         # the suppressed replacement as single-token decode
                         # steps. Keep every one of those recovery steps eager:
@@ -3538,9 +3757,28 @@ class GPUModelRunner(
                         # follow-up decode can leave GDN recurrent state
                         # inconsistent with no-spec sequential replay.
                         try:
-                            remaining = int(accepted_token_counts[i].item())
+                            accepted = int(accepted_token_counts[i].item())
                         except Exception:
-                            remaining = 1
+                            accepted = 0
+                        try:
+                            extra = max(
+                                0,
+                                int(
+                                    os.environ.get(
+                                        "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_EXTRA_STEPS",
+                                        "0",
+                                    )
+                                    or 0
+                                ),
+                            )
+                        except ValueError:
+                            extra = 0
+                        # The scheduler replays accepted draft tokens plus the
+                        # target-owned replacement token. The previous counter
+                        # only covered the accepted prefix, allowing the
+                        # replacement recovery step itself to re-enter captured
+                        # decode and recreate the partial-reject truncation.
+                        remaining = accepted + 1 + extra
                         self.xpu_spec_decode_eager_replacement_recovery_remaining[
                             str(req_id)
                         ] = max(1, remaining)
@@ -3564,18 +3802,16 @@ class GPUModelRunner(
                     # bias and can poison the replayed recovery state.
                     corrected_counts[i] = 1
             accepted_token_counts = corrected_counts
-        xpu_legacy_accepted_draft_only = (
-            os.environ.get(
-                "VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY_LEGACY_SUBTRACT", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        xpu_legacy_accepted_draft_only = os.environ.get(
+            "VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY_LEGACY_SUBTRACT", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
         if os.environ.get("VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY") in (
             "1",
             "true",
             "TRUE",
-        ) and os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "").strip().lower() not in (
+        ) and os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", ""
+        ).strip().lower() not in (
             "1",
             "true",
             "yes",
@@ -3590,39 +3826,222 @@ class GPUModelRunner(
                 logger.warning_once(
                     "Ignoring VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY; set "
                     "VLLM_XPU_GDN_SPEC_ACCEPTED_DRAFT_ONLY_LEGACY_SUBTRACT=1 "
-                    "only to reproduce rejected historical diagnostics.")
+                    "only to reproduce rejected historical diagnostics."
+                )
             elif scheduled_spec_decode_tokens:
                 corrected_counts = accepted_token_counts.clone()
                 for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
                     if scheduled_spec_decode_tokens.get(req_id):
-                        suppressed_target_owned = (
-                            _xpu_mask_row_true(xpu_suppressed_bonus_mask, i)
-                            or _xpu_mask_row_true(
-                                xpu_suppressed_replacement_mask, i)
-                        )
+                        suppressed_target_owned = _xpu_mask_row_true(
+                            xpu_suppressed_bonus_mask, i
+                        ) or _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
                         if suppressed_target_owned:
                             continue
                         corrected_counts[i] = torch.clamp(
                             corrected_counts[i] - 1, min=0
                         )
                 accepted_token_counts = corrected_counts
-        self.num_accepted_tokens.gpu[:num_reqs] = accepted_token_counts
-        skip_replayssm_commit_req_ids: set[str] | None = None
-        if draft_partial_restore_req_ids or draft_full_accept_restore_req_ids:
-            skip_replayssm_commit_req_ids = set(draft_partial_restore_req_ids)
-            skip_replayssm_commit_req_ids.update(
-                draft_full_accept_restore_req_ids)
-        mamba_utils.commit_gdn_replayssm_after_verify(
-            scheduler_output,
-            self.kv_cache_config,
-            self.input_batch,
-            self.requests,
-            self.mamba_state_idx,
-            self.compilation_config.static_forward_context,
-            self.num_accepted_tokens.gpu[:num_reqs],
-            num_reqs,
-            skip_req_ids=skip_replayssm_commit_req_ids,
+        native_prefix_base_replacement_prefix_counts = (
+            os.environ.get(
+                "VLLM_XPU_GDN_NATIVE_SPEC_REPLACEMENT_PREFIX_STATE_COUNTS", ""
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and os.environ.get("VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "").strip().lower()
+            not in ("1", "true", "yes", "on")
+            and bool(scheduled_spec_decode_tokens)
         )
+        if native_prefix_base_replacement_prefix_counts:
+            corrected_counts = accepted_token_counts.clone()
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if req_id is None:
+                    continue
+                scheduled_spec_ids = scheduled_spec_decode_tokens.get(req_id)
+                if not scheduled_spec_ids:
+                    continue
+                num_draft_tokens = len(scheduled_spec_ids)
+                if num_draft_tokens <= 0:
+                    continue
+                try:
+                    visible_count = int(accepted_token_counts[i].item())
+                except Exception:
+                    visible_count = 0
+                if visible_count <= 0:
+                    corrected_counts[i] = 0
+                    continue
+                if visible_count <= num_draft_tokens:
+                    # Replacement row: visible tokens are accepted drafts plus
+                    # one target-owned replacement. Native prefix-base GDN
+                    # state columns represent the processed draft prefix; the
+                    # replacement is the next input and must not select a
+                    # speculative draft-state column.
+                    corrected_counts[i] = max(0, visible_count - 1)
+            if self._xpu_cow_worker_trace_enabled():
+                try:
+                    self._trace_xpu_cow_worker_event(
+                        stage="mamba_native_prefix_base_replacement_prefix_counts",
+                        scheduler_output=scheduler_output,
+                        extra={
+                            "num_reqs": int(num_reqs),
+                            "raw_visible_counts": [
+                                int(x)
+                                for x in accepted_token_counts.detach()
+                                .cpu()[:num_reqs]
+                                .tolist()
+                            ],
+                            "corrected_state_counts": [
+                                int(x)
+                                for x in corrected_counts.detach()
+                                .cpu()[:num_reqs]
+                                .tolist()
+                            ],
+                        },
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to trace native prefix-base GDN state counts"
+                    )
+            accepted_token_counts = corrected_counts
+        self.num_accepted_tokens.gpu[:num_reqs] = accepted_token_counts
+        if (
+            spec_state_trace_step_id is not None
+            and self._xpu_cow_worker_trace_enabled()
+        ):
+            try:
+                final_counts_cpu = accepted_token_counts.detach().cpu()
+                raw_counts_cpu = raw_accepted_token_counts.detach().cpu()
+                rows = []
+                for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                    scheduled_spec_ids = (
+                        scheduled_spec_decode_tokens.get(req_id, ())
+                        if req_id is not None
+                        else ()
+                    )
+                    suppress_bonus = _xpu_mask_row_true(xpu_suppressed_bonus_mask, i)
+                    suppress_replacement = _xpu_mask_row_true(
+                        xpu_suppressed_replacement_mask, i
+                    )
+                    raw_count = int(raw_counts_cpu[i].item())
+                    draft_prefix_count_candidate = raw_count
+                    if suppress_replacement:
+                        draft_prefix_count_candidate = max(0, raw_count - 1)
+                    elif suppress_bonus:
+                        draft_prefix_count_candidate = min(
+                            raw_count, len(scheduled_spec_ids)
+                        )
+                    output_row = output_token_ids[i].detach().cpu().tolist()
+                    rows.append(
+                        {
+                            "row": int(i),
+                            "req_id": None if req_id is None else str(req_id),
+                            "raw_accepted_count": raw_count,
+                            "final_accepted_count": int(final_counts_cpu[i].item()),
+                            "draft_prefix_count_candidate": int(
+                                draft_prefix_count_candidate
+                            ),
+                            "suppressed_bonus": bool(suppress_bonus),
+                            "suppressed_replacement": bool(suppress_replacement),
+                            "scheduled_spec_len": int(len(scheduled_spec_ids)),
+                            "scheduled_spec_ids": [
+                                int(x) for x in list(scheduled_spec_ids)[:8]
+                            ],
+                            "output_token_ids": [
+                                int(tok)
+                                for tok in output_row
+                                if int(tok) != int(PLACEHOLDER_TOKEN_ID)
+                            ],
+                            "draft_partial_restore": (
+                                req_id is not None
+                                and str(req_id) in draft_partial_restore_req_ids
+                            ),
+                            "draft_full_accept_restore": (
+                                req_id is not None
+                                and str(req_id) in draft_full_accept_restore_req_ids
+                            ),
+                        }
+                    )
+                self._trace_xpu_cow_worker_event(
+                    stage="mamba_state_update_counts_final",
+                    scheduler_output=scheduler_output,
+                    extra={
+                        "spec_state_trace_step_id": int(spec_state_trace_step_id),
+                        "num_reqs": int(num_reqs),
+                        "rows": rows,
+                    },
+                )
+            except Exception:
+                logger.exception("Failed to trace XPU spec state accepted counts")
+        _xpu_sync_debug_stage("after_accepted_gpu_write")
+        skip_replayssm_commit_req_ids: set[str] | None = None
+        replay_ssm_enabled = os.environ.get(
+            "VLLM_XPU_GDN_REPLAYSSM_SPEC", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        replayssm_commit_in_forward = replay_ssm_enabled and os.environ.get(
+            "VLLM_XPU_GDN_REPLAYSSM_COMMIT_IN_FORWARD", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        replayssm_commit_token_counts = self.num_accepted_tokens.gpu[:num_reqs]
+        if replay_ssm_enabled and (
+            draft_partial_restore_req_ids or draft_full_accept_restore_req_ids
+        ):
+            replayssm_commit_counts = accepted_token_counts.clone()
+            restored_req_ids = set(draft_partial_restore_req_ids)
+            restored_req_ids.update(draft_full_accept_restore_req_ids)
+            for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if req_id is not None and str(req_id) in restored_req_ids:
+                    replayssm_commit_counts[i] = raw_accepted_token_counts[i]
+            replayssm_commit_token_counts = replayssm_commit_counts
+        elif draft_partial_restore_req_ids or draft_full_accept_restore_req_ids:
+            skip_replayssm_commit_req_ids = set(draft_partial_restore_req_ids)
+            skip_replayssm_commit_req_ids.update(draft_full_accept_restore_req_ids)
+        replayssm_skip_post_verify_commit = (
+            replayssm_commit_in_forward
+            and not draft_partial_restore_req_ids
+            and not draft_full_accept_restore_req_ids
+        )
+        if not replayssm_skip_post_verify_commit:
+            mamba_utils.commit_gdn_replayssm_after_verify(
+                scheduler_output,
+                self.kv_cache_config,
+                self.input_batch,
+                self.requests,
+                self.mamba_state_idx,
+                self.compilation_config.static_forward_context,
+                replayssm_commit_token_counts,
+                num_reqs,
+                skip_req_ids=skip_replayssm_commit_req_ids,
+            )
+        if (
+            spec_state_trace_step_id is not None
+            and self._xpu_cow_worker_trace_enabled()
+        ):
+            self._trace_xpu_cow_worker_event(
+                stage="mamba_state_update_after_replayssm_commit",
+                scheduler_output=scheduler_output,
+                extra={
+                    "spec_state_trace_step_id": int(spec_state_trace_step_id),
+                    "num_reqs": int(num_reqs),
+                    "replay_ssm_enabled": bool(replay_ssm_enabled),
+                    "replayssm_commit_in_forward": bool(replayssm_commit_in_forward),
+                    "replayssm_skip_post_verify_commit": bool(
+                        replayssm_skip_post_verify_commit
+                    ),
+                    "skip_replayssm_commit_req_ids": sorted(
+                        skip_replayssm_commit_req_ids or set()
+                    ),
+                    "replayssm_commit_token_counts": [
+                        int(x)
+                        for x in replayssm_commit_token_counts.detach()
+                        .cpu()[:num_reqs]
+                        .tolist()
+                    ],
+                },
+            )
+        _xpu_sync_debug_stage("after_gdn_commit")
 
         if self.cache_config.mamba_cache_mode == "align":
             for i, num_tokens in enumerate(
@@ -3630,9 +4049,10 @@ class GPUModelRunner(
             ):
                 self.input_batch.num_accepted_tokens_cpu[i] = num_tokens
             skip_mamba_postprocess_req_ids: set[str] | None = None
+            if ddtree_committed_req_ids:
+                skip_mamba_postprocess_req_ids = set(ddtree_committed_req_ids)
             if draft_partial_restore_req_ids:
-                skip_mamba_postprocess_req_ids = set(
-                    draft_partial_restore_req_ids)
+                skip_mamba_postprocess_req_ids = set(draft_partial_restore_req_ids)
                 self._trace_xpu_cow_worker_event(
                     stage="mamba_postprocess_skip_draft_partial_restore",
                     scheduler_output=scheduler_output,
@@ -3644,15 +4064,13 @@ class GPUModelRunner(
             if draft_full_accept_restore_req_ids:
                 if skip_mamba_postprocess_req_ids is None:
                     skip_mamba_postprocess_req_ids = set()
-                skip_mamba_postprocess_req_ids.update(
-                    draft_full_accept_restore_req_ids)
+                skip_mamba_postprocess_req_ids.update(draft_full_accept_restore_req_ids)
                 self._trace_xpu_cow_worker_event(
                     stage="mamba_postprocess_skip_draft_full_accept_restore",
                     scheduler_output=scheduler_output,
                     extra={
                         "num_reqs": int(num_reqs),
-                        "skip_req_ids": sorted(
-                            draft_full_accept_restore_req_ids),
+                        "skip_req_ids": sorted(draft_full_accept_restore_req_ids),
                     },
                 )
             if (
@@ -3673,26 +4091,23 @@ class GPUModelRunner(
                     if (
                         req_id is not None
                         and scheduled_spec_decode_tokens.get(req_id)
-                        and _xpu_mask_row_true(
-                            xpu_suppressed_replacement_mask, i)
+                        and _xpu_mask_row_true(xpu_suppressed_replacement_mask, i)
                     ):
                         skip_mamba_postprocess_req_ids.add(str(req_id))
             replay_row_after_token_ids = (
-                self._xpu_spec_decode_replay_row_after_token_ids())
+                self._xpu_spec_decode_replay_row_after_token_ids()
+            )
             if replay_row_after_token_ids and scheduled_spec_decode_tokens:
                 if skip_mamba_postprocess_req_ids is None:
                     skip_mamba_postprocess_req_ids = set()
                 for i, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
-                    if (
-                        req_id is None
-                        or not scheduled_spec_decode_tokens.get(req_id)
-                    ):
+                    if req_id is None or not scheduled_spec_decode_tokens.get(req_id):
                         continue
                     row_tokens = output_token_ids[i]
                     valid = row_tokens[row_tokens != PLACEHOLDER_TOKEN_ID]
                     if self._xpu_token_row_intersects(
-                            valid.detach().to("cpu").tolist(),
-                            replay_row_after_token_ids):
+                        valid.detach().to("cpu").tolist(), replay_row_after_token_ids
+                    ):
                         skip_mamba_postprocess_req_ids.add(str(req_id))
             mamba_utils.postprocess_mamba(
                 scheduler_output,
@@ -3706,28 +4121,19 @@ class GPUModelRunner(
                 skip_req_ids=skip_mamba_postprocess_req_ids,
             )
         else:
-            xpu_non_align_spec_postprocess = (
-                os.environ.get(
-                    "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_ACCEPTED_STATE", "1")
-                .strip()
-                .lower()
-                in ("1", "true", "yes", "on")
-            )
-            if (
-                os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "")
-                .strip()
-                .lower()
-                in ("1", "true", "yes", "on")
+            xpu_non_align_spec_postprocess = os.environ.get(
+                "VLLM_XPU_GDN_NONSPEC_POSTPROCESS_ACCEPTED_STATE", "1"
+            ).strip().lower() in ("1", "true", "yes", "on")
+            if os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
             ):
                 xpu_non_align_spec_postprocess = False
-            xpu_skip_nonspec_accepted_d2h = (
-                os.environ.get(
-                    "VLLM_XPU_SPEC_DECODE_SKIP_ACCEPTED_D2H_NONSPEC", ""
-                )
-                .strip()
-                .lower()
-                in ("1", "true", "yes", "on")
-            )
+            xpu_skip_nonspec_accepted_d2h = os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_SKIP_ACCEPTED_D2H_NONSPEC", ""
+            ).strip().lower() in ("1", "true", "yes", "on")
             if xpu_skip_nonspec_accepted_d2h and not scheduled_spec_decode_tokens:
                 # A non-spec hybrid step accepts exactly one sampled token per
                 # active request.  Avoid the XPU->CPU accepted-count copy here:
@@ -3779,32 +4185,17 @@ class GPUModelRunner(
         the visible output does not.  Mark only fully accepted bonus positions
         invalid for worker-local state/proposer use.
         """
-        legacy_filter_enabled = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_FILTER_SUPPRESSED_BONUS_NEXT_INPUT", ""
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        replay_suppressed_replacement_accepted = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        draft_only_filter_rejected = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FILTER_REJECTED_NEXT_INPUT",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        legacy_filter_enabled = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_FILTER_SUPPRESSED_BONUS_NEXT_INPUT", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        replay_suppressed_replacement_accepted = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
+        draft_only_filter_rejected = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FILTER_REJECTED_NEXT_INPUT",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
         if (
             not legacy_filter_enabled
             and not draft_only_filter_rejected
@@ -3813,9 +4204,7 @@ class GPUModelRunner(
         ):
             return sampled_token_ids
 
-        scheduled_spec_decode_tokens = (
-            scheduler_output.scheduled_spec_decode_tokens
-        )
+        scheduled_spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         if not scheduled_spec_decode_tokens:
             return sampled_token_ids
         if sampled_token_ids.ndim != 2 or sampled_token_ids.shape[1] <= 1:
@@ -3830,9 +4219,9 @@ class GPUModelRunner(
             if not draft_ids:
                 continue
             suppress_replacement = _xpu_mask_row_true(
-                xpu_suppressed_replacement_mask, row)
-            suppress_bonus = _xpu_mask_row_true(
-                xpu_suppressed_bonus_mask, row)
+                xpu_suppressed_replacement_mask, row
+            )
+            suppress_bonus = _xpu_mask_row_true(xpu_suppressed_bonus_mask, row)
             num_draft_tokens = len(draft_ids)
             if num_draft_tokens >= sampled_token_ids.shape[1]:
                 continue
@@ -3846,17 +4235,15 @@ class GPUModelRunner(
                     device=row_ids.device,
                 )
                 candidate_ids = row_ids[:num_draft_tokens]
-                valid = (
-                    (candidate_ids != PLACEHOLDER_TOKEN_ID)
-                    & (candidate_ids < vocab_size)
+                valid = (candidate_ids != PLACEHOLDER_TOKEN_ID) & (
+                    candidate_ids < vocab_size
                 )
                 if num_draft_tokens > 1:
                     shifted_len = num_draft_tokens - 1
                     shifted_candidates = candidate_ids[:shifted_len]
                     shifted_valid = valid[:shifted_len]
-                    shifted_matches = (
-                        shifted_valid
-                        & (shifted_candidates == draft_tensor[1:])
+                    shifted_matches = shifted_valid & (
+                        shifted_candidates == draft_tensor[1:]
                     )
                     shifted_reject = torch.nonzero(
                         ~shifted_matches,
@@ -3875,9 +4262,7 @@ class GPUModelRunner(
                         # Treating draft1 as a rejection at offset zero leaves
                         # GDN postprocess with zero accepted tokens and stalls
                         # no-preempt recovery.
-                        filtered[row, shifted_accepted_count:] = (
-                            PLACEHOLDER_TOKEN_ID
-                        )
+                        filtered[row, shifted_accepted_count:] = PLACEHOLDER_TOKEN_ID
                         continue
                 matches = valid & (candidate_ids == draft_tensor)
                 first_reject = torch.nonzero(
@@ -3894,10 +4279,7 @@ class GPUModelRunner(
             if suppress_replacement:
                 if filtered is None:
                     filtered = sampled_token_ids.clone()
-                valid = (
-                    (row_ids != PLACEHOLDER_TOKEN_ID)
-                    & (row_ids < vocab_size)
-                )
+                valid = (row_ids != PLACEHOLDER_TOKEN_ID) & (row_ids < vocab_size)
                 valid_indices = torch.nonzero(valid, as_tuple=False).flatten()
                 if valid_indices.numel():
                     if replay_suppressed_replacement_accepted:
@@ -3907,8 +4289,9 @@ class GPUModelRunner(
                 continue
             accepted = row_ids[:num_draft_tokens]
             bonus = row_ids[num_draft_tokens]
-            if not bool(((accepted != PLACEHOLDER_TOKEN_ID)
-                         & (accepted < vocab_size)).all()):
+            if not bool(
+                ((accepted != PLACEHOLDER_TOKEN_ID) & (accepted < vocab_size)).all()
+            ):
                 continue
             if not bool((bonus != PLACEHOLDER_TOKEN_ID) and (bonus < vocab_size)):
                 continue
@@ -3933,6 +4316,11 @@ class GPUModelRunner(
         already visible prefix. Keep suppression enabled for rows with concrete
         draft IDs.
         """
+        if os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_KEEP_PLACEHOLDER_REPLACEMENT_SUPPRESSION",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            return
         mask = sampler_output.xpu_suppressed_replacement_mask
         if mask is None or not scheduler_output.scheduled_spec_decode_tokens:
             return
@@ -3954,7 +4342,8 @@ class GPUModelRunner(
 
         filtered = mask.clone()
         row_index = torch.tensor(
-            rows_to_clear, dtype=torch.long, device=filtered.device)
+            rows_to_clear, dtype=torch.long, device=filtered.device
+        )
         filtered[row_index] = False
         sampler_output.xpu_suppressed_replacement_mask = filtered
 
@@ -3962,8 +4351,7 @@ class GPUModelRunner(
     def _xpu_spec_decode_replay_row_after_token_ids() -> set[int]:
         token_ids: set[int] = set()
         for token_id in (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_REPLAY_ROW_AFTER_TOKEN_IDS", "")
+            os.environ.get("VLLM_XPU_SPEC_DECODE_REPLAY_ROW_AFTER_TOKEN_IDS", "")
             .replace(";", ",")
             .split(",")
         ):
@@ -4226,21 +4614,26 @@ class GPUModelRunner(
             )
             if self.enable_prompt_embeds:
                 self.is_token_ids.gpu[:num_common_tokens] = True
-            return
-        # Upload the index tensors asynchronously so the scatter can be non-blocking.
-        sampled_tokens_index_tensor = torch.tensor(
-            sample_flattened_indices, dtype=torch.int64, pin_memory=self.pin_memory
-        ).to(self.device, non_blocking=True)
-        prev_common_req_indices_tensor = torch.tensor(
-            prev_indices, dtype=torch.int64, pin_memory=self.pin_memory
-        ).to(self.device, non_blocking=True)
-        self.input_ids.gpu.scatter_(
-            dim=0,
-            index=sampled_tokens_index_tensor,
-            src=self.input_batch.prev_sampled_token_ids[
-                prev_common_req_indices_tensor, 0
-            ],
-        )
+            if not spec_flattened_indices:
+                return
+        else:
+            # Upload the index tensors asynchronously so the scatter can be
+            # non-blocking.
+            sampled_tokens_index_tensor = torch.tensor(
+                sample_flattened_indices,
+                dtype=torch.int64,
+                pin_memory=self.pin_memory,
+            ).to(self.device, non_blocking=True)
+            prev_common_req_indices_tensor = torch.tensor(
+                prev_indices, dtype=torch.int64, pin_memory=self.pin_memory
+            ).to(self.device, non_blocking=True)
+            self.input_ids.gpu.scatter_(
+                dim=0,
+                index=sampled_tokens_index_tensor,
+                src=self.input_batch.prev_sampled_token_ids[
+                    prev_common_req_indices_tensor, 0
+                ],
+            )
 
         # Scatter the draft tokens after the sampled tokens are scattered.
         if self._draft_token_ids is None or not spec_flattened_indices:
@@ -4535,15 +4928,58 @@ class GPUModelRunner(
             self.query_start_loc.gpu[: num_reqs + 1],
             self.positions[:total_num_scheduled_tokens],
         )
+        tree_parents = scheduler_output.scheduled_spec_decode_parents
+        tree_depths = scheduler_output.scheduled_spec_decode_depths
+        if tree_parents is not None or tree_depths is not None:
+            if tree_parents is None or tree_depths is None:
+                raise ValueError(
+                    "DDTree parent and depth metadata must travel together"
+                )
+            for req_id, parents in tree_parents.items():
+                depths = tree_depths.get(req_id)
+                if depths is None:
+                    raise ValueError(f"Missing DDTree depths for request {req_id}")
+                req_index = self.input_batch.req_id_to_index[req_id]
+                start = 0 if req_index == 0 else int(cu_num_tokens[req_index - 1])
+                end = int(cu_num_tokens[req_index])
+                if len(parents) != end - start or len(depths) != end - start:
+                    raise ValueError(
+                        f"DDTree topology length mismatch for request {req_id}: "
+                        f"scheduled={end - start}, parents={len(parents)}, "
+                        f"depths={len(depths)}"
+                    )
+                self.query_pos.np[start:end] = depths
+                # M-RoPE/XD-RoPE positions were populated above as a flat
+                # sequential speculative list. DDTree nodes instead share the
+                # logical position of their tree depth. Remap the precomputed
+                # position columns while retaining unique physical KV slots.
+                depth_indices = np.asarray(depths, dtype=np.intp)
+                if self.uses_mrope:
+                    sequential = self.mrope_positions.np[:, start:end].copy()
+                    self.mrope_positions.np[:, start:end] = sequential[
+                        :, depth_indices
+                    ]
+                elif self.uses_xdrope_dim > 0:
+                    sequential = self.xdrope_positions.np[:, start:end].copy()
+                    self.xdrope_positions.np[:, start:end] = sequential[
+                        :, depth_indices
+                    ]
+            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+            for req_id in tree_parents:
+                req_index = self.input_batch.req_id_to_index[req_id]
+                start = 0 if req_index == 0 else int(cu_num_tokens[req_index - 1])
+                end = int(cu_num_tokens[req_index])
+                self.positions[start:end] = (
+                    self.num_computed_tokens[req_index].to(torch.int64)
+                    + self.query_pos.gpu[start:end]
+                )
         if self._xpu_cow_worker_trace_enabled():
             self._trace_xpu_cow_worker_event(
                 stage="after_prepare_positions",
                 scheduler_output=scheduler_output,
                 extra={
                     "num_reqs": int(num_reqs),
-                    "total_num_scheduled_tokens": int(
-                        total_num_scheduled_tokens
-                    ),
+                    "total_num_scheduled_tokens": int(total_num_scheduled_tokens),
                     "num_scheduled_tokens_head": self._cow_worker_array_head(
                         num_scheduled_tokens[:num_reqs]
                     ),
@@ -4653,7 +5089,10 @@ class GPUModelRunner(
                 ):
                     num_decode_draft_tokens[req_idx] = draft_len
             spec_decode_metadata = self._calc_spec_decode_metadata(
-                num_draft_tokens, cu_num_tokens
+                num_draft_tokens,
+                cu_num_tokens,
+                scheduler_output.scheduled_spec_decode_parents,
+                scheduler_output.scheduled_spec_decode_depths,
             )
             logits_indices = spec_decode_metadata.logits_indices
             num_sampled_tokens = num_draft_tokens + 1
@@ -4682,8 +5121,7 @@ class GPUModelRunner(
             return False
         if (
             self.xpu_cow_worker_trace_max_lines > 0
-            and self.xpu_cow_worker_trace_lines
-            >= self.xpu_cow_worker_trace_max_lines
+            and self.xpu_cow_worker_trace_lines >= self.xpu_cow_worker_trace_max_lines
         ):
             return False
         if self.xpu_cow_worker_trace_rank not in ("", "*", "all"):
@@ -4735,9 +5173,7 @@ class GPUModelRunner(
         except Exception as exc:
             return {"error": repr(exc), "start": start, "end": end}
 
-    def _cow_worker_array_head(
-        self, array: Any, limit: int = 64
-    ) -> dict[str, Any]:
+    def _cow_worker_array_head(self, array: Any, limit: int = 64) -> dict[str, Any]:
         try:
             np_array = np.asarray(array)
             flat = np_array.reshape(-1)
@@ -4762,9 +5198,7 @@ class GPUModelRunner(
                 "num_tokens": int(req_state.num_tokens),
                 "num_computed_tokens": int(req_state.num_computed_tokens),
                 "prev_num_draft_len": int(req_state.prev_num_draft_len),
-                "block_ids_lens": [
-                    len(block_ids) for block_ids in req_state.block_ids
-                ],
+                "block_ids_lens": [len(block_ids) for block_ids in req_state.block_ids],
                 "block_ids_head": [
                     list(block_ids[:8]) for block_ids in req_state.block_ids
                 ],
@@ -4782,9 +5216,7 @@ class GPUModelRunner(
             record: dict[str, Any] = {
                 "req_index": int(req_index),
                 "req_id": self.input_batch.req_ids[req_index],
-                "num_prompt_tokens": int(
-                    self.input_batch.num_prompt_tokens[req_index]
-                ),
+                "num_prompt_tokens": int(self.input_batch.num_prompt_tokens[req_index]),
                 "num_tokens_no_spec": int(
                     self.input_batch.num_tokens_no_spec[req_index]
                 ),
@@ -4844,23 +5276,15 @@ class GPUModelRunner(
             for req_index in range(capped_reqs):
                 req_id = self.input_batch.req_ids[req_index]
                 scheduled_count = int(num_scheduled_tokens[req_index])
-                batch_start = (
-                    0 if req_index == 0 else int(cu_num_tokens[req_index - 1])
-                )
+                batch_start = 0 if req_index == 0 else int(cu_num_tokens[req_index - 1])
                 batch_end = int(cu_num_tokens[req_index])
                 captured_end = min(batch_end, batch_start + max_tokens_per_req)
 
                 scheduled_spec = scheduler_spec_tokens.get(req_id, ())
-                num_tokens_no_spec = int(
-                    self.input_batch.num_tokens_no_spec[req_index]
-                )
-                spec_write_start = (
-                    num_tokens_no_spec if scheduled_spec else None
-                )
+                num_tokens_no_spec = int(self.input_batch.num_tokens_no_spec[req_index])
+                spec_write_start = num_tokens_no_spec if scheduled_spec else None
                 spec_write_end = (
-                    num_tokens_no_spec + len(scheduled_spec)
-                    if scheduled_spec
-                    else None
+                    num_tokens_no_spec + len(scheduled_spec) if scheduled_spec else None
                 )
 
                 token_window_start = max(
@@ -4878,9 +5302,10 @@ class GPUModelRunner(
                 try:
                     positions_cpu = [
                         int(pos)
-                        for pos in self.positions[
-                            batch_start:captured_end
-                        ].detach().to("cpu").tolist()
+                        for pos in self.positions[batch_start:captured_end]
+                        .detach()
+                        .to("cpu")
+                        .tolist()
                     ]
                 except Exception:
                     positions_cpu = []
@@ -4934,13 +5359,14 @@ class GPUModelRunner(
                             self.input_batch.num_prompt_tokens[req_index]
                         ),
                         "num_computed_tokens_cpu": int(
-                            self.input_batch
-                            .num_computed_tokens_cpu[req_index]
+                            self.input_batch.num_computed_tokens_cpu[req_index]
                         ),
                         "num_tokens_no_spec": num_tokens_no_spec,
                         "prev_num_draft_len": int(
                             self.requests[req_id].prev_num_draft_len
-                        ) if req_id in self.requests else None,
+                        )
+                        if req_id in self.requests
+                        else None,
                         "spec_write_start": spec_write_start,
                         "spec_write_end": spec_write_end,
                         "token_window_start": int(token_window_start),
@@ -4997,8 +5423,7 @@ class GPUModelRunner(
                 ),
                 "num_scheduled_tokens": {
                     sched_req_id: int(count)
-                    for sched_req_id, count in
-                    scheduler_output.num_scheduled_tokens.items()
+                    for sched_req_id, count in scheduler_output.num_scheduled_tokens.items()
                 },
                 "scheduled_spec_decode_tokens": {
                     sched_req_id: {
@@ -5019,8 +5444,7 @@ class GPUModelRunner(
                 ]
 
         try:
-            with open(self.xpu_cow_worker_trace_file, "a",
-                      encoding="utf-8") as f:
+            with open(self.xpu_cow_worker_trace_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, separators=(",", ":")) + "\n")
             self.xpu_cow_worker_trace_lines += 1
         except Exception:
@@ -5047,8 +5471,7 @@ class GPUModelRunner(
             return
         if (
             self.xpu_model_input_trace_max_lines > 0
-            and self.xpu_model_input_trace_lines
-            >= self.xpu_model_input_trace_max_lines
+            and self.xpu_model_input_trace_lines >= self.xpu_model_input_trace_max_lines
         ):
             return
         if self.xpu_model_input_trace_rank not in ("", "*", "all"):
@@ -5062,10 +5485,13 @@ class GPUModelRunner(
                 return None
             try:
                 try:
-                    limit = int(os.environ.get(
-                        "VLLM_XPU_MODEL_INPUT_TRACE_TENSOR_LIMIT",
-                        str(limit),
-                    ) or limit)
+                    limit = int(
+                        os.environ.get(
+                            "VLLM_XPU_MODEL_INPUT_TRACE_TENSOR_LIMIT",
+                            str(limit),
+                        )
+                        or limit
+                    )
                 except ValueError:
                     pass
                 limit = max(0, limit)
@@ -5172,9 +5598,7 @@ class GPUModelRunner(
             record: dict[str, Any] = {
                 "cache_dtype": getattr(self.cache_config, "cache_dtype", None),
                 "kv_cache_dtype": str(self.kv_cache_dtype),
-                "configured_block_size": getattr(
-                    self.cache_config, "block_size", None
-                ),
+                "configured_block_size": getattr(self.cache_config, "block_size", None),
             }
             kv_cache_config = getattr(self, "kv_cache_config", None)
             if kv_cache_config is None:
@@ -5277,8 +5701,7 @@ class GPUModelRunner(
                 ),
                 "num_scheduled_tokens": {
                     req_id: int(count)
-                    for req_id, count in
-                    scheduler_output.num_scheduled_tokens.items()
+                    for req_id, count in scheduler_output.num_scheduled_tokens.items()
                 },
                 "scheduled_spec_decode_tokens": {
                     req_id: {
@@ -5345,8 +5768,7 @@ class GPUModelRunner(
             return False, []
         if (
             self.xpu_replay_microscope_max_lines > 0
-            and self.xpu_replay_microscope_lines
-            >= self.xpu_replay_microscope_max_lines
+            and self.xpu_replay_microscope_lines >= self.xpu_replay_microscope_max_lines
         ):
             return False, []
         if self.xpu_replay_microscope_rank not in ("", "*", "all"):
@@ -5357,14 +5779,10 @@ class GPUModelRunner(
             matched = req_ids
         else:
             try:
-                matched = [
-                    req_id for req_id in req_ids if re.search(req_regex, req_id)
-                ]
+                matched = [req_id for req_id in req_ids if re.search(req_regex, req_id)]
             except re.error as exc:
                 matched = []
-                logger.warning(
-                    "Invalid VLLM_XPU_REPLAY_MICROSCOPE_REQ_REGEX: %r", exc
-                )
+                logger.warning("Invalid VLLM_XPU_REPLAY_MICROSCOPE_REQ_REGEX: %r", exc)
         if not matched:
             return False, []
         min_tokens = self.xpu_replay_microscope_min_tokens_no_spec
@@ -5376,9 +5794,7 @@ class GPUModelRunner(
                 if req_id not in matched_set:
                     continue
                 try:
-                    tokens_no_spec = int(
-                        self.input_batch.num_tokens_no_spec[req_index]
-                    )
+                    tokens_no_spec = int(self.input_batch.num_tokens_no_spec[req_index])
                 except Exception:
                     continue
                 if min_tokens > 0 and tokens_no_spec < min_tokens:
@@ -5437,9 +5853,7 @@ class GPUModelRunner(
                     "numel": int(t.numel()),
                 }
                 if t.numel() == 0:
-                    record.update(
-                        {"finite": 0, "nan": 0, "posinf": 0, "neginf": 0}
-                    )
+                    record.update({"finite": 0, "nan": 0, "posinf": 0, "neginf": 0})
                     return record
 
                 stats_t = t.float() if not t.is_floating_point() else t
@@ -5493,8 +5907,7 @@ class GPUModelRunner(
                             {
                                 "row": int(row_index),
                                 "token_ids": [
-                                    int(value)
-                                    for value in indices.to("cpu").tolist()
+                                    int(value) for value in indices.to("cpu").tolist()
                                 ],
                                 "values": [
                                     self._xpu_replay_json_number(value)
@@ -5564,7 +5977,9 @@ class GPUModelRunner(
             if value is not None:
                 record[key] = value
 
-        def row_digest(tensor: torch.Tensor | None, row_index: int) -> dict[str, Any] | None:
+        def row_digest(
+            tensor: torch.Tensor | None, row_index: int
+        ) -> dict[str, Any] | None:
             if tensor is None:
                 return None
             try:
@@ -5600,9 +6015,7 @@ class GPUModelRunner(
                         }
                     )
                 head = row[: min(8, int(row.numel()))].to("cpu").tolist()
-                record["head"] = [
-                    self._xpu_replay_json_number(value) for value in head
-                ]
+                record["head"] = [self._xpu_replay_json_number(value) for value in head]
                 return record
             except Exception as exc:
                 return {"error": repr(exc)}
@@ -5627,8 +6040,7 @@ class GPUModelRunner(
                 record: dict[str, Any] = {
                     "token_ids": [int(value) for value in indices_cpu],
                     "values": [
-                        self._xpu_replay_json_number(value)
-                        for value in values_cpu
+                        self._xpu_replay_json_number(value) for value in values_cpu
                     ],
                     "top1_top2_margin": self._xpu_replay_json_number(
                         float(values_cpu[0]) - float(values_cpu[1])
@@ -5649,14 +6061,16 @@ class GPUModelRunner(
             logit_rows = tensor_list(logits_indices)
             input_rows = tensor_list(input_ids)
             position_rows = tensor_list(positions)
-            req_rows = [
-                int(v)
-                for v in self.req_indices.np[: max(logit_rows) + 1].tolist()
-            ] if logit_rows else []
-            query_rows = [
-                int(v)
-                for v in self.query_pos.np[: max(logit_rows) + 1].tolist()
-            ] if logit_rows else []
+            req_rows = (
+                [int(v) for v in self.req_indices.np[: max(logit_rows) + 1].tolist()]
+                if logit_rows
+                else []
+            )
+            query_rows = (
+                [int(v) for v in self.query_pos.np[: max(logit_rows) + 1].tolist()]
+                if logit_rows
+                else []
+            )
 
             target_rows: dict[int, int | None] = {}
             bonus_rows: set[int] = set()
@@ -5665,9 +6079,7 @@ class GPUModelRunner(
                 draft_token_ids = tensor_list(spec_decode_metadata.draft_token_ids)
                 target_rows = {
                     int(row): (
-                        int(draft_token_ids[i])
-                        if i < len(draft_token_ids)
-                        else None
+                        int(draft_token_ids[i]) if i < len(draft_token_ids) else None
                     )
                     for i, row in enumerate(target_indices)
                 }
@@ -5831,15 +6243,11 @@ class GPUModelRunner(
                     record["request_state_missing"] = True
                 else:
                     record["state_num_tokens"] = int(state.num_tokens)
-                    record["state_num_computed_tokens"] = int(
-                        state.num_computed_tokens
-                    )
+                    record["state_num_computed_tokens"] = int(state.num_computed_tokens)
                     record["state_output_token_ids_tail"] = list(
                         state.output_token_ids[-24:]
                     )
-                    record["state_prev_num_draft_len"] = int(
-                        state.prev_num_draft_len
-                    )
+                    record["state_prev_num_draft_len"] = int(state.prev_num_draft_len)
                     record["state_block_ids_tail"] = [
                         list(block_ids[-8:]) for block_ids in state.block_ids
                     ]
@@ -5881,9 +6289,7 @@ class GPUModelRunner(
             "stage": stage,
             "req_ids": req_ids,
             "matched_req_ids": matched_req_ids,
-            "requests": self._xpu_replay_request_records(
-                req_ids, matched_req_ids
-            ),
+            "requests": self._xpu_replay_request_records(req_ids, matched_req_ids),
         }
         if scheduler_output is not None:
             try:
@@ -5893,16 +6299,14 @@ class GPUModelRunner(
                     ),
                     "num_scheduled_tokens": {
                         req_id: int(count)
-                        for req_id, count in
-                        scheduler_output.num_scheduled_tokens.items()
+                        for req_id, count in scheduler_output.num_scheduled_tokens.items()
                     },
                     "scheduled_spec_decode_tokens": {
                         req_id: {
                             "len": len(tokens),
                             "head": list(tokens[:16]),
                         }
-                        for req_id, tokens in
-                        scheduler_output.scheduled_spec_decode_tokens.items()
+                        for req_id, tokens in scheduler_output.scheduled_spec_decode_tokens.items()
                     },
                 }
             except Exception as exc:
@@ -5935,11 +6339,9 @@ class GPUModelRunner(
                     include_topk=(name == "logits"),
                 )
         if sampler_output is not None:
-            tensor_records["sampled_token_ids"] = (
-                self._xpu_replay_tensor_record(
-                    sampler_output.sampled_token_ids,
-                    include_topk=False,
-                )
+            tensor_records["sampled_token_ids"] = self._xpu_replay_tensor_record(
+                sampler_output.sampled_token_ids,
+                include_topk=False,
             )
             if sampler_output.logprobs_tensors is not None:
                 try:
@@ -5974,8 +6376,7 @@ class GPUModelRunner(
         try:
             with open(self.xpu_replay_microscope_file, "a", encoding="utf-8") as f:
                 f.write(
-                    json.dumps(record, separators=(",", ":"), allow_nan=False)
-                    + "\n"
+                    json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
                 )
             self.xpu_replay_microscope_lines += 1
         except Exception:
@@ -5999,10 +6400,43 @@ class GPUModelRunner(
             self.xpu_eagle_data_dump_error_logged = True
         return tensor
 
+    def _xpu_eagle_data_dump_debug(
+        self,
+        reason: str,
+        **fields: Any,
+    ) -> None:
+        debug_file = self.xpu_eagle_data_dump_debug_file
+        if not debug_file:
+            return
+        if self.xpu_eagle_data_dump_debug_lines >= (
+            self.xpu_eagle_data_dump_debug_max_lines
+        ):
+            return
+        try:
+            os.makedirs(os.path.dirname(debug_file), exist_ok=True)
+            record = {
+                "ts_ns": time.time_ns(),
+                "reason": reason,
+                "pid": os.getpid(),
+                "tp_rank": int(getattr(self, "tp_rank", -1)),
+                "dump_dir": self.xpu_eagle_data_dump_dir,
+                "dump_step": int(self.xpu_eagle_data_dump_step),
+            }
+            record.update(fields)
+            with open(debug_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, sort_keys=True) + "\n")
+            self.xpu_eagle_data_dump_debug_lines += 1
+        except Exception:
+            if not self.xpu_eagle_data_dump_error_logged:
+                logger.exception("Failed to write XPU EAGLE dump debug trace")
+                self.xpu_eagle_data_dump_error_logged = True
+
     def _dump_xpu_eagle_training_step(
         self,
         *,
+        all_hidden_states: torch.Tensor | None,
         sample_hidden_states: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor | None,
         logits_indices: torch.Tensor | None,
@@ -6012,22 +6446,38 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
     ) -> None:
         dump_dir = self.xpu_eagle_data_dump_dir
-        if not dump_dir or sample_hidden_states is None:
+        if not dump_dir:
+            self._xpu_eagle_data_dump_debug("skip_no_dump_dir")
+            return
+        if sample_hidden_states is None:
+            self._xpu_eagle_data_dump_debug("skip_no_sample_hidden_states")
             return
         if self.tp_rank != self.xpu_eagle_data_dump_rank:
+            self._xpu_eagle_data_dump_debug(
+                "skip_rank",
+                expected_rank=int(self.xpu_eagle_data_dump_rank),
+            )
             return
         try:
             if not get_pp_group().is_last_rank:
+                self._xpu_eagle_data_dump_debug("skip_not_last_pp_rank")
                 return
         except Exception:
             pass
         if (
             self.xpu_eagle_data_dump_max_steps > 0
-            and self.xpu_eagle_data_dump_step
-            >= self.xpu_eagle_data_dump_max_steps
+            and self.xpu_eagle_data_dump_step >= self.xpu_eagle_data_dump_max_steps
         ):
+            self._xpu_eagle_data_dump_debug(
+                "skip_max_steps",
+                max_steps=int(self.xpu_eagle_data_dump_max_steps),
+            )
             return
         if not torch.is_tensor(sample_hidden_states):
+            self._xpu_eagle_data_dump_debug(
+                "skip_sample_hidden_not_tensor",
+                sample_hidden_type=str(type(sample_hidden_states)),
+            )
             return
 
         try:
@@ -6037,6 +6487,12 @@ class GPUModelRunner(
                 len(valid_sampled_token_ids),
             )
             if rows <= 0:
+                self._xpu_eagle_data_dump_debug(
+                    "skip_no_rows",
+                    sample_hidden_shape=list(sample_hidden_states.shape),
+                    req_ids_len=len(req_ids_output_copy),
+                    valid_sampled_len=len(valid_sampled_token_ids),
+                )
                 return
 
             current_token_ids_cpu: torch.Tensor | None = None
@@ -6051,21 +6507,24 @@ class GPUModelRunner(
                 if gather_indices.device != input_ids.device:
                     gather_indices = gather_indices.to(input_ids.device)
                 gather_indices = gather_indices.to(torch.long)
-                current_token_ids_cpu = input_ids.index_select(
-                    0, gather_indices
-                ).detach().to("cpu")
+                current_token_ids_cpu = (
+                    input_ids.index_select(0, gather_indices).detach().to("cpu")
+                )
                 if positions is not None and torch.is_tensor(positions):
                     position_source = positions
                     if position_source.dim() > 1:
                         position_source = position_source[0]
                     if gather_indices.device != position_source.device:
                         gather_indices_for_pos = gather_indices.to(
-                            position_source.device)
+                            position_source.device
+                        )
                     else:
                         gather_indices_for_pos = gather_indices
-                    current_positions_cpu = position_source.index_select(
-                        0, gather_indices_for_pos
-                    ).detach().to("cpu")
+                    current_positions_cpu = (
+                        position_source.index_select(0, gather_indices_for_pos)
+                        .detach()
+                        .to("cpu")
+                    )
 
             selected_rows: list[int] = []
             selected_req_ids: list[str] = []
@@ -6130,6 +6589,15 @@ class GPUModelRunner(
                     selected_num_scheduled_tokens.append(None)
 
             if not selected_rows:
+                self._xpu_eagle_data_dump_debug(
+                    "skip_no_selected_rows",
+                    sample_hidden_shape=list(sample_hidden_states.shape),
+                    rows=int(rows),
+                    valid_lengths=[
+                        len(x) for x in valid_sampled_token_ids[: min(rows, 8)]
+                    ],
+                    single_token_only=bool(self.xpu_eagle_data_dump_single_token_only),
+                )
                 return
 
             row_tensor = torch.tensor(
@@ -6138,6 +6606,92 @@ class GPUModelRunner(
             hidden_cpu = self._xpu_eagle_data_dump_hidden_dtype(
                 sample_hidden_states.index_select(0, row_tensor).detach()
             ).to("cpu")
+            aux_hidden_cpu: list[torch.Tensor] | None = None
+            if aux_hidden_states:
+                source_rows = row_tensor
+                if logits_indices is not None and torch.is_tensor(logits_indices):
+                    logits_rows = logits_indices
+                    if logits_rows.device != row_tensor.device:
+                        logits_rows = logits_rows.to(row_tensor.device)
+                    logits_rows = logits_rows.to(torch.long)
+                    if int(logits_rows.numel()) >= rows:
+                        source_rows = logits_rows.index_select(0, row_tensor)
+                aux_hidden_cpu = []
+                for aux_hidden in aux_hidden_states:
+                    if not torch.is_tensor(aux_hidden):
+                        continue
+                    gather_rows = source_rows
+                    if gather_rows.device != aux_hidden.device:
+                        gather_rows = gather_rows.to(aux_hidden.device)
+                    gather_rows = gather_rows.to(torch.long)
+                    aux_hidden_cpu.append(
+                        self._xpu_eagle_data_dump_hidden_dtype(
+                            aux_hidden.index_select(0, gather_rows).detach()
+                        ).to("cpu")
+                    )
+
+            scheduled_context: dict[str, Any] = {}
+            if self.xpu_eagle_data_dump_full_context:
+                # The full-context diagnostic is intentionally restricted to
+                # one request. It captures prompt rows as well as decode rows,
+                # allowing offline DFlash evaluation to use the same target
+                # hidden-state context that the endpoint sees.
+                if len(selected_req_ids) != 1:
+                    raise RuntimeError(
+                        "VLLM_XPU_EAGLE_DATA_DUMP_FULL_CONTEXT requires "
+                        "MAX_NUM_SEQS=1"
+                    )
+                req_id = selected_req_ids[0]
+                num_scheduled = int(
+                    scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                )
+                if num_scheduled <= 0:
+                    raise RuntimeError(
+                        f"No scheduled rows available for full-context dump {req_id}"
+                    )
+                if not torch.is_tensor(all_hidden_states):
+                    raise RuntimeError(
+                        "Full-context dump requires tensor all_hidden_states"
+                    )
+                position_source = (
+                    positions if torch.is_tensor(positions) else self.positions
+                )
+                if position_source.dim() > 1:
+                    position_source = position_source[0]
+                input_source = (
+                    input_ids
+                    if torch.is_tensor(input_ids)
+                    else self.input_ids.gpu
+                )
+                scheduled_aux: list[torch.Tensor] = []
+                for aux_hidden in aux_hidden_states or []:
+                    if not torch.is_tensor(aux_hidden):
+                        continue
+                    scheduled_aux.append(
+                        self._xpu_eagle_data_dump_hidden_dtype(
+                            aux_hidden[:num_scheduled].detach()
+                        ).to("cpu")
+                    )
+                if not scheduled_aux:
+                    raise RuntimeError(
+                        "Full-context dump requires auxiliary hidden states"
+                    )
+                scheduled_context = {
+                    "scheduled_req_id": req_id,
+                    "scheduled_num_tokens": num_scheduled,
+                    "scheduled_input_ids": (
+                        input_source[:num_scheduled].detach().to("cpu")
+                    ),
+                    "scheduled_positions": (
+                        position_source[:num_scheduled].detach().to("cpu")
+                    ),
+                    "scheduled_hidden_states": (
+                        self._xpu_eagle_data_dump_hidden_dtype(
+                            all_hidden_states[:num_scheduled].detach()
+                        ).to("cpu")
+                    ),
+                    "scheduled_aux_hidden_states": scheduled_aux,
+                }
 
             os.makedirs(dump_dir, exist_ok=True)
             step = self.xpu_eagle_data_dump_step
@@ -6164,9 +6718,17 @@ class GPUModelRunner(
                     "num_computed_tokens": selected_num_computed_tokens,
                     "num_scheduled_tokens": selected_num_scheduled_tokens,
                     "hidden_states": hidden_cpu,
+                    "aux_hidden_states": aux_hidden_cpu,
                     "hidden_dtype": str(hidden_cpu.dtype),
+                    **scheduled_context,
                 },
                 output_path,
+            )
+            self._xpu_eagle_data_dump_debug(
+                "saved",
+                output_path=output_path,
+                selected_rows=len(selected_rows),
+                hidden_shape=list(hidden_cpu.shape),
             )
         except Exception:
             if not self.xpu_eagle_data_dump_error_logged:
@@ -6184,9 +6746,12 @@ class GPUModelRunner(
         logits_indices: torch.Tensor | None = None,
         use_spec_decode: bool = False,
         for_cudagraph_capture: bool = False,
+        is_graph_capturing: bool = False,
+        xpu_cudagraph_runtime_mode: CUDAGraphMode | None = None,
         num_scheduled_tokens: dict[str, int] | None = None,
         cascade_attn_prefix_lens: list[list[int]] | None = None,
         slot_mappings: dict[int, torch.Tensor] | None = None,
+        spec_decode_tree_parents: dict[str, list[int]] | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -6203,7 +6768,14 @@ class GPUModelRunner(
         if ubatch_slices is not None:
             attn_metadata = [dict() for _ in range(len(ubatch_slices))]
 
-        if for_cudagraph_capture:
+        ddtree_budget = int(os.environ.get("VLLM_XPU_DFLASH_DDTREE_BUDGET", "0") or 0)
+        if for_cudagraph_capture and ddtree_budget:
+            # TreeAttention is a PIECEWISE boundary and executes eagerly at
+            # replay. Its capture-time dummy cache contains only the fixed
+            # query rows, so forcing max_model_len creates a 2048-wide SDPA
+            # mask against 16 materialized keys.
+            max_seq_len = num_tokens
+        elif for_cudagraph_capture:
             # For some attention backends (e.g. FA) with sliding window models we need
             # to make sure the backend see a max_seq_len that is larger to the sliding
             # window size when capturing to make sure the correct kernel is selected.
@@ -6212,6 +6784,36 @@ class GPUModelRunner(
             max_seq_len = self.optimistic_seq_lens_cpu.numpy()[:num_reqs].max().item()
 
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
+        dynamic_tree_parents = None
+        self._xpu_ddtree_gdn_state_indices_by_group = None
+        self._xpu_ddtree_gdn_base_state_index_by_group = None
+        self._xpu_ddtree_slot_mappings_by_group = None
+        if spec_decode_tree_parents:
+            if num_reqs != 1:
+                raise NotImplementedError(
+                    "The first dynamic DDTree target endpoint supports one request"
+                )
+            req_id = self.input_batch.req_ids[0]
+            dynamic_tree_parents = spec_decode_tree_parents.get(req_id)
+            if dynamic_tree_parents is None:
+                raise ValueError(f"Missing DDTree parents for active request {req_id}")
+            self._xpu_ddtree_slot_mappings_by_group = {
+                gid: mapping[:num_tokens] for gid, mapping in slot_mappings.items()
+            }
+            self._xpu_ddtree_gdn_state_indices_by_group = {}
+            self._xpu_ddtree_gdn_base_state_index_by_group = {}
+        elif for_cudagraph_capture and ddtree_budget:
+            # The GDN builder synthesizes a fixed DDTree during dummy graph
+            # capture. There is no scheduler tree in that path, but the
+            # runner-side tables still need to exist while metadata is built.
+            # Runtime requests replace these with their actual dynamic tree
+            # and physical slot mappings before any winner is committed.
+            self._xpu_ddtree_slot_mappings_by_group = {
+                gid: mapping[:num_tokens]
+                for gid, mapping in (slot_mappings or {}).items()
+            }
+            self._xpu_ddtree_gdn_state_indices_by_group = {}
+            self._xpu_ddtree_gdn_base_state_index_by_group = {}
 
         def _get_block_table(kv_cache_gid: int):
             assert num_reqs_padded is not None and num_tokens_padded is not None
@@ -6314,6 +6916,8 @@ class GPUModelRunner(
         ) -> None:
             attn_group = self.attn_groups[kv_cache_gid][attn_gid]
             builder = attn_group.get_metadata_builder(ubid or 0)
+            if isinstance(builder, TreeAttentionMetadataBuilder):
+                builder.set_dynamic_parents(dynamic_tree_parents)
             kv_cache_spec = kv_cache_groups[kv_cache_gid].kv_cache_spec
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 kv_cache_spec = kv_cache_spec.kv_cache_specs[attn_group.layer_names[0]]
@@ -6336,11 +6940,29 @@ class GPUModelRunner(
                         :num_reqs_padded
                     ],
                 )
+                if isinstance(builder, GDNAttentionMetadataBuilder):
+                    extra_attn_metadata_args["xpu_cudagraph_runtime_mode"] = (
+                        xpu_cudagraph_runtime_mode
+                    )
+                    extra_attn_metadata_args["tree_parents"] = dynamic_tree_parents
 
             if for_cudagraph_capture:
-                attn_metadata_i = builder.build_for_cudagraph_capture(
-                    common_attn_metadata
+                sentinel = object()
+                previous_graph_capturing = getattr(
+                    builder, "_xpu_is_graph_capturing", sentinel
                 )
+                setattr(builder, "_xpu_is_graph_capturing", is_graph_capturing)
+                try:
+                    attn_metadata_i = builder.build_for_cudagraph_capture(
+                        common_attn_metadata
+                    )
+                finally:
+                    if previous_graph_capturing is sentinel:
+                        delattr(builder, "_xpu_is_graph_capturing")
+                    else:
+                        setattr(
+                            builder, "_xpu_is_graph_capturing", previous_graph_capturing
+                        )
             elif (
                 cache_key in cached_attn_metadata
                 and builder.supports_update_block_table
@@ -6359,6 +6981,21 @@ class GPUModelRunner(
                 if builder.supports_update_block_table:
                     cached_attn_metadata[cache_key] = attn_metadata_i
 
+            if (
+                isinstance(builder, GDNAttentionMetadataBuilder)
+                and attn_metadata_i.num_tree_nodes > 0
+            ):
+                assert self._xpu_ddtree_gdn_state_indices_by_group is not None
+                assert self._xpu_ddtree_gdn_base_state_index_by_group is not None
+                self._xpu_ddtree_gdn_state_indices_by_group[kv_cache_gid] = (
+                    attn_metadata_i.tree_state_indices
+                )
+                source_indices = attn_metadata_i.tree_source_state_indices
+                assert source_indices is not None
+                self._xpu_ddtree_gdn_base_state_index_by_group[kv_cache_gid] = (
+                    source_indices[:1]
+                )
+
             if ubid is None:
                 assert isinstance(attn_metadata, dict)
                 attn_metadata_dict = attn_metadata
@@ -6372,6 +7009,19 @@ class GPUModelRunner(
         # Prepare the attention metadata for each KV cache group and make layers
         # in the same group share the same metadata.
         spec_decode_common_attn_metadata = None
+        draft_common_attn_metadata_by_gid: dict[int, CommonAttentionMetadata] | None
+        draft_common_attn_metadata_by_gid = None
+        drafter = getattr(self, "drafter", None)
+        draft_kv_cache_gids = getattr(drafter, "draft_kv_cache_gids", None)
+        mixed_draft_kv_metadata = bool(draft_kv_cache_gids) and (
+            isinstance(drafter, DFlashProposer)
+            or os.environ.get("VLLM_XPU_SPEC_DECODE_MIXED_DRAFT_KV_METADATA", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        if mixed_draft_kv_metadata:
+            draft_common_attn_metadata_by_gid = {}
         for kv_cache_gid, kv_cache_group in enumerate(kv_cache_groups):
             cm = copy(cm_base)  # shallow copy
 
@@ -6387,9 +7037,17 @@ class GPUModelRunner(
                 cm.block_table_tensor = _get_block_table(kv_cache_gid)
                 cm.slot_mapping = slot_mappings[kv_cache_gid]
 
+            if (
+                draft_common_attn_metadata_by_gid is not None
+                and kv_cache_gid in draft_kv_cache_gids
+            ):
+                draft_common_attn_metadata_by_gid[kv_cache_gid] = cm
+
             if self.speculative_config and spec_decode_common_attn_metadata is None:
-                drafter = getattr(self, "drafter", None)
-                if isinstance(drafter, (EagleProposer, DFlashProposer)):
+                if (
+                    isinstance(drafter, (EagleProposer, DFlashProposer))
+                    or mixed_draft_kv_metadata
+                ):
                     if drafter.kv_cache_gid == kv_cache_gid:
                         spec_decode_common_attn_metadata = cm
                 else:
@@ -6439,6 +7097,19 @@ class GPUModelRunner(
             # padded attention metadata.
             spec_decode_common_attn_metadata = (
                 spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
+            )
+            if draft_common_attn_metadata_by_gid is not None:
+                draft_common_attn_metadata_by_gid = {
+                    gid: cm.unpadded(num_tokens, num_reqs)
+                    for gid, cm in draft_common_attn_metadata_by_gid.items()
+                }
+
+        if (
+            spec_decode_common_attn_metadata is not None
+            and draft_common_attn_metadata_by_gid is not None
+        ):
+            spec_decode_common_attn_metadata._draft_common_attn_metadata_by_gid = (  # type: ignore[attr-defined]  # noqa: E501
+                draft_common_attn_metadata_by_gid
             )
 
         return attn_metadata, spec_decode_common_attn_metadata
@@ -6676,6 +7347,8 @@ class GPUModelRunner(
         self,
         num_draft_tokens: np.ndarray,
         cu_num_scheduled_tokens: np.ndarray,
+        tree_parent_rows: dict[str, list[int]] | None = None,
+        tree_depth_rows: dict[str, list[int]] | None = None,
     ) -> SpecDecodeMetadata:
         # Inputs:
         # cu_num_scheduled_tokens:  [  4, 104, 107, 207, 209]
@@ -6687,12 +7360,36 @@ class GPUModelRunner(
         # target_logits_indices:    [  0,   1,   2,   5,   6,   9]
         # bonus_logits_indices:     [  3,   4,   7,   8,  10]
 
-        draft_only = (
-            os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        draft_only = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        tree_parent_indices = None
+        tree_depths = None
+        if tree_parent_rows is not None or tree_depth_rows is not None:
+            if tree_parent_rows is None or tree_depth_rows is None:
+                raise ValueError(
+                    "DDTree parent and depth metadata must travel together"
+                )
+            if len(self.input_batch.req_ids) != 1:
+                raise NotImplementedError(
+                    "The first DDTree sampler endpoint supports one request"
+                )
+            req_id = self.input_batch.req_ids[0]
+            parents = tree_parent_rows.get(req_id)
+            depths = tree_depth_rows.get(req_id)
+            if parents is None or depths is None:
+                raise ValueError(f"Missing DDTree topology for request {req_id}")
+            expected_rows = int(num_draft_tokens[0]) + 1
+            if len(parents) != expected_rows or len(depths) != expected_rows:
+                raise ValueError(
+                    f"DDTree topology mismatch for request {req_id}: "
+                    f"expected={expected_rows}, parents={len(parents)}, "
+                    f"depths={len(depths)}"
+                )
+            tree_parent_indices = torch.tensor(
+                parents, dtype=torch.int32, device=self.device
+            )
+            tree_depths = torch.tensor(depths, dtype=torch.int32, device=self.device)
 
         # Compute the logits indices.
         # [4, 1, 3, 1, 2]
@@ -6712,7 +7409,7 @@ class GPUModelRunner(
             group_starts = cu_num_scheduled_tokens - scheduled_sampled_tokens
             logits_indices = np.repeat(group_starts, selected_sampled_tokens)
             if cu_num_sampled_tokens[-1] > 0:
-                logits_indices += self._arange_scratch[:cu_num_sampled_tokens[-1]]
+                logits_indices += self._arange_scratch[: cu_num_sampled_tokens[-1]]
             bonus_logits_indices = np.empty((0,), dtype=np.int32)
 
             cu_num_draft_tokens = self._get_cumsum_and_arange(
@@ -6723,9 +7420,7 @@ class GPUModelRunner(
                 num_draft_tokens,
             )
             if cu_num_draft_tokens[-1] > 0:
-                target_logits_indices += self._arange_scratch[
-                    :cu_num_draft_tokens[-1]
-                ]
+                target_logits_indices += self._arange_scratch[: cu_num_draft_tokens[-1]]
 
             # The draft token verified by a target row is the next input token
             # in the scheduled group, including the last draft token whose
@@ -6735,15 +7430,18 @@ class GPUModelRunner(
             cu_num_draft_tokens_t = torch.from_numpy(cu_num_draft_tokens).to(
                 self.device, non_blocking=True
             )
-            cu_num_sampled_tokens_t = torch.from_numpy(
-                cu_num_sampled_tokens).to(self.device, non_blocking=True)
+            cu_num_sampled_tokens_t = torch.from_numpy(cu_num_sampled_tokens).to(
+                self.device, non_blocking=True
+            )
             logits_indices_t = torch.from_numpy(logits_indices).to(
                 self.device, non_blocking=True
             )
-            target_logits_indices_t = torch.from_numpy(
-                target_logits_indices).to(self.device, non_blocking=True)
-            bonus_logits_indices_t = torch.from_numpy(
-                bonus_logits_indices).to(self.device, non_blocking=True)
+            target_logits_indices_t = torch.from_numpy(target_logits_indices).to(
+                self.device, non_blocking=True
+            )
+            bonus_logits_indices_t = torch.from_numpy(bonus_logits_indices).to(
+                self.device, non_blocking=True
+            )
             draft_token_ids = self.input_ids.gpu[draft_token_indices]
 
             return SpecDecodeMetadata(
@@ -6754,6 +7452,8 @@ class GPUModelRunner(
                 target_logits_indices=target_logits_indices_t,
                 bonus_logits_indices=bonus_logits_indices_t,
                 logits_indices=logits_indices_t,
+                tree_parent_indices=tree_parent_indices,
+                tree_depths=tree_depths,
             )
 
         num_sampled_tokens = scheduled_sampled_tokens
@@ -6817,6 +7517,8 @@ class GPUModelRunner(
             target_logits_indices=target_logits_indices,
             bonus_logits_indices=bonus_logits_indices,
             logits_indices=logits_indices,
+            tree_parent_indices=tree_parent_indices,
+            tree_depths=tree_depths,
         )
 
     def _prepare_kv_sharing_fast_prefill(
@@ -7574,6 +8276,18 @@ class GPUModelRunner(
             strict_env_name="VLLM_XPU_LOCAL_ARGMAX_SYNC_STRICT",
         )
 
+    def _sync_xpu_spec_top_token_ids(
+        self,
+        top_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._sync_xpu_sampled_token_ids_across_tp(
+            top_token_ids,
+            env_name="VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS",
+            default="1",
+            timing_label="gpu_model_runner.spec_top_ids_sync_tokens",
+            strict_env_name="VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT",
+        )
+
     def _sample(
         self,
         logits: torch.Tensor | None,
@@ -7608,6 +8322,17 @@ class GPUModelRunner(
             draft_token_ids_cpu, _ = self._get_draft_token_ids_cpu()
             self.input_batch.update_async_spec_token_ids(draft_token_ids_cpu)
 
+        precomputed_spec_top_token_ids = getattr(self, "_xpu_spec_top_token_ids", None)
+        if logits is None and precomputed_spec_top_token_ids is not None:
+            self._xpu_spec_top_token_ids = None
+            self._xpu_local_argmax_debug("using precomputed spec top_token_ids")
+            with timed_region("gpu_model_runner.rejection_sampler_top_ids"):
+                return self.rejection_sampler.forward_from_top_token_ids(
+                    spec_decode_metadata,
+                    precomputed_spec_top_token_ids,
+                    sampling_metadata,
+                )
+
         with timed_region("gpu_model_runner.rejection_sampler"):
             sampler_output = self.rejection_sampler(
                 spec_decode_metadata,
@@ -7627,6 +8352,11 @@ class GPUModelRunner(
 
         if os.environ.get("VLLM_XPU_LOCAL_ARGMAX_DECODE", "0") != "1":
             return disabled("env flag is not enabled")
+        if (
+            spec_decode_metadata is None
+            and os.environ.get("VLLM_XPU_LOCAL_ARGMAX_SPEC_ONLY", "0") == "1"
+        ):
+            return disabled("spec-only local argmax is enabled")
         if spec_decode_metadata is not None:
             return disabled("spec decode metadata is present")
         if os.environ.get("VLLM_XPU_LOCAL_ARGMAX_ASSUME_SAFE", "0") == "1":
@@ -7665,8 +8395,7 @@ class GPUModelRunner(
                 active_processors.append(name)
         if active_processors:
             return disabled(
-                "active non-argmax logits processors: "
-                + ",".join(active_processors)
+                "active non-argmax logits processors: " + ",".join(active_processors)
             )
         holder = sampling_metadata.thinking_budget_state_holder
         if holder is not None and holder.has_tracked_requests():
@@ -7674,6 +8403,73 @@ class GPUModelRunner(
         if not hasattr(self.model, "get_top_tokens"):
             return disabled("model has no get_top_tokens method")
         self._xpu_local_argmax_debug("enabled")
+        return True
+
+    def _can_use_xpu_spec_greedy_top_ids(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> bool:
+        def disabled(reason: str) -> bool:
+            self._xpu_local_argmax_debug(f"spec top-token IDs disabled: {reason}")
+            return False
+
+        if os.environ.get("VLLM_XPU_SPEC_GREEDY_TOP_IDS", "0") != "1":
+            return disabled("env flag is not enabled")
+        if spec_decode_metadata is None:
+            return disabled("spec decode metadata is absent")
+        if os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "0") == "1":
+            return disabled("draft-only diagnostic is active")
+        if os.environ.get("VLLM_XPU_SPEC_DECODE_SYNTHETIC_ACCEPTANCE_RATES"):
+            return disabled("synthetic acceptance is active")
+        if os.environ.get("VLLM_XPU_SPEC_DECODE_BONUS_MIN_MARGIN", "0") not in (
+            "",
+            "0",
+            "0.0",
+        ) or os.environ.get("VLLM_XPU_SPEC_DECODE_REPLACEMENT_MIN_MARGIN", "0") not in (
+            "",
+            "0",
+            "0.0",
+        ):
+            return disabled("margin gating needs logits")
+        sampling_metadata = self.input_batch.sampling_metadata
+        if not sampling_metadata.all_greedy:
+            return disabled("not all requests are greedy")
+        if sampling_metadata.max_num_logprobs is not None:
+            return disabled("logprobs requested")
+        if sampling_metadata.logprob_token_ids:
+            return disabled("specific logprob token IDs requested")
+        if not sampling_metadata.no_penalties:
+            return disabled("sampling penalties are active")
+        if sampling_metadata.allowed_token_ids_mask is not None:
+            return disabled("allowed-token mask is active")
+        if sampling_metadata.bad_words_token_ids:
+            return disabled("bad-word filtering is active")
+        active_processors: list[str] = []
+        for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
+            name = processor.__class__.__name__
+            if name == "LogitBiasLogitsProcessor":
+                if getattr(processor, "biases", None):
+                    active_processors.append(name)
+            elif name == "MinTokensLogitsProcessor":
+                if getattr(processor, "min_toks", None):
+                    active_processors.append(name)
+            elif name == "ThinkingTokenBudgetLogitsProcessor":
+                if getattr(processor, "is_enabled", False) and getattr(
+                    processor, "_state", None
+                ):
+                    active_processors.append(name)
+            else:
+                active_processors.append(name)
+        if active_processors:
+            return disabled(
+                "active non-argmax logits processors: " + ",".join(active_processors)
+            )
+        holder = sampling_metadata.thinking_budget_state_holder
+        if holder is not None and holder.has_tracked_requests():
+            return disabled("thinking-budget tracking is active")
+        if not hasattr(self.model, "get_top_tokens"):
+            return disabled("model has no get_top_tokens method")
+        self._xpu_local_argmax_debug("spec top-token IDs enabled")
         return True
 
     def _bookkeeping_sync(
@@ -7733,17 +8529,15 @@ class GPUModelRunner(
             else:
                 # Includes spec decode tokens.
                 sampled_token_ids_for_parse = sampled_token_ids
-                scheduled_spec_tokens = (
-                    scheduler_output.scheduled_spec_decode_tokens
-                )
+                scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
                 # A padded/spec-width sampler row can exist even when a
                 # particular request did not schedule draft tokens this step.
                 # In that case only the first column is a real normal-decode
                 # sample; later columns are stale verifier slots and must not
                 # be committed to the request output/cache.
                 rows_without_spec = [
-                    i for i, req_id in enumerate(
-                        req_ids_output_copy[:num_sampled_tokens])
+                    i
+                    for i, req_id in enumerate(req_ids_output_copy[:num_sampled_tokens])
                     if not scheduled_spec_tokens.get(req_id)
                 ]
                 if rows_without_spec:
@@ -7753,8 +8547,7 @@ class GPUModelRunner(
                         dtype=torch.long,
                         device=sampled_token_ids_for_parse.device,
                     )
-                    sampled_token_ids_for_parse[
-                        row_indices, 1:] = PLACEHOLDER_TOKEN_ID
+                    sampled_token_ids_for_parse[row_indices, 1:] = PLACEHOLDER_TOKEN_ID
 
                 with timed_region("gpu_model_runner.bookkeeping_rejection_parse"):
                     valid_sampled_token_ids, logprobs_lists = (
@@ -7776,9 +8569,7 @@ class GPUModelRunner(
             # With spec decoding, this is done in propose_draft_token_ids().
             if (
                 self.input_batch.prev_sampled_token_ids is None
-                or os.environ.get(
-                    "VLLM_XPU_ASYNC_REFRESH_PREV_SAMPLED_TOKEN_IDS", "0"
-                )
+                or os.environ.get("VLLM_XPU_ASYNC_REFRESH_PREV_SAMPLED_TOKEN_IDS", "0")
                 == "1"
             ):
                 assert sampled_token_ids.shape[-1] == 1
@@ -7795,69 +8586,36 @@ class GPUModelRunner(
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
-        xpu_filter_suppressed_bonus_cache = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_FILTER_SUPPRESSED_BONUS_CACHE", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_disable_full_accept_bonus = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_DISABLE_FULL_ACCEPT_BONUS", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_recover_suppressed_replacement = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RECOVER_SUPPRESSED_REPLACEMENT", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_no_preempt_suppressed_replacement = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_NO_PREEMPT_SUPPRESSED_REPLACEMENT", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_replay_suppressed_replacement_accepted = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_recompute_verifier_row = (
-            os.environ.get("VLLM_XPU_SPEC_DECODE_RECOMPUTE_VERIFIER_ROW", "")
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_draft_only_full_accept_placeholder = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
-        xpu_restore_draft_full_accept_gdn_state = (
-            os.environ.get(
-                "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
-                "",
-            )
-            .strip()
-            .lower()
-            in ("1", "true", "yes", "on")
-        )
+        xpu_filter_suppressed_bonus_cache = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_FILTER_SUPPRESSED_BONUS_CACHE", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_disable_full_accept_bonus = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DISABLE_FULL_ACCEPT_BONUS", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_recover_suppressed_replacement = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RECOVER_SUPPRESSED_REPLACEMENT", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_no_preempt_suppressed_replacement = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_NO_PREEMPT_SUPPRESSED_REPLACEMENT", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_replay_suppressed_replacement_accepted = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_REPLAY_SUPPRESSED_REPLACEMENT_ACCEPTED",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_recompute_verifier_row = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RECOMPUTE_VERIFIER_ROW", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_draft_only_full_accept_placeholder = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_FULL_ACCEPT_PLACEHOLDER",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
+        xpu_restore_draft_full_accept_gdn_state = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_RESTORE_DRAFT_FULL_ACCEPT_GDN_STATE",
+            "",
+        ).strip().lower() in ("1", "true", "yes", "on")
         xpu_replay_row_after_token_ids = (
-            self._xpu_spec_decode_replay_row_after_token_ids())
+            self._xpu_spec_decode_replay_row_after_token_ids()
+        )
         scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         trace_cow_worker = self._xpu_cow_worker_trace_enabled()
         for req_idx in range(num_sampled_tokens):
@@ -7876,7 +8634,8 @@ class GPUModelRunner(
                 scheduled_spec_ids
                 and sampled_ids
                 and self._xpu_token_row_intersects(
-                    sampled_ids, xpu_replay_row_after_token_ids)
+                    sampled_ids, xpu_replay_row_after_token_ids
+                )
             ):
                 # The scheduler will discard and replay this packed row. Keep
                 # the worker-local token cache at the canonical visible prefix.
@@ -7889,18 +8648,20 @@ class GPUModelRunner(
                         req_state=self.requests.get(req_id),
                         req_index=req_idx,
                         extra={
-                            "scheduled_spec_token_ids":
-                            list(scheduled_spec_ids),
+                            "scheduled_spec_token_ids": list(scheduled_spec_ids),
                             "sampled_token_ids": list(sampled_ids),
-                            "replay_row_after_token_ids":
-                            sorted(xpu_replay_row_after_token_ids),
+                            "replay_row_after_token_ids": sorted(
+                                xpu_replay_row_after_token_ids
+                            ),
                         },
                     )
                 continue
             suppress_bonus_for_cache = _xpu_mask_row_true(
-                sampler_output.xpu_suppressed_bonus_mask, req_idx)
+                sampler_output.xpu_suppressed_bonus_mask, req_idx
+            )
             suppress_replacement_for_cache = _xpu_mask_row_true(
-                sampler_output.xpu_suppressed_replacement_mask, req_idx)
+                sampler_output.xpu_suppressed_replacement_mask, req_idx
+            )
             if (
                 xpu_restore_draft_full_accept_gdn_state
                 and scheduled_spec_ids
@@ -7909,8 +8670,8 @@ class GPUModelRunner(
                 direct_full_accept = sampled_ids == list(scheduled_spec_ids)
                 shifted_full_accept = (
                     len(scheduled_spec_ids) > 1
-                    and sampled_ids == list(
-                        scheduled_spec_ids[1:1 + len(sampled_ids)])
+                    and sampled_ids
+                    == list(scheduled_spec_ids[1 : 1 + len(sampled_ids)])
                     and len(sampled_ids) == len(scheduled_spec_ids) - 1
                 )
                 if direct_full_accept or shifted_full_accept:
@@ -7927,13 +8688,10 @@ class GPUModelRunner(
                             req_state=self.requests.get(req_id),
                             req_index=req_idx,
                             extra={
-                                "scheduled_spec_token_ids":
-                                list(scheduled_spec_ids),
+                                "scheduled_spec_token_ids": list(scheduled_spec_ids),
                                 "sampled_token_ids": list(sampled_ids),
-                                "direct_full_accept": bool(
-                                    direct_full_accept),
-                                "shifted_full_accept": bool(
-                                    shifted_full_accept),
+                                "direct_full_accept": bool(direct_full_accept),
+                                "shifted_full_accept": bool(shifted_full_accept),
                             },
                         )
                     continue
@@ -7941,7 +8699,7 @@ class GPUModelRunner(
                 xpu_draft_only_full_accept_placeholder
                 and scheduled_spec_ids
                 and 0 < len(sampled_ids) < len(scheduled_spec_ids)
-                and sampled_ids == list(scheduled_spec_ids[1:1 + len(sampled_ids)])
+                and sampled_ids == list(scheduled_spec_ids[1 : 1 + len(sampled_ids)])
             ):
                 # Keep worker-side request context aligned with the scheduler:
                 # the scheduler prepends the one-token lookahead placeholder
@@ -7955,12 +8713,9 @@ class GPUModelRunner(
                     *sampled_ids,
                 ]
             if suppress_replacement_for_cache and scheduled_spec_ids:
-                if (
-                    xpu_recover_suppressed_replacement
-                    and (
-                        not xpu_no_preempt_suppressed_replacement
-                        or xpu_replay_suppressed_replacement_accepted
-                    )
+                if xpu_recover_suppressed_replacement and (
+                    not xpu_no_preempt_suppressed_replacement
+                    or xpu_replay_suppressed_replacement_accepted
                 ):
                     # The scheduler's recovery path discards the whole packed
                     # row and replays it as normal decode. Do not keep accepted
@@ -8009,9 +8764,9 @@ class GPUModelRunner(
                 f"{self.max_model_len}"
             )
 
-            self.input_batch.token_ids_cpu[
-                req_idx, start_idx:end_idx
-            ] = sampled_ids_for_cache
+            self.input_batch.token_ids_cpu[req_idx, start_idx:end_idx] = (
+                sampled_ids_for_cache
+            )
             self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
             self.input_batch.num_tokens_no_spec[req_idx] = end_idx
 
@@ -8215,7 +8970,7 @@ class GPUModelRunner(
                 cudagraph_mode, batch_descriptor = dispatch_cudagraph(
                     num_tokens_padded,
                     valid_modes={CUDAGraphMode(synced_cudagraph_mode)},
-            )
+                )
                 # Assert to make sure the agreed upon token count is correct otherwise
                 # num_tokens_across_dp will no-longer be valid
                 assert batch_descriptor.num_tokens == num_tokens_padded
@@ -8268,18 +9023,14 @@ class GPUModelRunner(
                     self.xpu_decode_cudagraph_eager_req_ids.intersection_update(
                         active_set
                     )
-            elif (
-                cudagraph_mode == CUDAGraphMode.PIECEWISE
-                and any(
-                    req_id in self.xpu_decode_cudagraph_eager_req_ids
-                    for req_id in active_req_ids
-                )
+            elif cudagraph_mode == CUDAGraphMode.PIECEWISE and any(
+                req_id in self.xpu_decode_cudagraph_eager_req_ids
+                for req_id in active_req_ids
             ):
                 cudagraph_mode = CUDAGraphMode.NONE
 
         if (
-            os.environ.get("VLLM_XPU_DISABLE_PREFILL_CUDAGRAPH_REPLAY", "0")
-            == "1"
+            os.environ.get("VLLM_XPU_DISABLE_PREFILL_CUDAGRAPH_REPLAY", "0") == "1"
             and force_uniform_decode is None
             and not force_eager
             and not uniform_decode
@@ -8334,8 +9085,7 @@ class GPUModelRunner(
                     # long steady-state decode tail.
                     cudagraph_mode = CUDAGraphMode.NONE
         elif (
-            os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY",
-                           "0") == "1"
+            os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY", "0") == "1"
             and uniform_decode
             and max_num_scheduled_tokens == self.uniform_decode_query_len
             and self.num_spec_tokens > 0
@@ -8356,10 +9106,7 @@ class GPUModelRunner(
             # compiled runnable and padding decision, but bypass decode replay.
             cudagraph_mode = CUDAGraphMode.NONE
         elif (
-            os.environ.get(
-                "VLLM_XPU_DISABLE_FIRST_DECODE_CUDAGRAPH_REPLAY", "0"
-            )
-            == "1"
+            os.environ.get("VLLM_XPU_DISABLE_FIRST_DECODE_CUDAGRAPH_REPLAY", "0") == "1"
             and uniform_decode
             and cudagraph_mode == CUDAGraphMode.PIECEWISE
         ):
@@ -8389,9 +9136,7 @@ class GPUModelRunner(
                 cudagraph_mode = CUDAGraphMode.NONE
         elif uniform_decode and cudagraph_mode == CUDAGraphMode.PIECEWISE:
             eager_every = int(
-                os.environ.get(
-                    "VLLM_XPU_DECODE_CUDAGRAPH_REPLAY_EAGER_EVERY", "0"
-                )
+                os.environ.get("VLLM_XPU_DECODE_CUDAGRAPH_REPLAY_EAGER_EVERY", "0")
                 or "0"
             )
             if eager_every > 0:
@@ -8643,21 +9388,15 @@ class GPUModelRunner(
             num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
             max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
             num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
-            use_spec_decode = (
-                len(scheduler_output.scheduled_spec_decode_tokens) > 0
-            )
+            use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
             force_xpu_spec_decode_eager = (
-                os.environ.get("VLLM_XPU_SPEC_DECODE_FORCE_EAGER", "")
-                .strip()
-                .lower()
+                os.environ.get("VLLM_XPU_SPEC_DECODE_FORCE_EAGER", "").strip().lower()
                 in ("1", "true", "yes", "on")
                 and use_spec_decode
             )
             force_xpu_replacement_recovery_eager = False
             if (
-                os.environ.get(
-                    "VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", ""
-                )
+                os.environ.get("VLLM_XPU_SPEC_DECODE_EAGER_REPLACEMENT_RECOVERY", "")
                 .strip()
                 .lower()
                 in ("1", "true", "yes", "on")
@@ -8675,38 +9414,34 @@ class GPUModelRunner(
                 if active_recovery_req_ids:
                     force_xpu_replacement_recovery_eager = True
                     keep_active_recovery_req_ids: set[str] = set()
-                    eager_all_recovery_steps = (
-                        os.environ.get(
-                            "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
-                            "",
-                        ).strip().lower()
-                        in ("1", "true", "yes", "on")
-                    )
+                    eager_all_recovery_steps = os.environ.get(
+                        "VLLM_XPU_SPEC_DECODE_EAGER_ALL_RECOVERY_STEPS",
+                        "",
+                    ).strip().lower() in ("1", "true", "yes", "on")
                     if eager_all_recovery_steps:
                         for active_req_id in active_recovery_req_ids:
-                            remaining = (
-                                self
-                                .xpu_spec_decode_eager_replacement_recovery_remaining
-                                .get(active_req_id, 1)
+                            remaining = self.xpu_spec_decode_eager_replacement_recovery_remaining.get(
+                                active_req_id, 1
                             )
                             remaining -= 1
                             if remaining > 0:
                                 self.xpu_spec_decode_eager_replacement_recovery_remaining[
-                                    active_req_id] = remaining
+                                    active_req_id
+                                ] = remaining
                                 keep_active_recovery_req_ids.add(active_req_id)
                             else:
                                 self.xpu_spec_decode_eager_replacement_recovery_remaining.pop(
-                                    active_req_id, None)
+                                    active_req_id, None
+                                )
                     stale_recovery_req_ids = (
-                        active_recovery_req_ids - keep_active_recovery_req_ids)
+                        active_recovery_req_ids - keep_active_recovery_req_ids
+                    )
                     self.xpu_spec_decode_eager_replacement_recovery_req_ids.difference_update(
                         stale_recovery_req_ids
                     )
             force_xpu_draft_reject_recovery_eager = False
             if (
-                os.environ.get(
-                    "VLLM_XPU_SPEC_DECODE_EAGER_DRAFT_REJECT_RECOVERY", ""
-                )
+                os.environ.get("VLLM_XPU_SPEC_DECODE_EAGER_DRAFT_REJECT_RECOVERY", "")
                 .strip()
                 .lower()
                 in ("1", "true", "yes", "on")
@@ -8721,14 +9456,14 @@ class GPUModelRunner(
                         continue
                     try:
                         force_steps = int(
-                            getattr(req_state,
-                                    "xpu_force_single_steps_remaining", 0)
-                            or 0)
+                            getattr(req_state, "xpu_force_single_steps_remaining", 0)
+                            or 0
+                        )
                     except Exception:
                         force_steps = 0
                     if force_steps > 0 or bool(
-                            getattr(req_state, "xpu_skip_next_spec_decode",
-                                    False)):
+                        getattr(req_state, "xpu_skip_next_spec_decode", False)
+                    ):
                         # XPU GDN draft-reject recovery recomputes the
                         # rejected replacement as an ordinary one-token decode.
                         # Mixing eager/raw packed verifier rows with compiled
@@ -8840,7 +9575,8 @@ class GPUModelRunner(
                 )
                 self.num_accepted_tokens.copy_to_gpu(num_reqs)
                 self._xpu_snapshot_mamba_running_states_for_spec(
-                    scheduler_output, num_reqs)
+                    scheduler_output, num_reqs
+                )
 
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
@@ -8868,6 +9604,10 @@ class GPUModelRunner(
                     num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     slot_mappings=slot_mappings_by_group,
+                    xpu_cudagraph_runtime_mode=cudagraph_mode,
+                    spec_decode_tree_parents=(
+                        scheduler_output.scheduled_spec_decode_parents
+                    ),
                 )
             )
 
@@ -8953,13 +9693,13 @@ class GPUModelRunner(
                 "max_num_scheduled_tokens": int(max_num_scheduled_tokens),
                 "use_spec_decode": bool(use_spec_decode),
                 "skip_compiled": bool(skip_compiled),
-                "force_xpu_spec_decode_eager": bool(
-                    force_xpu_spec_decode_eager
+                "force_xpu_spec_decode_eager": bool(force_xpu_spec_decode_eager),
+                "force_xpu_replacement_recovery_eager": bool(
+                    force_xpu_replacement_recovery_eager
                 ),
-                "force_xpu_replacement_recovery_eager":
-                    bool(force_xpu_replacement_recovery_eager),
-                "force_xpu_draft_reject_recovery_eager":
-                    bool(force_xpu_draft_reject_recovery_eager),
+                "force_xpu_draft_reject_recovery_eager": bool(
+                    force_xpu_draft_reject_recovery_eager
+                ),
             },
         )
 
@@ -8969,9 +9709,7 @@ class GPUModelRunner(
         scheduled_token_histogram: dict[str, int] = {}
         for count in scheduled_token_counts:
             key = str(count)
-            scheduled_token_histogram[key] = (
-                scheduled_token_histogram.get(key, 0) + 1
-            )
+            scheduled_token_histogram[key] = scheduled_token_histogram.get(key, 0) + 1
 
         spec_tokens_by_req = scheduler_output.scheduled_spec_decode_tokens
         scheduled_spec_lengths = [
@@ -8981,16 +9719,13 @@ class GPUModelRunner(
         scheduled_spec_histogram: dict[str, int] = {}
         for count in scheduled_spec_lengths:
             key = str(count)
-            scheduled_spec_histogram[key] = (
-                scheduled_spec_histogram.get(key, 0) + 1
-            )
+            scheduled_spec_histogram[key] = scheduled_spec_histogram.get(key, 0) + 1
         max_scheduled_spec_tokens = (
             max(scheduled_spec_lengths) if scheduled_spec_lengths else 0
         )
 
         computed_token_counts = [
-            int(value)
-            for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
+            int(value) for value in self.input_batch.num_computed_tokens_cpu[:num_reqs]
         ]
         decode_req_count = sum(1 for count in computed_token_counts if count > 0)
         prefill_req_count = int(num_reqs - decode_req_count)
@@ -9037,9 +9772,7 @@ class GPUModelRunner(
                 "num_tokens_across_dp": num_tokens_across_dp_metadata,
                 "skip_compiled": bool(skip_compiled),
                 "use_spec_decode": bool(use_spec_decode),
-                "force_xpu_spec_decode_eager": bool(
-                    force_xpu_spec_decode_eager
-                ),
+                "force_xpu_spec_decode_eager": bool(force_xpu_spec_decode_eager),
                 "force_xpu_replacement_recovery_eager": bool(
                     force_xpu_replacement_recovery_eager
                 ),
@@ -9052,23 +9785,19 @@ class GPUModelRunner(
         device_type = getattr(self.device, "type", "cuda")
         execute_device_timeline: dict[str, object] | None = None
         if (
-            (
-                _XPU_ASYNC_OUTPUT_DEVICE_TIMING
-                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-                or _XPU_FORWARD_BOUNDARY_SYNC
-                or _XPU_STAGE_BOUNDARY_SYNC
-            )
-            and (
-                self.use_async_scheduling
-                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-                or _XPU_FORWARD_BOUNDARY_SYNC
-                or _XPU_STAGE_BOUNDARY_SYNC
-            )
+            _XPU_ASYNC_OUTPUT_DEVICE_TIMING
+            or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+            or _XPU_FORWARD_BOUNDARY_SYNC
+            or _XPU_STAGE_BOUNDARY_SYNC
+        ) and (
+            self.use_async_scheduling
+            or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+            or _XPU_FORWARD_BOUNDARY_SYNC
+            or _XPU_STAGE_BOUNDARY_SYNC
         ):
             execute_device_timeline = {
                 "execute_entry_event": _xpu_async_output_record_timeline_event(
-                    "execute_entry_event",
-                    device_type
+                    "execute_entry_event", device_type
                 ),
                 "host_execute_entry_ns": time.perf_counter_ns(),
                 "pre_sampler_device_type": device_type,
@@ -9102,8 +9831,7 @@ class GPUModelRunner(
                 additional_kwargs={
                     "xpu_req_ids": list(req_ids[:num_reqs]),
                     "xpu_num_prompt_tokens": [
-                        int(v)
-                        for v in self.input_batch.num_prompt_tokens[:num_reqs]
+                        int(v) for v in self.input_batch.num_prompt_tokens[:num_reqs]
                     ],
                     "xpu_num_computed_tokens": [
                         int(v)
@@ -9131,6 +9859,7 @@ class GPUModelRunner(
                 )
             if route_overlay_enabled():
                 reset_route_overlay_snapshot()
+            _xpu_sync_debug_stage("before_model_forward")
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -9138,15 +9867,14 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            _xpu_sync_debug_stage("after_model_forward")
             if execute_device_timeline is not None:
                 execute_device_timeline["forward_end_event"] = (
                     _xpu_async_output_record_timeline_event(
                         "forward_end_event", device_type
                     )
                 )
-                execute_device_timeline["host_forward_end_ns"] = (
-                    time.perf_counter_ns()
-                )
+                execute_device_timeline["host_forward_end_ns"] = time.perf_counter_ns()
             route_overlay_snapshot = (
                 pop_route_overlay_snapshot() if route_overlay_enabled() else None
             )
@@ -9154,9 +9882,7 @@ class GPUModelRunner(
                 _xpu_forward_boundary_should_print()
             )
             if should_print_forward and execute_device_timeline is not None:
-                forward_start_event = execute_device_timeline.get(
-                    "forward_start_event"
-                )
+                forward_start_event = execute_device_timeline.get("forward_start_event")
                 forward_end_event = execute_device_timeline.get("forward_end_event")
                 forward_sync_total_start_ns = time.perf_counter_ns()
                 forward_start_sync_ms = None
@@ -9229,9 +9955,7 @@ class GPUModelRunner(
                 num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 cudagraph_mode=cudagraph_mode,
-                hidden_states=hidden_states
-                if torch.is_tensor(hidden_states)
-                else None,
+                hidden_states=hidden_states if torch.is_tensor(hidden_states) else None,
             )
 
             if not self.broadcast_pp_output:
@@ -9269,10 +9993,12 @@ class GPUModelRunner(
                     execute_device_timeline["host_select_sample_hidden_start_ns"] = (
                         time.perf_counter_ns()
                     )
+                _xpu_sync_debug_stage("before_select_sample_hidden")
                 with timed_region("gpu_model_runner.select_sample_hidden"):
                     sample_hidden_states = _select_sample_hidden_states(
                         hidden_states, logits_indices
                     )
+                _xpu_sync_debug_stage("after_select_sample_hidden")
                 self._trace_xpu_replay_microscope(
                     stage="sample_hidden",
                     scheduler_output=scheduler_output,
@@ -9304,26 +10030,25 @@ class GPUModelRunner(
                                 "clone_sample_hidden_start_event", device_type
                             )
                         )
-                        execute_device_timeline[
-                            "host_clone_sample_hidden_start_ns"
-                        ] = time.perf_counter_ns()
-                    with timed_region("gpu_model_runner.clone_sample_hidden"):
-                        sample_hidden_states = (
-                            sample_hidden_states.contiguous().clone()
+                        execute_device_timeline["host_clone_sample_hidden_start_ns"] = (
+                            time.perf_counter_ns()
                         )
+                    with timed_region("gpu_model_runner.clone_sample_hidden"):
+                        sample_hidden_states = sample_hidden_states.contiguous().clone()
                     if execute_device_timeline is not None:
                         execute_device_timeline["clone_sample_hidden_end_event"] = (
                             _xpu_async_output_record_timeline_event(
                                 "clone_sample_hidden_end_event", device_type
                             )
                         )
-                        execute_device_timeline[
-                            "host_clone_sample_hidden_end_ns"
-                        ] = time.perf_counter_ns()
+                        execute_device_timeline["host_clone_sample_hidden_end_ns"] = (
+                            time.perf_counter_ns()
+                        )
                 trace_tensor(
                     "gpu_model_runner.sample_hidden_states", sample_hidden_states
                 )
                 if self._can_use_xpu_local_argmax(spec_decode_metadata):
+                    self._xpu_spec_top_token_ids = None
                     if execute_device_timeline is not None:
                         execute_device_timeline["pre_sampler_use_local_argmax"] = True
                         execute_device_timeline["local_argmax_start_event"] = (
@@ -9334,7 +10059,10 @@ class GPUModelRunner(
                         execute_device_timeline["host_local_argmax_start_ns"] = (
                             time.perf_counter_ns()
                         )
-                    sampled_token_ids = self.model.get_top_tokens(sample_hidden_states)
+                    sampled_token_ids = _get_top_tokens(
+                        self.model, sample_hidden_states
+                    )
+                    _xpu_sync_debug_stage("after_local_argmax")
                     if execute_device_timeline is not None:
                         execute_device_timeline["local_argmax_end_event"] = (
                             _xpu_async_output_record_timeline_event(
@@ -9344,8 +10072,10 @@ class GPUModelRunner(
                         execute_device_timeline["host_local_argmax_end_ns"] = (
                             time.perf_counter_ns()
                         )
-                    sampled_token_ids_i32 = self._sync_xpu_local_argmax_sampled_token_ids(
-                        sampled_token_ids.to(torch.int32)
+                    sampled_token_ids_i32 = (
+                        self._sync_xpu_local_argmax_sampled_token_ids(
+                            sampled_token_ids.to(torch.int32)
+                        )
                     )
                     self._xpu_local_argmax_sampled_token_ids = (
                         sampled_token_ids_i32.unsqueeze(-1)
@@ -9372,8 +10102,57 @@ class GPUModelRunner(
                         },
                     )
                     logits = None
+                elif self._can_use_xpu_spec_greedy_top_ids(spec_decode_metadata):
+                    self._xpu_local_argmax_sampled_token_ids = None
+                    if execute_device_timeline is not None:
+                        execute_device_timeline["pre_sampler_use_spec_top_ids"] = True
+                        execute_device_timeline["spec_top_ids_start_event"] = (
+                            _xpu_async_output_record_timeline_event(
+                                "spec_top_ids_start_event", device_type
+                            )
+                        )
+                        execute_device_timeline["host_spec_top_ids_start_ns"] = (
+                            time.perf_counter_ns()
+                        )
+                    with timed_region("gpu_model_runner.spec_top_ids"):
+                        top_token_ids = _get_top_tokens(
+                            self.model, sample_hidden_states
+                        )
+                    top_token_ids_i32 = self._sync_xpu_spec_top_token_ids(
+                        top_token_ids.to(torch.int32)
+                    )
+                    self._xpu_spec_top_token_ids = top_token_ids_i32
+                    _xpu_sync_debug_stage("after_spec_top_ids")
+                    if execute_device_timeline is not None:
+                        execute_device_timeline["spec_top_ids_end_event"] = (
+                            _xpu_async_output_record_timeline_event(
+                                "spec_top_ids_end_event", device_type
+                            )
+                        )
+                        execute_device_timeline["host_spec_top_ids_end_ns"] = (
+                            time.perf_counter_ns()
+                        )
+                    self._trace_xpu_replay_microscope(
+                        stage="spec_top_ids",
+                        scheduler_output=scheduler_output,
+                        num_reqs=num_reqs,
+                        batch_desc=batch_desc,
+                        cudagraph_mode=cudagraph_mode,
+                        input_ids=input_ids,
+                        positions=positions,
+                        logits_indices=logits_indices,
+                        sample_hidden_states=sample_hidden_states,
+                        spec_decode_metadata=spec_decode_metadata,
+                        extra={
+                            "top_token_ids": top_token_ids_i32.detach()
+                            .to("cpu")
+                            .tolist()
+                        },
+                    )
+                    logits = None
                 else:
                     self._xpu_local_argmax_sampled_token_ids = None
+                    self._xpu_spec_top_token_ids = None
                     if execute_device_timeline is not None:
                         execute_device_timeline["compute_logits_start_event"] = (
                             _xpu_async_output_record_timeline_event(
@@ -9384,7 +10163,8 @@ class GPUModelRunner(
                             time.perf_counter_ns()
                         )
                     with timed_region("gpu_model_runner.compute_logits"):
-                        logits = self.model.compute_logits(sample_hidden_states)
+                        logits = _compute_logits(self.model, sample_hidden_states)
+                    _xpu_sync_debug_stage("after_compute_logits")
                     if execute_device_timeline is not None:
                         execute_device_timeline["compute_logits_end_event"] = (
                             _xpu_async_output_record_timeline_event(
@@ -9449,22 +10229,20 @@ class GPUModelRunner(
                                 "clone_sample_hidden_start_event", device_type
                             )
                         )
-                        execute_device_timeline[
-                            "host_clone_sample_hidden_start_ns"
-                        ] = time.perf_counter_ns()
-                    with timed_region("gpu_model_runner.clone_sample_hidden"):
-                        sample_hidden_states = (
-                            sample_hidden_states.contiguous().clone()
+                        execute_device_timeline["host_clone_sample_hidden_start_ns"] = (
+                            time.perf_counter_ns()
                         )
+                    with timed_region("gpu_model_runner.clone_sample_hidden"):
+                        sample_hidden_states = sample_hidden_states.contiguous().clone()
                     if execute_device_timeline is not None:
                         execute_device_timeline["clone_sample_hidden_end_event"] = (
                             _xpu_async_output_record_timeline_event(
                                 "clone_sample_hidden_end_event", device_type
                             )
                         )
-                        execute_device_timeline[
-                            "host_clone_sample_hidden_end_ns"
-                        ] = time.perf_counter_ns()
+                        execute_device_timeline["host_clone_sample_hidden_end_ns"] = (
+                            time.perf_counter_ns()
+                        )
                 if not get_pp_group().is_last_rank:
                     all_gather_tensors = {
                         "residual": not is_residual_scattered_for_sp(
@@ -9488,7 +10266,8 @@ class GPUModelRunner(
                             time.perf_counter_ns()
                         )
                     with timed_region("gpu_model_runner.compute_logits"):
-                        logits = self.model.compute_logits(sample_hidden_states)
+                        logits = _compute_logits(self.model, sample_hidden_states)
+                    _xpu_sync_debug_stage("after_compute_logits")
                     if execute_device_timeline is not None:
                         execute_device_timeline["compute_logits_end_event"] = (
                             _xpu_async_output_record_timeline_event(
@@ -9598,16 +10377,13 @@ class GPUModelRunner(
 
         device_type = getattr(self.device, "type", "cuda")
         if (
-            (
-                _XPU_ASYNC_OUTPUT_DEVICE_TIMING
-                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-                or _XPU_STAGE_BOUNDARY_SYNC
-            )
-            and (
-                self.use_async_scheduling
-                or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
-                or _XPU_STAGE_BOUNDARY_SYNC
-            )
+            _XPU_ASYNC_OUTPUT_DEVICE_TIMING
+            or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+            or _XPU_STAGE_BOUNDARY_SYNC
+        ) and (
+            self.use_async_scheduling
+            or _XPU_PRE_SAMPLER_BOUNDARY_TIMING
+            or _XPU_STAGE_BOUNDARY_SYNC
         ):
             if device_timeline is None:
                 device_timeline = {}
@@ -9615,7 +10391,7 @@ class GPUModelRunner(
                 _xpu_async_output_record_timeline_event(
                     "sample_start_event", device_type
                 )
-                )
+            )
             device_timeline["host_sample_start_ns"] = time.perf_counter_ns()
         else:
             device_timeline = None
@@ -9638,17 +10414,17 @@ class GPUModelRunner(
             timed_region("gpu_model_runner.sample_total"),
         ):
             sampler_output = self._sample(logits, spec_decode_metadata)
-        sampler_output.sampled_token_ids = (
-            self._sync_xpu_sampled_token_ids_across_tp(
-                sampler_output.sampled_token_ids,
-                env_name="VLLM_XPU_SYNC_SAMPLER_TOKENS",
-                default="0",
-                timing_label="gpu_model_runner.sampler_sync_tokens",
-                strict_env_name="VLLM_XPU_SYNC_SAMPLER_TOKENS_STRICT",
-            )
+        _xpu_sync_debug_stage("after_sample")
+        sampler_output.sampled_token_ids = self._sync_xpu_sampled_token_ids_across_tp(
+            sampler_output.sampled_token_ids,
+            env_name="VLLM_XPU_SYNC_SAMPLER_TOKENS",
+            default="0",
+            timing_label="gpu_model_runner.sampler_sync_tokens",
+            strict_env_name="VLLM_XPU_SYNC_SAMPLER_TOKENS_STRICT",
         )
         self._xpu_clear_placeholder_only_replacement_suppression(
-            sampler_output, scheduler_output)
+            sampler_output, scheduler_output
+        )
         self._trace_xpu_replay_microscope(
             stage="sampler_output",
             scheduler_output=scheduler_output,
@@ -9668,9 +10444,7 @@ class GPUModelRunner(
             if isinstance(sampler_timeline, dict):
                 device_timeline.update(sampler_timeline)
             device_timeline["sample_end_event"] = (
-                _xpu_async_output_record_timeline_event(
-                    "sample_end_event", device_type
-                )
+                _xpu_async_output_record_timeline_event("sample_end_event", device_type)
             )
             device_timeline["host_sample_end_ns"] = time.perf_counter_ns()
 
@@ -9685,13 +10459,11 @@ class GPUModelRunner(
             # issues while staying on the GPU fast path.
             sampler_output.sampled_token_ids = sampler_output.sampled_token_ids.clone()
 
-        sampled_token_ids_for_next_input = (
-            self._xpu_sampled_token_ids_for_next_input(
-                sampler_output.sampled_token_ids,
-                scheduler_output,
-                sampler_output.xpu_suppressed_bonus_mask,
-                sampler_output.xpu_suppressed_replacement_mask,
-            )
+        sampled_token_ids_for_next_input = self._xpu_sampled_token_ids_for_next_input(
+            sampler_output.sampled_token_ids,
+            scheduler_output,
+            sampler_output.xpu_suppressed_bonus_mask,
+            sampler_output.xpu_suppressed_replacement_mask,
         )
 
         self._update_states_after_model_execute(
@@ -9699,6 +10471,8 @@ class GPUModelRunner(
             scheduler_output,
             sampler_output.xpu_suppressed_bonus_mask,
             sampler_output.xpu_suppressed_replacement_mask,
+            sampler_output.xpu_ddtree_path_indices,
+            sampler_output.xpu_ddtree_winner_indices,
         )
         if device_timeline is not None:
             device_timeline["state_update_end_event"] = (
@@ -9738,7 +10512,71 @@ class GPUModelRunner(
                     spec_decode_metadata,
                     spec_decode_common_attn_metadata,
                     slot_mappings,
+                    sampler_output.xpu_ddtree_path_indices,
                 )
+                if (
+                    os.environ.get("VLLM_XPU_DRAFT_ORACLE_TRACE", "").strip().lower()
+                    in ("1", "true", "yes", "on")
+                    and self._xpu_cow_worker_trace_enabled()
+                ):
+                    try:
+                        rows = []
+                        if torch.is_tensor(self._draft_token_ids):
+                            draft_rows = self._draft_token_ids.detach().cpu().tolist()
+                        else:
+                            draft_rows = list(self._draft_token_ids)
+                        if torch.is_tensor(sampled_token_ids):
+                            sampled_rows = sampled_token_ids.detach().cpu().tolist()
+                        else:
+                            sampled_rows = sampled_token_ids
+                        for row_idx, req_id in enumerate(self.input_batch.req_ids):
+                            draft_ids = (
+                                draft_rows[row_idx] if row_idx < len(draft_rows) else []
+                            )
+                            sampled_ids = (
+                                sampled_rows[row_idx]
+                                if isinstance(sampled_rows, list)
+                                and row_idx < len(sampled_rows)
+                                else []
+                            )
+                            rows.append(
+                                {
+                                    "row": int(row_idx),
+                                    "req_id": str(req_id),
+                                    "draft_token_ids": [int(tok) for tok in draft_ids],
+                                    "sampled_token_ids": [
+                                        int(tok) for tok in sampled_ids
+                                    ]
+                                    if isinstance(sampled_ids, list)
+                                    else [],
+                                    "num_tokens_no_spec": int(
+                                        self.input_batch.num_tokens_no_spec[row_idx]
+                                    ),
+                                    "num_computed_tokens_cpu": int(
+                                        self.input_batch.num_computed_tokens_cpu[
+                                            row_idx
+                                        ]
+                                    ),
+                                    "num_accepted_tokens_cpu": int(
+                                        self.input_batch.num_accepted_tokens_cpu[
+                                            row_idx
+                                        ]
+                                    ),
+                                }
+                            )
+                        self._trace_xpu_cow_worker_event(
+                            stage="draft_oracle_proposed_tokens",
+                            scheduler_output=scheduler_output,
+                            extra={
+                                "num_reqs": len(rows),
+                                "rows": rows,
+                                "trace_only": True,
+                            },
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to trace XPU draft oracle proposed tokens"
+                        )
                 if os.environ.get("VLLM_XPU_TRACE_NGRAM_PP"):
                     if torch.is_tensor(self._draft_token_ids):
                         draft_summary = {
@@ -9755,9 +10593,7 @@ class GPUModelRunner(
                             "dtype": str(sampled_token_ids.dtype),
                         }
                     else:
-                        sampled_summary = [
-                            len(toks) for toks in sampled_token_ids[:4]
-                        ]
+                        sampled_summary = [len(toks) for toks in sampled_token_ids[:4]]
                     logger.warning(
                         "XPU ngram proposed pp_rank=%s first=%s last=%s "
                         "method=%s sampled=%s draft=%s req_ids=%s",
@@ -9779,6 +10615,36 @@ class GPUModelRunner(
                 spec_decode_common_attn_metadata.max_seq_len + self.num_spec_tokens
                 <= self.effective_drafter_max_model_len
             )
+            if self.xpu_draft_fit_trace_file and (
+                self.xpu_draft_fit_trace_max_lines <= 0
+                or self.xpu_draft_fit_trace_lines < self.xpu_draft_fit_trace_max_lines
+            ):
+                try:
+                    payload = {
+                        "ts": time.time(),
+                        "input_fits_in_drafter": bool(input_fits_in_drafter),
+                        "has_spec_decode_metadata": (
+                            spec_decode_common_attn_metadata is not None
+                        ),
+                        "max_seq_len": (
+                            None
+                            if spec_decode_common_attn_metadata is None
+                            else int(spec_decode_common_attn_metadata.max_seq_len)
+                        ),
+                        "num_spec_tokens": int(self.num_spec_tokens),
+                        "effective_drafter_max_model_len": int(
+                            self.effective_drafter_max_model_len
+                        ),
+                        "num_reqs": len(self.input_batch.req_ids),
+                        "req_ids": list(self.input_batch.req_ids),
+                    }
+                    with open(
+                        self.xpu_draft_fit_trace_file, "a", encoding="utf-8"
+                    ) as handle:
+                        handle.write(json.dumps(payload, sort_keys=True) + "\n")
+                    self.xpu_draft_fit_trace_lines += 1
+                except Exception:
+                    logger.exception("Failed to write XPU draft-fit trace")
             use_gpu_toks = (
                 spec_config.use_eagle()
                 or spec_config.uses_draft_model()
@@ -9871,12 +10737,40 @@ class GPUModelRunner(
                     hidden_states,
                     scheduler_output.total_num_scheduled_tokens,
                 )
+        dump_valid_sampled_token_ids = valid_sampled_token_ids
+        if (
+            self.xpu_eagle_data_dump_dir
+            and not dump_valid_sampled_token_ids
+            and torch.is_tensor(sampler_output.sampled_token_ids)
+        ):
+            try:
+                sampled_for_dump = sampler_output.sampled_token_ids
+                if sampled_for_dump.shape[-1] == 1:
+                    dump_valid_sampled_token_ids = self._to_list(sampled_for_dump)
+                    for i in invalid_req_indices:
+                        dump_valid_sampled_token_ids[int(i)].clear()
+                else:
+                    dump_valid_sampled_token_ids, _ = RejectionSampler.parse_output(
+                        sampled_for_dump,
+                        self.input_batch.vocab_size,
+                        invalid_req_indices,
+                        logprobs_tensors=None,
+                    )
+            except Exception as exc:
+                self._xpu_eagle_data_dump_debug(
+                    "fallback_sampled_ids_failed",
+                    error=repr(exc),
+                )
         self._dump_xpu_eagle_training_step(
+            all_hidden_states=(
+                hidden_states if torch.is_tensor(hidden_states) else None
+            ),
             sample_hidden_states=sample_hidden_states,
+            aux_hidden_states=aux_hidden_states,
             input_ids=input_ids,
             positions=positions,
             logits_indices=logits_indices,
-            valid_sampled_token_ids=valid_sampled_token_ids,
+            valid_sampled_token_ids=dump_valid_sampled_token_ids,
             req_ids_output_copy=req_ids_output_copy,
             req_id_to_index_output_copy=req_id_to_index_output_copy,
             scheduler_output=scheduler_output,
@@ -10119,9 +11013,7 @@ class GPUModelRunner(
                     )
                 ),
                 device_timeline=device_timeline,
-                xpu_suppressed_bonus_mask=(
-                    sampler_output.xpu_suppressed_bonus_mask
-                ),
+                xpu_suppressed_bonus_mask=(sampler_output.xpu_suppressed_bonus_mask),
                 xpu_suppressed_replacement_mask=(
                     sampler_output.xpu_suppressed_replacement_mask
                 ),
@@ -10138,8 +11030,7 @@ class GPUModelRunner(
 
         if (
             self.device.type == "xpu"
-            and os.environ.get("VLLM_XPU_SYNC_BEFORE_ASYNC_OUTPUT_RETURN", "0")
-            == "1"
+            and os.environ.get("VLLM_XPU_SYNC_BEFORE_ASYNC_OUTPUT_RETURN", "0") == "1"
         ):
             torch.xpu.synchronize()
 
@@ -10214,7 +11105,26 @@ class GPUModelRunner(
                 req_ids,
                 [len(toks) for toks in draft_token_ids[:4]],
             )
-        return DraftTokenIds(req_ids, draft_token_ids)
+        tree_metadata = None
+        if isinstance(self.drafter, DFlashProposer):
+            tree_metadata = self.drafter.take_last_ddtree_metadata()
+        elif isinstance(self.drafter, EagleProposer | DraftModelProposer):
+            tree_metadata = self.drafter.get_fixed_tree_metadata(len(req_ids))
+        if tree_metadata is None:
+            return DraftTokenIds(req_ids, draft_token_ids)
+        parents, depths = tree_metadata
+        if len(parents) != len(req_ids) or len(depths) != len(req_ids):
+            raise RuntimeError(
+                "Speculative tree metadata batch does not match copied draft IDs: "
+                f"requests={len(req_ids)}, parents={len(parents)}, "
+                f"depths={len(depths)}"
+            )
+        return DraftTokenIds(
+            req_ids,
+            draft_token_ids,
+            draft_parent_indices=parents,
+            draft_depths=depths,
+        )
 
     def _copy_draft_token_ids_to_cpu(
         self, scheduler_output: "SchedulerOutput", zeros_only: bool = False
@@ -10237,17 +11147,18 @@ class GPUModelRunner(
         assert self.draft_token_ids_cpu is not None
         default_stream = torch.cuda.current_stream()
         num_reqs = draft_token_ids.shape[0]
-        with torch.cuda.stream(self.draft_token_ids_copy_stream):
-            if not zeros_only:
-                # Trigger async copy of draft token ids to cpu.
-                self.draft_token_ids_copy_stream.wait_stream(default_stream)
-                self.draft_token_ids_cpu[:num_reqs].copy_(
-                    draft_token_ids, non_blocking=True
-                )
-            else:
-                # No copy needed, just zero-out cpu tensor.
-                self.draft_token_ids_cpu[:num_reqs] = 0
-            self.draft_token_ids_event.record()
+        with timed_region("gpu_model_runner.draft_copy_to_cpu_launch"):
+            with torch.cuda.stream(self.draft_token_ids_copy_stream):
+                if not zeros_only:
+                    # Trigger async copy of draft token ids to cpu.
+                    self.draft_token_ids_copy_stream.wait_stream(default_stream)
+                    self.draft_token_ids_cpu[:num_reqs].copy_(
+                        draft_token_ids, non_blocking=True
+                    )
+                else:
+                    # No copy needed, just zero-out cpu tensor.
+                    self.draft_token_ids_cpu[:num_reqs] = 0
+                self.draft_token_ids_event.record()
 
     def _get_draft_token_ids_cpu(self) -> tuple[list[list[int]], list[str]]:
         if isinstance(self._draft_token_ids, list):
@@ -10257,8 +11168,13 @@ class GPUModelRunner(
             return [], []
         assert self.draft_token_ids_event is not None
         assert self.draft_token_ids_cpu is not None
-        self.draft_token_ids_event.synchronize()
-        return self.draft_token_ids_cpu[: len(req_ids)].tolist(), req_ids
+        with timed_region("gpu_model_runner.draft_cpu_event_wait"):
+            self.draft_token_ids_event.synchronize()
+        with timed_region("gpu_model_runner.draft_cpu_tolist"):
+            draft_token_ids = self.draft_token_ids_cpu[
+                : len(req_ids), : self.num_spec_tokens
+            ].tolist()
+        return draft_token_ids, req_ids
 
     def _copy_valid_sampled_token_count(
         self, next_token_ids: torch.Tensor, valid_sampled_tokens_count: torch.Tensor
@@ -10269,13 +11185,14 @@ class GPUModelRunner(
         default_stream = torch.cuda.current_stream()
         # Initialize a new stream to overlap the copy operation with
         # prepare_input of draft model.
-        with torch.cuda.stream(self.valid_sampled_token_count_copy_stream):
-            self.valid_sampled_token_count_copy_stream.wait_stream(default_stream)  # type: ignore
-            counts = valid_sampled_tokens_count
-            counts_cpu = self.valid_sampled_token_count_cpu
-            assert counts_cpu is not None
-            counts_cpu[: counts.shape[0]].copy_(counts, non_blocking=True)
-            self.valid_sampled_token_count_event.record()
+        with timed_region("gpu_model_runner.valid_count_copy_to_cpu_launch"):
+            with torch.cuda.stream(self.valid_sampled_token_count_copy_stream):
+                self.valid_sampled_token_count_copy_stream.wait_stream(default_stream)  # type: ignore
+                counts = valid_sampled_tokens_count
+                counts_cpu = self.valid_sampled_token_count_cpu
+                assert counts_cpu is not None
+                counts_cpu[: counts.shape[0]].copy_(counts, non_blocking=True)
+                self.valid_sampled_token_count_event.record()
 
         if self.use_async_spec_decode:
             # Stash for GPU-side correction in _prepare_inputs.
@@ -10291,8 +11208,110 @@ class GPUModelRunner(
 
         counts_cpu = self.valid_sampled_token_count_cpu
         assert counts_cpu is not None
-        sampled_count_event.synchronize()
-        return counts_cpu[: prev_sampled_token_ids.shape[0]].tolist()
+        with timed_region("gpu_model_runner.valid_count_cpu_event_wait"):
+            sampled_count_event.synchronize()
+        with timed_region("gpu_model_runner.valid_count_cpu_tolist"):
+            return counts_cpu[: prev_sampled_token_ids.shape[0]].tolist()
+
+    def _xpu_trace_branch_regen_candidates(
+        self,
+        *,
+        scheduler_output: "SchedulerOutput",
+        sampled_token_ids: torch.Tensor,
+        valid_sampled_tokens_count: torch.Tensor,
+        next_token_ids: torch.Tensor,
+    ) -> None:
+        if (
+            os.environ.get("VLLM_XPU_BRANCH_REGEN_TRACE", "").strip().lower()
+            not in ("1", "true", "yes", "on")
+            or not self._xpu_cow_worker_trace_enabled()
+        ):
+            return
+
+        try:
+            raw_counts = valid_sampled_tokens_count.detach().to("cpu")
+            next_ids = next_token_ids.detach().to("cpu")
+            sampled_rows = sampled_token_ids.detach().to("cpu")
+            scheduled_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+            draft_only = os.environ.get(
+                "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", ""
+            ).strip().lower() in ("1", "true", "yes", "on")
+            rows: list[dict[str, Any]] = []
+            num_reqs = min(int(raw_counts.shape[0]), len(self.input_batch.req_ids))
+            for row in range(num_reqs):
+                req_id = self.input_batch.req_ids[row]
+                scheduled = (
+                    scheduled_spec_tokens.get(req_id, ()) if req_id is not None else ()
+                )
+                scheduled_len = len(scheduled)
+                raw_visible_count = int(raw_counts[row].item())
+                if draft_only:
+                    draft_prefix_count = min(max(raw_visible_count, 0), scheduled_len)
+                else:
+                    # Normal verifier rows emit accepted draft tokens plus one
+                    # target-owned replacement/bonus token.  A legal branch
+                    # candidate can only start from the accepted draft prefix,
+                    # never from the replacement/bonus tail.
+                    draft_prefix_count = min(
+                        max(raw_visible_count - 1, 0), scheduled_len
+                    )
+                partial_reject = (
+                    scheduled_len > 0 and draft_prefix_count < scheduled_len
+                )
+                full_accept = (
+                    scheduled_len > 0
+                    and draft_prefix_count == scheduled_len
+                    and raw_visible_count > 0
+                )
+                rows.append(
+                    {
+                        "row": int(row),
+                        "req_id": None if req_id is None else str(req_id),
+                        "raw_visible_count": raw_visible_count,
+                        "draft_prefix_count": int(draft_prefix_count),
+                        "scheduled_spec_len": int(scheduled_len),
+                        "first_reject_index": (
+                            int(draft_prefix_count) if partial_reject else None
+                        ),
+                        "partial_reject": bool(partial_reject),
+                        "full_accept": bool(full_accept),
+                        "draft_only": bool(draft_only),
+                        "next_token_id": int(next_ids[row].item()),
+                        "scheduled_spec_ids_head": [
+                            int(tok) for tok in list(scheduled)[:8]
+                        ],
+                        "sampled_token_ids_head": [
+                            int(tok)
+                            for tok in sampled_rows[row].reshape(-1)[:8].tolist()
+                        ],
+                        "num_tokens_no_spec": int(
+                            self.input_batch.num_tokens_no_spec[row]
+                        ),
+                        "num_computed_tokens_cpu": int(
+                            self.input_batch.num_computed_tokens_cpu[row]
+                        ),
+                        "num_accepted_tokens_cpu": int(
+                            self.input_batch.num_accepted_tokens_cpu[row]
+                        ),
+                    }
+                )
+
+            self._trace_xpu_cow_worker_event(
+                stage="branch_regen_candidates",
+                scheduler_output=scheduler_output,
+                extra={
+                    "num_reqs": int(num_reqs),
+                    "rows": rows,
+                    "trace_only": True,
+                    "note": (
+                        "normal rows use max(raw_visible_count - 1, 0) "
+                        "clamped to scheduled_spec_len as accepted draft "
+                        "prefix; target-owned replacement/bonus is excluded"
+                    ),
+                },
+            )
+        except Exception:
+            logger.exception("Failed to trace XPU branch/regenerate candidates")
 
     def propose_draft_token_ids(
         self,
@@ -10305,6 +11324,7 @@ class GPUModelRunner(
         spec_decode_metadata: SpecDecodeMetadata | None,
         common_attn_metadata: CommonAttentionMetadata,
         slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None,
+        ddtree_path_indices: torch.Tensor | None = None,
     ) -> list[list[int]] | torch.Tensor:
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         spec_config = self.speculative_config
@@ -10418,6 +11438,12 @@ class GPUModelRunner(
             self._copy_valid_sampled_token_count(
                 next_token_ids, valid_sampled_tokens_count
             )
+            self._xpu_trace_branch_regen_candidates(
+                scheduler_output=scheduler_output,
+                sampled_token_ids=sampled_token_ids,
+                valid_sampled_tokens_count=valid_sampled_tokens_count,
+                next_token_ids=next_token_ids,
+            )
 
         elif (
             spec_config.use_eagle()
@@ -10427,6 +11453,21 @@ class GPUModelRunner(
             assert isinstance(
                 self.drafter, EagleProposer | DFlashProposer | DraftModelProposer
             )
+            ddtree_compaction_indices = None
+            if (
+                spec_decode_metadata is not None
+                and spec_decode_metadata.tree_parent_indices is not None
+            ):
+                if ddtree_path_indices is None or ddtree_path_indices.shape[0] != 1:
+                    raise RuntimeError("Missing single-request DDTree winner path")
+                root = torch.zeros(
+                    (1,), dtype=ddtree_path_indices.dtype, device=self.device
+                )
+                ddtree_compaction_indices = (
+                    torch.cat((root, ddtree_path_indices[0]), dim=0)
+                    .clamp_min_(0)
+                    .to(torch.long)
+                )
 
             if spec_config.disable_padded_drafter_batch:
                 # When padded-batch is disabled, the sampled_token_ids should be
@@ -10451,16 +11492,24 @@ class GPUModelRunner(
                     "sampled_token_ids should be a torch.Tensor when"
                     "padded-batch is enabled."
                 )
-                next_token_ids, valid_sampled_tokens_count = (
-                    self.drafter.prepare_next_token_ids_padded(
-                        sampled_token_ids,
-                        self.requests,
-                        self.input_batch,
-                        self.discard_request_mask.gpu,
+                with timed_region("gpu_model_runner.draft_prepare_next_token_ids"):
+                    next_token_ids, valid_sampled_tokens_count = (
+                        self.drafter.prepare_next_token_ids_padded(
+                            sampled_token_ids,
+                            self.requests,
+                            self.input_batch,
+                            self.discard_request_mask.gpu,
+                        )
                     )
-                )
-                self._copy_valid_sampled_token_count(
-                    next_token_ids, valid_sampled_tokens_count
+                with timed_region("gpu_model_runner.draft_copy_valid_count"):
+                    self._copy_valid_sampled_token_count(
+                        next_token_ids, valid_sampled_tokens_count
+                    )
+                self._xpu_trace_branch_regen_candidates(
+                    scheduler_output=scheduler_output,
+                    sampled_token_ids=sampled_token_ids,
+                    valid_sampled_tokens_count=valid_sampled_tokens_count,
+                    next_token_ids=next_token_ids,
                 )
 
             # Let the target override the hidden state fed to the drafter
@@ -10504,26 +11553,32 @@ class GPUModelRunner(
                     else:
                         target_hidden_states = hidden_states[token_indices]
                 else:
-                    (
-                        common_attn_metadata,
-                        token_indices_to_sample,
-                        num_rejected_tokens_gpu,
-                    ) = self.drafter.prepare_inputs_padded(
-                        common_attn_metadata,
-                        spec_decode_metadata,
-                        valid_sampled_tokens_count,
-                    )
+                    with timed_region("gpu_model_runner.draft_prepare_inputs"):
+                        (
+                            common_attn_metadata,
+                            token_indices_to_sample,
+                            num_rejected_tokens_gpu,
+                        ) = self.drafter.prepare_inputs_padded(
+                            common_attn_metadata,
+                            spec_decode_metadata,
+                            valid_sampled_tokens_count,
+                        )
                     total_num_tokens = common_attn_metadata.num_actual_tokens
                     # When padding the batch, token_indices is just a range
-                    target_token_ids = self.input_ids.gpu[:total_num_tokens]
-                    target_positions = self._get_positions(total_num_tokens)
+                    token_indices = (
+                        ddtree_compaction_indices[:total_num_tokens]
+                        if ddtree_compaction_indices is not None
+                        else slice(0, total_num_tokens)
+                    )
+                    target_token_ids = self.input_ids.gpu[token_indices]
+                    target_positions = self._get_positions(token_indices)
                     if self.use_aux_hidden_state_outputs:
                         assert aux_hidden_states is not None
                         target_hidden_states = torch.cat(
-                            [h[:total_num_tokens] for h in aux_hidden_states], dim=-1
+                            [h[token_indices] for h in aux_hidden_states], dim=-1
                         )
                     else:
-                        target_hidden_states = hidden_states[:total_num_tokens]
+                        target_hidden_states = hidden_states[token_indices]
 
             if self.supports_mm_inputs and self.drafter.supports_mm_inputs:
                 mm_embed_inputs = self._gather_mm_embeddings(
@@ -10533,18 +11588,28 @@ class GPUModelRunner(
             else:
                 mm_embed_inputs = None
 
-            draft_token_ids = self.drafter.propose(
-                target_token_ids=target_token_ids,
-                target_positions=target_positions,
-                target_hidden_states=target_hidden_states,
-                next_token_ids=next_token_ids,
-                token_indices_to_sample=token_indices_to_sample,
-                sampling_metadata=sampling_metadata,
-                common_attn_metadata=common_attn_metadata,
-                mm_embed_inputs=mm_embed_inputs,
-                num_rejected_tokens_gpu=num_rejected_tokens_gpu,
-                slot_mappings=slot_mappings,
-            )
+            if isinstance(self.drafter, DFlashProposer):
+                self._xpu_dump_ddtree_target_context(
+                    target_token_ids=target_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    path_indices=ddtree_path_indices,
+                    num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                )
+
+            with timed_region("gpu_model_runner.draft_proposer_call"):
+                draft_token_ids = self.drafter.propose(
+                    target_token_ids=target_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    next_token_ids=next_token_ids,
+                    token_indices_to_sample=token_indices_to_sample,
+                    sampling_metadata=sampling_metadata,
+                    common_attn_metadata=common_attn_metadata,
+                    mm_embed_inputs=mm_embed_inputs,
+                    num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                    slot_mappings=slot_mappings,
+                )
 
         return draft_token_ids
 
@@ -10623,18 +11688,27 @@ class GPUModelRunner(
                             "aux_hidden_state_outputs was requested"
                         )
 
-                    # Try to get auxiliary layers from speculative config,
-                    # otherwise use model's default layers
-                    aux_layers = self._get_eagle3_aux_layers_from_config()
+                    # The dump-only override lets us collect EAGLE3 training
+                    # corpora from target-owned no-spec generations without
+                    # loading an external drafter. Otherwise use the
+                    # speculative config or the model default.
+                    aux_layers = self.xpu_eagle_data_dump_aux_layers
                     if aux_layers:
                         logger.info(
-                            "Using auxiliary layers from speculative config: %s",
+                            "Using auxiliary layers from XPU EAGLE dump env: %s",
                             aux_layers,
                         )
                     else:
-                        aux_layers = (
-                            self.model.get_eagle3_default_aux_hidden_state_layers()
-                        )
+                        aux_layers = self._get_eagle3_aux_layers_from_config()
+                        if aux_layers:
+                            logger.info(
+                                "Using auxiliary layers from speculative config: %s",
+                                aux_layers,
+                            )
+                        else:
+                            aux_layers = (
+                                self.model.get_eagle3_default_aux_hidden_state_layers()
+                            )
 
                     self.model.set_aux_hidden_state_layers(aux_layers)
 
@@ -10751,9 +11825,17 @@ class GPUModelRunner(
 
         layer_ids = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
         if not layer_ids:
+            eagle_config = getattr(hf_config, "eagle_config", None)
+            if eagle_config and isinstance(eagle_config, dict):
+                layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+        if not layer_ids:
             dflash_config = getattr(hf_config, "dflash_config", None)
             if dflash_config and isinstance(dflash_config, dict):
-                layer_ids = dflash_config.get("target_layer_ids")
+                # DFlash stores pre-layer IDs; auxiliary captures are emitted
+                # after each target layer.
+                layer_ids = [
+                    i + 1 for i in (dflash_config.get("target_layer_ids") or [])
+                ]
 
         if layer_ids and isinstance(layer_ids, (list, tuple)):
             return tuple(layer_ids)
@@ -11038,6 +12120,214 @@ class GPUModelRunner(
             )
         )
 
+    def _xpu_static_dummy_logit_indices_enabled(self) -> bool:
+        return (
+            os.environ.get("VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC", "0") == "1"
+            and self.device.type == "xpu"
+        )
+
+    def _xpu_dummy_schedule_for_shape(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        create_mixed_batch: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        max_query_len = self.uniform_decode_query_len if uniform_decode else num_tokens
+        max_num_reqs = self.scheduler_config.max_num_seqs
+        if create_mixed_batch:
+            assert not uniform_decode
+            num_decode_tokens = min(max_num_reqs - 1, num_tokens // 2)
+            num_prefill_tokens = num_tokens - num_decode_tokens
+            num_scheduled_tokens_list = [1] * num_decode_tokens + [num_prefill_tokens]
+            max_query_len = num_prefill_tokens
+        elif uniform_decode:
+            num_reqs = min(max_num_reqs, cdiv(num_tokens, max_query_len))
+            num_scheduled_tokens_list = [max_query_len] * num_reqs
+            if num_tokens % max_query_len != 0:
+                num_scheduled_tokens_list[-1] = num_tokens % max_query_len
+        else:
+            num_reqs = min(num_tokens, max_num_reqs)
+            min_tokens_per_req = num_tokens // num_reqs
+            num_scheduled_tokens_list = [min_tokens_per_req] * num_reqs
+            num_scheduled_tokens_list[-1] += num_tokens % num_reqs
+
+        num_scheduled_tokens = np.array(num_scheduled_tokens_list, dtype=np.int32)
+        return num_scheduled_tokens, max_query_len
+
+    def _xpu_dummy_logit_indices_key_for_shape(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        create_mixed_batch: bool = False,
+    ) -> tuple[int, ...] | None:
+        num_scheduled_tokens, _ = self._xpu_dummy_schedule_for_shape(
+            num_tokens, uniform_decode, create_mixed_batch
+        )
+        if np.all(num_scheduled_tokens == 1):
+            return None
+        logit_indices = np.cumsum(num_scheduled_tokens) - 1
+        return tuple(int(index) for index in logit_indices)
+
+    def _xpu_dummy_metadata_key_for_shape(
+        self,
+        num_tokens: int,
+        uniform_decode: bool,
+        create_mixed_batch: bool = False,
+        profile_seq_lens: int | None = None,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        num_scheduled_tokens, max_query_len = self._xpu_dummy_schedule_for_shape(
+            num_tokens, uniform_decode, create_mixed_batch
+        )
+        num_reqs = len(num_scheduled_tokens)
+        if profile_seq_lens is not None:
+            seq_lens = np.full(num_reqs, profile_seq_lens, dtype=np.int32)
+        elif create_mixed_batch:
+            num_decode_tokens = num_reqs - 1
+            num_prefill_tokens = int(num_scheduled_tokens[-1])
+            seq_lens = np.array(
+                [1] * num_decode_tokens + [num_prefill_tokens + 1],
+                dtype=np.int32,
+            )
+        else:
+            seq_lens = np.full(num_reqs, max_query_len, dtype=np.int32)
+
+        query_start_loc = np.empty(num_reqs + 1, dtype=np.int32)
+        query_start_loc[0] = 0
+        query_start_loc[1:] = np.cumsum(num_scheduled_tokens)
+        return (
+            tuple(int(seq_len) for seq_len in seq_lens),
+            tuple(int(loc) for loc in query_start_loc),
+        )
+
+    @torch.inference_mode()
+    def _xpu_get_dummy_metadata_device(
+        self, metadata_key: tuple[tuple[int, ...], tuple[int, ...]]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = self._xpu_dummy_metadata_cache.get(metadata_key)
+        if cached is not None:
+            return cached
+
+        seq_lens_key, query_start_loc_key = metadata_key
+        seq_lens_device = torch.zeros_like(self.seq_lens)
+        query_start_loc_device = torch.zeros_like(self.query_start_loc.gpu)
+        seq_lens_cpu = torch.tensor(seq_lens_key, dtype=self.seq_lens.dtype)
+        query_start_loc_cpu = torch.tensor(
+            query_start_loc_key, dtype=self.query_start_loc.cpu.dtype
+        )
+        seq_lens_device[: len(seq_lens_key)].copy_(seq_lens_cpu)
+        query_start_loc_device[: len(query_start_loc_key)].copy_(query_start_loc_cpu)
+        if len(query_start_loc_key) < query_start_loc_device.numel():
+            query_start_loc_device[len(query_start_loc_key) :].fill_(
+                query_start_loc_key[-1]
+            )
+        self._xpu_dummy_metadata_cache[metadata_key] = (
+            seq_lens_device,
+            query_start_loc_device,
+        )
+        return seq_lens_device, query_start_loc_device
+
+    def _xpu_restore_dummy_metadata_from_cache(
+        self, metadata_key: tuple[tuple[int, ...], tuple[int, ...]]
+    ) -> None:
+        cached = self._xpu_dummy_metadata_cache.get(metadata_key)
+        if cached is None:
+            if self._xpu_dummy_static_graph_context:
+                raise RuntimeError(
+                    "VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC requires preseeded "
+                    "dummy metadata before XPU graph capture."
+                )
+            cached = self._xpu_get_dummy_metadata_device(metadata_key)
+        seq_lens_device, query_start_loc_device = cached
+        self.seq_lens.copy_(seq_lens_device, non_blocking=True)
+        self.query_start_loc.gpu.copy_(query_start_loc_device, non_blocking=True)
+
+    @torch.inference_mode()
+    def _xpu_get_dummy_logit_indices_device(
+        self, logit_indices_key: tuple[int, ...]
+    ) -> torch.Tensor:
+        cached = self._xpu_dummy_logit_indices_cache.get(logit_indices_key)
+        if cached is not None:
+            return cached
+
+        num_reqs = len(logit_indices_key)
+        if (
+            self._xpu_dummy_logit_indices_cpu is None
+            or self._xpu_dummy_logit_indices_cpu.numel() < num_reqs
+        ):
+            self._xpu_dummy_logit_indices_cpu = torch.empty(
+                self.max_num_reqs, dtype=torch.long, pin_memory=self.pin_memory
+            )
+        device_indices = torch.empty(
+            self.max_num_reqs, dtype=torch.long, device=self.device
+        )
+        self._xpu_dummy_logit_indices_cpu[:num_reqs].copy_(
+            torch.tensor(logit_indices_key, dtype=torch.long)
+        )
+        device_indices[:num_reqs].copy_(self._xpu_dummy_logit_indices_cpu[:num_reqs])
+        self._xpu_dummy_logit_indices_cache[logit_indices_key] = device_indices
+        self._xpu_dummy_logit_indices_device = device_indices
+        self._xpu_dummy_logit_indices_key = logit_indices_key
+        return device_indices
+
+    def _xpu_prepare_dummy_logit_indices_for_cudagraphs(
+        self, batch_descriptors: list[BatchDescriptor]
+    ) -> None:
+        if not self._xpu_static_dummy_logit_indices_enabled():
+            return
+
+        prepared = False
+        for desc in batch_descriptors:
+            logit_indices_key = self._xpu_dummy_logit_indices_key_for_shape(
+                desc.num_tokens, desc.uniform
+            )
+            if logit_indices_key is None:
+                continue
+            self._xpu_get_dummy_logit_indices_device(logit_indices_key)
+            prepared = True
+        if prepared:
+            torch.accelerator.synchronize()
+
+    def _xpu_prepare_dummy_static_tensors_for_cudagraphs(
+        self,
+        capture_descs: list[tuple[CUDAGraphMode, list[BatchDescriptor]]],
+        profile_seq_lens_by_desc: dict[BatchDescriptor, int] | None = None,
+    ) -> None:
+        if not self._xpu_static_dummy_logit_indices_enabled():
+            return
+
+        prepared = False
+        for _, descs in capture_descs:
+            for desc in descs:
+                logit_indices_key = self._xpu_dummy_logit_indices_key_for_shape(
+                    desc.num_tokens, desc.uniform
+                )
+                if logit_indices_key is not None:
+                    self._xpu_get_dummy_logit_indices_device(logit_indices_key)
+                    prepared = True
+
+                metadata_key = self._xpu_dummy_metadata_key_for_shape(
+                    desc.num_tokens, desc.uniform
+                )
+                self._xpu_get_dummy_metadata_device(metadata_key)
+                prepared = True
+
+                profile_seq_lens = (
+                    profile_seq_lens_by_desc.get(desc)
+                    if profile_seq_lens_by_desc is not None
+                    else None
+                )
+                if profile_seq_lens is not None:
+                    metadata_key = self._xpu_dummy_metadata_key_for_shape(
+                        desc.num_tokens, desc.uniform, profile_seq_lens=profile_seq_lens
+                    )
+                    self._xpu_get_dummy_metadata_device(metadata_key)
+                    prepared = True
+
+        self.input_batch.block_table.commit_block_table(self.max_num_reqs)
+        prepared = True
+        if prepared:
+            torch.accelerator.synchronize()
+
     @torch.inference_mode()
     def _dummy_run(
         self,
@@ -11053,6 +12343,7 @@ class GPUModelRunner(
         is_graph_capturing: bool = False,
         num_active_loras: int = 0,
         profile_seq_lens: int | None = None,
+        xpu_static_dummy_metadata: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Run a dummy forward pass to warm up/profile run or capture the
@@ -11213,7 +12504,8 @@ class GPUModelRunner(
             and self.num_spec_tokens > 0
             and uniform_decode
             and max_query_len == self.uniform_decode_query_len
-            and cudagraph_runtime_mode in (
+            and cudagraph_runtime_mode
+            in (
                 CUDAGraphMode.NONE,
                 CUDAGraphMode.PIECEWISE,
             )
@@ -11231,6 +12523,10 @@ class GPUModelRunner(
                 or cudagraph_runtime_mode == CUDAGraphMode.FULL
                 or spec_decode_capture_shape
             ):
+                use_static_metadata = (
+                    xpu_static_dummy_metadata
+                    and self._xpu_static_dummy_logit_indices_enabled()
+                )
                 if profile_seq_lens is not None:
                     seq_lens = profile_seq_lens  # type: ignore[assignment]
                 elif create_mixed_batch:
@@ -11245,19 +12541,35 @@ class GPUModelRunner(
                     seq_lens = max_query_len  # type: ignore[assignment]
                 self.optimistic_seq_lens_cpu[:num_reqs] = seq_lens
                 self.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
-                self.seq_lens.copy_(self.optimistic_seq_lens_cpu, non_blocking=True)
 
                 cum_num_tokens = self._get_cumsum_and_arange(
                     num_scheduled_tokens, self.query_pos.np
                 )
+                self.query_start_loc.np[0] = 0
                 self.query_start_loc.np[1 : num_reqs + 1] = cum_num_tokens
-                self.query_start_loc.copy_to_gpu()
+                if num_reqs_padded > num_reqs:
+                    self.query_start_loc.np[num_reqs + 1 : num_reqs_padded + 1].fill_(
+                        cum_num_tokens[-1]
+                    )
 
-                # Sync block table CPU->GPU so cleared rows from
-                # remove_request() are visible to the attention metadata
-                # builder. Without this, stale block IDs from finished
-                # requests can corrupt Mamba state.
-                self.input_batch.block_table.commit_block_table(num_reqs_padded)
+                if use_static_metadata:
+                    metadata_key = self._xpu_dummy_metadata_key_for_shape(
+                        num_tokens,
+                        uniform_decode,
+                        create_mixed_batch,
+                        profile_seq_lens,
+                    )
+                    if not is_graph_capturing:
+                        self._xpu_restore_dummy_metadata_from_cache(metadata_key)
+                else:
+                    self.seq_lens.copy_(self.optimistic_seq_lens_cpu, non_blocking=True)
+                    self.query_start_loc.copy_to_gpu()
+
+                    # Sync block table CPU->GPU so cleared rows from
+                    # remove_request() are visible to the attention metadata
+                    # builder. Without this, stale block IDs from finished
+                    # requests can corrupt Mamba state.
+                    self.input_batch.block_table.commit_block_table(num_reqs_padded)
 
                 pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
                 attn_metadata, _ = self._build_attention_metadata(
@@ -11269,6 +12581,8 @@ class GPUModelRunner(
                     for_cudagraph_capture=(
                         is_graph_capturing or spec_decode_capture_shape
                     ),
+                    is_graph_capturing=is_graph_capturing,
+                    xpu_cudagraph_runtime_mode=cudagraph_runtime_mode,
                     slot_mappings=slot_mappings_by_group,
                     use_spec_decode=self.speculative_config is not None,
                 )
@@ -11397,6 +12711,12 @@ class GPUModelRunner(
                 ):
                     use_cudagraphs = False
 
+                if (
+                    os.environ.get("VLLM_XPU_DRAFT_DISABLE_CUDAGRAPHS", "0")
+                    == "1"
+                ):
+                    use_cudagraphs = False
+
                 self.drafter.dummy_run(
                     num_tokens,
                     use_cudagraphs=use_cudagraphs,
@@ -11426,33 +12746,22 @@ class GPUModelRunner(
             self.eplb_step(is_dummy=True, is_profile=is_profile)
 
         logit_indices = np.cumsum(num_scheduled_tokens) - 1
-        if (
-            os.environ.get("VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC", "0") == "1"
-            and self.device.type == "xpu"
-        ):
+        if self._xpu_static_dummy_logit_indices_enabled():
             if np.all(num_scheduled_tokens == 1):
                 return hidden_states, hidden_states[:num_reqs]
-            if (
-                self._xpu_dummy_logit_indices_cpu is None
-                or self._xpu_dummy_logit_indices_cpu.numel() < num_reqs
-            ):
-                self._xpu_dummy_logit_indices_cpu = torch.empty(
-                    self.max_num_reqs, dtype=torch.long, pin_memory=self.pin_memory
+            logit_indices_key = tuple(int(index) for index in logit_indices)
+            cached_device = self._xpu_dummy_logit_indices_cache.get(logit_indices_key)
+            if cached_device is not None:
+                logit_indices_device = cached_device[:num_reqs]
+                return hidden_states, hidden_states[logit_indices_device]
+            if is_graph_capturing:
+                raise RuntimeError(
+                    "VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC requires preseeded "
+                    "dummy logit indices before XPU graph capture."
                 )
-            if (
-                self._xpu_dummy_logit_indices_device is None
-                or self._xpu_dummy_logit_indices_device.numel() < num_reqs
-            ):
-                self._xpu_dummy_logit_indices_device = torch.empty(
-                    self.max_num_reqs, dtype=torch.long, device=self.device
-                )
-            self._xpu_dummy_logit_indices_cpu[:num_reqs].copy_(
-                torch.from_numpy(logit_indices).to(torch.long)
-            )
-            self._xpu_dummy_logit_indices_device[:num_reqs].copy_(
-                self._xpu_dummy_logit_indices_cpu[:num_reqs], non_blocking=True
-            )
-            logit_indices_device = self._xpu_dummy_logit_indices_device[:num_reqs]
+            logit_indices_device = self._xpu_get_dummy_logit_indices_device(
+                logit_indices_key
+            )[:num_reqs]
         else:
             logit_indices_device = torch.from_numpy(logit_indices).to(
                 self.device, non_blocking=True
@@ -11499,9 +12808,7 @@ class GPUModelRunner(
             dtype=torch.int32,
             device=self.device,
         )
-        offsets = torch.arange(
-            num_spec_tokens, dtype=torch.int32, device=self.device
-        )
+        offsets = torch.arange(num_spec_tokens, dtype=torch.int32, device=self.device)
         target_logits_indices = (
             group_starts.unsqueeze(1) + offsets.unsqueeze(0)
         ).reshape(-1)
@@ -11613,9 +12920,7 @@ class GPUModelRunner(
             # packed verifier row. The target/draft forward path is captured by
             # the normal PIECEWISE cudagraph sweep.
             spec_num_reqs = 1
-            dummy_spec_decode_metadata = self._dummy_spec_decode_metadata(
-                spec_num_reqs
-            )
+            dummy_spec_decode_metadata = self._dummy_spec_decode_metadata(spec_num_reqs)
             num_logits = int(dummy_spec_decode_metadata.logits_indices.numel())
             # draft_probs = torch.randn(
             #     num_tokens, logits.shape[-1], device=self.device,
@@ -11883,6 +13188,72 @@ class GPUModelRunner(
 
         logger.debug("Cleaned up profiling KV cache and CUDA graphs")
 
+    def _xpu_filter_cudagraph_capture_descs(
+        self,
+        capture_descs: list[tuple[CUDAGraphMode, list[BatchDescriptor]]],
+    ) -> list[tuple[CUDAGraphMode, list[BatchDescriptor]]]:
+        if self.device.type != "xpu":
+            return capture_descs
+
+        skip_prefill = (
+            os.environ.get("VLLM_XPU_DISABLE_PREFILL_CUDAGRAPH_REPLAY", "0") == "1"
+        )
+        skip_spec_decode = (
+            os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY", "0") == "1"
+            and self.num_spec_tokens > 0
+        )
+        skip_decode = (
+            os.environ.get("VLLM_XPU_DISABLE_DECODE_CUDAGRAPH_REPLAY", "0") == "1"
+        )
+        if not (skip_prefill or skip_spec_decode or skip_decode):
+            return capture_descs
+
+        filtered: list[tuple[CUDAGraphMode, list[BatchDescriptor]]] = []
+        skipped_prefill = 0
+        skipped_spec_decode = 0
+        skipped_decode = 0
+        for mode, descs in capture_descs:
+            kept_descs: list[BatchDescriptor] = []
+            for desc in descs:
+                if (
+                    mode == CUDAGraphMode.PIECEWISE
+                    and skip_prefill
+                    and not desc.uniform
+                ):
+                    skipped_prefill += 1
+                    continue
+                if mode == CUDAGraphMode.PIECEWISE and desc.uniform:
+                    if skip_decode:
+                        skipped_decode += 1
+                        continue
+                    if skip_spec_decode:
+                        skipped_spec_decode += 1
+                        continue
+                kept_descs.append(desc)
+            if kept_descs:
+                filtered.append((mode, kept_descs))
+
+        if skipped_prefill:
+            logger.info_once(
+                "Skipping %d non-uniform PIECEWISE CUDA graph captures "
+                "because VLLM_XPU_DISABLE_PREFILL_CUDAGRAPH_REPLAY=1.",
+                skipped_prefill,
+            )
+        if skipped_spec_decode:
+            logger.info_once(
+                "Skipping %d uniform PIECEWISE speculative decode CUDA graph "
+                "captures because "
+                "VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY=1.",
+                skipped_spec_decode,
+            )
+        if skipped_decode:
+            logger.info_once(
+                "Skipping %d uniform PIECEWISE decode CUDA graph captures "
+                "because VLLM_XPU_DISABLE_DECODE_CUDAGRAPH_REPLAY=1.",
+                skipped_decode,
+            )
+        return filtered
+
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
         with set_current_vllm_config(self.vllm_config):
@@ -11890,7 +13261,9 @@ class GPUModelRunner(
 
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
 
-        capture_descs = self.cudagraph_dispatcher.get_capture_descs()
+        capture_descs = self._xpu_filter_cudagraph_capture_descs(
+            self.cudagraph_dispatcher.get_capture_descs()
+        )
 
         total_graphs = sum(len(descs) for _, descs in capture_descs)
         if total_graphs == 0:
@@ -11914,50 +13287,67 @@ class GPUModelRunner(
             original_pools[id(instance)] = instance.graph_pool
             instance.graph_pool = profiling_pool
 
-        set_cudagraph_capturing_enabled(True)
-        with self._freeze_gc(), graph_capture(device=self.device):
-            shared_memory_estimate = {}
-            per_graph_estimate = {}
-            torch.accelerator.synchronize()
-            torch.accelerator.empty_cache()
-
-            for mode, descs in capture_descs:
-                profile_descs = descs[:2]
-                mem_samples: list[int] = []
-
-                for i, desc in enumerate(profile_descs):
-                    mem_before = torch.cuda.mem_get_info()[0]
-                    self._warmup_and_capture(
-                        desc,
-                        cudagraph_runtime_mode=mode,
-                        profile_seq_lens=(
-                            min(
-                                self.max_model_len,
-                                self.max_num_tokens // desc.num_tokens,
-                            )
-                            if mode == CUDAGraphMode.FULL and i == 0
-                            else None
-                        ),
-                    )
-                    torch.accelerator.synchronize()
-                    free_after = torch.cuda.mem_get_info()[0]
-                    mem_samples.append(mem_before - free_after)
-
-                first_capture = mem_samples[0]
-                # Use at least 1 MiB per graph for driver overhead
-                per_graph = max(mem_samples[1] if len(mem_samples) > 1 else 0, 1 << 20)
-
-                shared_memory_estimate[mode] = first_capture
-                per_graph_estimate[mode] = per_graph * (len(descs) - 1)
-
-                logger.debug(
-                    "Estimated %s CUDA graph memory: "
-                    "%.2f MiB first-capture + (%d-1) × %.2f MiB per-graph",
-                    mode.name,
-                    first_capture / (1 << 20),
-                    len(descs),
-                    per_graph / (1 << 20),
+        profile_seq_lens_by_desc: dict[BatchDescriptor, int] = {}
+        for mode, descs in capture_descs:
+            if mode == CUDAGraphMode.FULL and descs:
+                desc = descs[0]
+                profile_seq_lens_by_desc[desc] = min(
+                    self.max_model_len,
+                    self.max_num_tokens // desc.num_tokens,
                 )
+        self._xpu_prepare_dummy_static_tensors_for_cudagraphs(
+            capture_descs, profile_seq_lens_by_desc
+        )
+
+        set_cudagraph_capturing_enabled(True)
+        self._xpu_dummy_static_graph_context = (
+            self._xpu_static_dummy_logit_indices_enabled()
+        )
+        try:
+            with self._freeze_gc(), graph_capture(device=self.device):
+                shared_memory_estimate = {}
+                per_graph_estimate = {}
+                torch.accelerator.synchronize()
+                torch.accelerator.empty_cache()
+
+                for mode, descs in capture_descs:
+                    profile_descs = descs[:2]
+                    mem_samples: list[int] = []
+
+                    for i, desc in enumerate(profile_descs):
+                        mem_before = torch.cuda.mem_get_info()[0]
+                        self._warmup_and_capture(
+                            desc,
+                            cudagraph_runtime_mode=mode,
+                            profile_seq_lens=(
+                                profile_seq_lens_by_desc[desc]
+                                if mode == CUDAGraphMode.FULL and i == 0
+                                else None
+                            ),
+                        )
+                        torch.accelerator.synchronize()
+                        free_after = torch.cuda.mem_get_info()[0]
+                        mem_samples.append(mem_before - free_after)
+
+                    first_capture = mem_samples[0]
+                    # Use at least 1 MiB per graph for driver overhead
+                    per_graph = max(
+                        mem_samples[1] if len(mem_samples) > 1 else 0, 1 << 20
+                    )
+
+                    shared_memory_estimate[mode] = first_capture
+                    per_graph_estimate[mode] = per_graph * (len(descs) - 1)
+
+                    logger.debug(
+                        "Estimated %s CUDA graph memory: "
+                        "%.2f MiB first-capture + (%d-1) × %.2f MiB per-graph",
+                        mode.name,
+                        first_capture / (1 << 20),
+                        len(descs),
+                        per_graph / (1 << 20),
+                    )
+        finally:
+            self._xpu_dummy_static_graph_context = False
 
         set_cudagraph_capturing_enabled(False)
         CUDAGraphWrapper.clear_all_graphs()
@@ -12032,35 +13422,44 @@ class GPUModelRunner(
             if callable(sanitize_qk_norms):
                 stats = sanitize_qk_norms()
                 torch.accelerator.synchronize()
-                logger.info(
-                    "MiniMax q/k RMSNorm pre-capture sanitize: %s", stats
-                )
+                logger.info("MiniMax q/k RMSNorm pre-capture sanitize: %s", stats)
 
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
         # can reuse the memory pool allocated for the large shapes.
+        capture_descs = self._xpu_filter_cudagraph_capture_descs(
+            self.cudagraph_dispatcher.get_capture_descs()
+        )
+        self._xpu_prepare_dummy_static_tensors_for_cudagraphs(capture_descs)
+
         set_cudagraph_capturing_enabled(True)
-        with self._freeze_gc(), graph_capture(device=self.device):
-            torch.accelerator.synchronize()
-            torch.accelerator.empty_cache()
-            start_free_gpu_memory = torch.cuda.mem_get_info()[0]
-
-            for (
-                runtime_mode,
-                batch_descs,
-            ) in self.cudagraph_dispatcher.get_capture_descs():
-                self._capture_cudagraphs(
-                    batch_descriptors=batch_descs,
-                    cudagraph_runtime_mode=runtime_mode,
-                )
+        self._xpu_dummy_static_graph_context = (
+            self._xpu_static_dummy_logit_indices_enabled()
+        )
+        try:
+            with self._freeze_gc(), graph_capture(device=self.device):
                 torch.accelerator.synchronize()
+                torch.accelerator.empty_cache()
+                start_free_gpu_memory = torch.cuda.mem_get_info()[0]
 
-            # Capture encoder CUDA graphs if enabled
-            if self.encoder_cudagraph_manager is not None:
-                self.encoder_cudagraph_manager.capture()
+                for (
+                    runtime_mode,
+                    batch_descs,
+                ) in capture_descs:
+                    self._capture_cudagraphs(
+                        batch_descriptors=batch_descs,
+                        cudagraph_runtime_mode=runtime_mode,
+                    )
+                    torch.accelerator.synchronize()
 
-            torch.accelerator.synchronize()
-            end_free_gpu_memory = torch.cuda.mem_get_info()[0]
+                # Capture encoder CUDA graphs if enabled
+                if self.encoder_cudagraph_manager is not None:
+                    self.encoder_cudagraph_manager.capture()
+
+                torch.accelerator.synchronize()
+                end_free_gpu_memory = torch.cuda.mem_get_info()[0]
+        finally:
+            self._xpu_dummy_static_graph_context = False
 
         # Disable cudagraph capturing globally, so any unexpected cudagraph
         # capturing will be detected and raise an error after here.
@@ -12100,6 +13499,7 @@ class GPUModelRunner(
         if num_warmups is None:
             num_warmups = self.compilation_config.cudagraph_num_of_warmups
         force_attention = cudagraph_runtime_mode == CUDAGraphMode.FULL
+        xpu_static_dummy_metadata = self._xpu_dummy_static_graph_context
         for _ in range(num_warmups):
             self._dummy_run(
                 desc.num_tokens,
@@ -12111,6 +13511,7 @@ class GPUModelRunner(
                 remove_lora=False,
                 num_active_loras=desc.num_active_loras,
                 profile_seq_lens=profile_seq_lens,
+                xpu_static_dummy_metadata=xpu_static_dummy_metadata,
             )
         self._dummy_run(
             desc.num_tokens,
@@ -12122,6 +13523,7 @@ class GPUModelRunner(
             num_active_loras=desc.num_active_loras,
             is_graph_capturing=True,
             profile_seq_lens=profile_seq_lens,
+            xpu_static_dummy_metadata=xpu_static_dummy_metadata,
         )
 
     def _capture_cudagraphs(
@@ -12136,6 +13538,8 @@ class GPUModelRunner(
 
         if not batch_descriptors:
             return
+
+        self._xpu_prepare_dummy_logit_indices_for_cudagraphs(batch_descriptors)
 
         uniform_decode = batch_descriptors[0].uniform
 
@@ -12166,10 +13570,30 @@ class GPUModelRunner(
                     uniform_decode=uniform_decode,
                 )
             )
+            profile_seq_lens = None
+            if (
+                cudagraph_runtime_mode == CUDAGraphMode.FULL
+                and os.environ.get("VLLM_XPU_DDTREE_FULL_GRAPH", "0") == "1"
+                and (
+                    os.environ.get("VLLM_XPU_DDTREE_NATIVE_TREE_ATTN", "0") == "1"
+                    or os.environ.get("VLLM_XPU_TREE_ATTN_BOOL_SDPA", "0") == "1"
+                )
+            ):
+                profile_seq_lens = int(
+                    os.environ.get(
+                        "VLLM_XPU_DDTREE_GRAPH_SEQ_CAPACITY",
+                        str(
+                            self.kv_cache_config.kv_cache_groups[
+                                0
+                            ].kv_cache_spec.block_size
+                        ),
+                    )
+                )
             self._warmup_and_capture(
                 batch_desc,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
                 allow_microbatching=allow_microbatching,
+                profile_seq_lens=profile_seq_lens,
             )
             torch.accelerator.synchronize()
         self.maybe_remove_all_loras(self.lora_config)
@@ -12308,19 +13732,77 @@ class GPUModelRunner(
         """
         min_cg_support = AttentionCGSupport.ALWAYS
         min_cg_attn_backend = None
+        drafter = getattr(self, "drafter", None)
+        draft_attn_layer_names = set(
+            getattr(drafter, "_draft_attn_layer_names", ())
+        )
+        trace_ddtree_graph_support = (
+            os.environ.get("VLLM_XPU_DDTREE_GRAPH_CAPABILITY_TRACE", "0") == "1"
+        )
+        if trace_ddtree_graph_support:
+            logger.warning(
+                "DDTree graph capability trace: requested_mode=%s "
+                "uniform_decode_query_len=%s draft_layers=%s",
+                self.compilation_config.cudagraph_mode,
+                self.uniform_decode_query_len,
+                sorted(draft_attn_layer_names),
+            )
 
-        for attn_backend_set, kv_cache_group in zip(
-            attention_backends, kv_cache_groups
+        for group_index, (attn_backend_set, kv_cache_group) in enumerate(
+            zip(attention_backends, kv_cache_groups)
         ):
+            skip_draft_group = os.environ.get(
+                "VLLM_XPU_DDTREE_FULL_GRAPH", "0"
+            ) == "1" and (
+                kv_cache_group.is_eagle_group
+                or (
+                    bool(kv_cache_group.layer_names)
+                    and all(
+                        name in draft_attn_layer_names
+                        for name in kv_cache_group.layer_names
+                    )
+                )
+            )
+            if trace_ddtree_graph_support:
+                logger.warning(
+                    "DDTree graph capability group=%d eagle=%s skip_draft=%s "
+                    "layers=%s backends=%s kv_spec=%s",
+                    group_index,
+                    kv_cache_group.is_eagle_group,
+                    skip_draft_group,
+                    kv_cache_group.layer_names,
+                    sorted(backend.__name__ for backend in attn_backend_set),
+                    type(kv_cache_group.kv_cache_spec).__name__,
+                )
+            if skip_draft_group:
+                # The DFlash model owns a separate PIECEWISE dispatcher. Its
+                # FlashAttention backend must not downgrade the target
+                # verifier's independently captured full decode graph.
+                continue
             for attn_backend in attn_backend_set:
                 builder_cls = attn_backend.get_builder_cls()
 
                 cg_support = builder_cls.get_cudagraph_support(
                     self.vllm_config, kv_cache_group.kv_cache_spec
                 )
+                if trace_ddtree_graph_support:
+                    logger.warning(
+                        "DDTree graph capability group=%d backend=%s "
+                        "builder=%s support=%s",
+                        group_index,
+                        attn_backend.__name__,
+                        builder_cls.__name__,
+                        cg_support,
+                    )
                 if cg_support.value < min_cg_support.value:
                     min_cg_support = cg_support
                     min_cg_attn_backend = attn_backend.__name__
+        if trace_ddtree_graph_support:
+            logger.warning(
+                "DDTree graph capability result: min_backend=%s min_support=%s",
+                min_cg_attn_backend,
+                min_cg_support,
+            )
         cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(
             min_cg_support,
             min_cg_attn_backend,
@@ -12349,7 +13831,19 @@ class GPUModelRunner(
                 | DraftModelProposer
                 | ExtractHiddenStatesProposer,
             )
-            self.drafter.initialize_cudagraph_keys(cudagraph_mode)
+            drafter_cudagraph_mode = cudagraph_mode
+            if (
+                self.device.type == "xpu"
+                and os.environ.get("VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY", "0")
+                == "1"
+                and drafter_cudagraph_mode != CUDAGraphMode.NONE
+            ):
+                logger.info_once(
+                    "Disabling speculative drafter CUDA graph keys on XPU "
+                    "because VLLM_XPU_DISABLE_SPEC_DECODE_CUDAGRAPH_REPLAY=1."
+                )
+                drafter_cudagraph_mode = CUDAGraphMode.NONE
+            self.drafter.initialize_cudagraph_keys(drafter_cudagraph_mode)
 
     def calculate_reorder_batch_threshold(self) -> None:
         """
@@ -12962,9 +14456,9 @@ class GPUModelRunner(
         if not buffers or sampled_token_ids.device.type != "xpu":
             return None
         next_index = self.async_sampled_token_ids_pinned_cpu_buffer_index
-        self.async_sampled_token_ids_pinned_cpu_buffer_index = (
-            next_index + 1
-        ) % len(buffers)
+        self.async_sampled_token_ids_pinned_cpu_buffer_index = (next_index + 1) % len(
+            buffers
+        )
         buffer = buffers[next_index]
         if buffer.dtype != sampled_token_ids.dtype:
             return None

@@ -70,6 +70,69 @@ def _xpu_spec_decode_draft_only_enabled() -> bool:
     )
 
 
+def _xpu_rejection_sync_debug_stage(stage: str) -> None:
+    stages = {
+        item.strip()
+        for item in os.environ.get(
+            "VLLM_XPU_REJECTION_SYNC_DEBUG_STAGES", "").split(",")
+        if item.strip()
+    }
+    if "*" not in stages and stage not in stages:
+        return
+    try:
+        torch.xpu.synchronize()
+    except Exception as exc:
+        raise RuntimeError(
+            f"XPU rejection sampler sync failed at {stage}") from exc
+
+
+def _select_spec_logits_rows(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    num_draft_tokens: list[int],
+    *,
+    target_rows: bool,
+    draft_only: bool,
+) -> torch.Tensor:
+    if (
+        os.environ.get("VLLM_XPU_SAFE_SPEC_LOGITS_SELECT", "0") != "1"
+        or logits.device.type != "xpu"
+    ):
+        return logits[indices]
+
+    total_target_rows = sum(num_draft_tokens)
+    if target_rows:
+        if total_target_rows == 0:
+            return logits.new_empty((0, *logits.shape[1:]))
+        if draft_only and logits.shape[0] == total_target_rows:
+            return logits
+        selected = torch.empty(
+            (total_target_rows, *logits.shape[1:]),
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        src = 0
+        dst = 0
+        for num_draft in num_draft_tokens:
+            if num_draft > 0:
+                selected[dst:dst + num_draft].copy_(
+                    logits[src:src + num_draft])
+                dst += num_draft
+            src += num_draft if draft_only else num_draft + 1
+        return selected
+
+    selected = torch.empty(
+        (len(num_draft_tokens), *logits.shape[1:]),
+        dtype=logits.dtype,
+        device=logits.device,
+    )
+    src = 0
+    for req_idx, num_draft in enumerate(num_draft_tokens):
+        selected[req_idx].copy_(logits[src + num_draft])
+        src += num_draft + 1
+    return selected
+
+
 class RejectionSampler(nn.Module):
     """
     The implementation strictly follows the algorithm described in
@@ -125,6 +188,12 @@ class RejectionSampler(nn.Module):
             os.environ.get("VLLM_XPU_SPEC_DECODE_BONUS_LOGIT_TRACE_MAX_LINES",
                            "0") or "0")
         self.xpu_bonus_logit_trace_lines = 0
+        self.xpu_spec_verify_trace_file = os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_FILE")
+        self.xpu_spec_verify_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_MAX_LINES",
+                           "0") or "0")
+        self.xpu_spec_verify_trace_lines = 0
 
     def forward(
         self,
@@ -162,6 +231,87 @@ class RejectionSampler(nn.Module):
         bonus_logits_indices = metadata.bonus_logits_indices
         target_logits_indices = metadata.target_logits_indices
 
+        if metadata.tree_parent_indices is not None:
+            if not sampling_metadata.all_greedy or self.synthetic_mode:
+                raise NotImplementedError(
+                    "The first DDTree endpoint supports exact greedy sampling only"
+                )
+            if sampling_metadata.max_num_logprobs is not None:
+                raise NotImplementedError(
+                    "DDTree logprobs require path-aware logits processing"
+                )
+            non_argmax_processors = (
+                sampling_metadata.logitsprocs.non_argmax_invariant
+            )
+            unsupported_processors = [
+                processor
+                for processor in non_argmax_processors
+                if not isinstance(processor, MinTokensLogitsProcessor)
+            ]
+            if (
+                not sampling_metadata.no_penalties
+                or sampling_metadata.bad_words_token_ids
+                or sampling_metadata.allowed_token_ids_mask is not None
+                or unsupported_processors
+            ):
+                raise NotImplementedError(
+                    "DDTree penalties and logits processors are not implemented: "
+                    f"no_penalties={sampling_metadata.no_penalties}, "
+                    f"bad_words={bool(sampling_metadata.bad_words_token_ids)}, "
+                    "allowed_mask="
+                    f"{sampling_metadata.allowed_token_ids_mask is not None}, "
+                    "unsupported_processors="
+                    f"{[type(p).__name__ for p in unsupported_processors]}"
+                )
+            tree_logits = logits[metadata.logits_indices].float()
+            assert metadata.tree_depths is not None
+            for processor in non_argmax_processors:
+                assert isinstance(processor, MinTokensLogitsProcessor)
+                for req_index, (min_tokens, output_ids, stop_ids) in (
+                    processor.min_toks.items()
+                ):
+                    if req_index >= len(metadata.num_draft_tokens) or not stop_ids:
+                        continue
+                    request_rows = metadata.num_draft_tokens[req_index] + 1
+                    request_offset = sum(
+                        count + 1
+                        for count in metadata.num_draft_tokens[:req_index]
+                    )
+                    remaining = max(0, min_tokens - len(output_ids))
+                    depths = metadata.tree_depths[
+                        request_offset : request_offset + request_rows
+                    ]
+                    masked_rows = torch.nonzero(
+                        depths < remaining, as_tuple=False
+                    ).flatten() + request_offset
+                    if masked_rows.numel():
+                        stop_tensor = torch.tensor(
+                            sorted(stop_ids),
+                            dtype=torch.long,
+                            device=tree_logits.device,
+                        )
+                        row_indices = masked_rows.repeat_interleave(
+                            stop_tensor.numel()
+                        )
+                        token_indices = stop_tensor.repeat(masked_rows.numel())
+                        tree_logits[row_indices, token_indices] = -float("inf")
+            target_argmax = tree_logits.argmax(dim=-1).to(torch.int32).contiguous()
+            output_token_ids, path_indices, winner_indices = ddtree_greedy_sample(
+                metadata.draft_token_ids,
+                metadata.num_draft_tokens,
+                metadata.max_spec_len,
+                metadata.cu_num_draft_tokens,
+                metadata.cu_num_sampled_tokens,
+                metadata.tree_parent_indices,
+                target_argmax,
+            )
+            return SamplerOutput(
+                sampled_token_ids=output_token_ids,
+                logprobs_tensors=None,
+                xpu_ddtree_path_indices=path_indices,
+                xpu_ddtree_winner_indices=winner_indices,
+            )
+
         draft_only = _xpu_spec_decode_draft_only_enabled()
 
         # When indexing with a tensor (bonus_logits_indices), PyTorch
@@ -174,7 +324,14 @@ class RejectionSampler(nn.Module):
             bonus_sampler_output = None
             bonus_token_ids = None
         else:
-            bonus_logits = logits[bonus_logits_indices]
+            bonus_logits = _select_spec_logits_rows(
+                logits,
+                bonus_logits_indices,
+                metadata.num_draft_tokens,
+                target_rows=False,
+                draft_only=False,
+            )
+            _xpu_rejection_sync_debug_stage("after_bonus_logits_index")
             bonus_sampler_output = self.sampler(
                 logits=bonus_logits,
                 sampling_metadata=replace(
@@ -188,6 +345,7 @@ class RejectionSampler(nn.Module):
                 if self.is_processed_logprobs_mode
                 else "raw_logits",
             )
+            _xpu_rejection_sync_debug_stage("after_bonus_sampler")
             bonus_token_ids = bonus_sampler_output.sampled_token_ids
         xpu_suppressed_bonus_mask = None
         xpu_suppressed_replacement_mask = None
@@ -195,18 +353,28 @@ class RejectionSampler(nn.Module):
         # Just like `bonus_logits`, `target_logits` is a new tensor with
         # separate storage from the original `logits` tensor. Therefore,
         # it is safe to update `target_logits` in place.
-        raw_target_logits = logits[target_logits_indices]
+        raw_target_logits = _select_spec_logits_rows(
+            logits,
+            target_logits_indices,
+            metadata.num_draft_tokens,
+            target_rows=True,
+            draft_only=draft_only,
+        )
+        _xpu_rejection_sync_debug_stage("after_target_logits_index")
         # Use float32 for the target_logits.
         raw_target_logits = raw_target_logits.to(torch.float32)
+        _xpu_rejection_sync_debug_stage("after_target_logits_float")
         target_logits = raw_target_logits
         if not self.is_processed_logprobs_mode:
             # Clone raw_target_logits before applying processors to preserve
             # the original raw logits for logprobs computation, since
             # apply_logits_processors modifies the tensor in-place.
             target_logits = target_logits.clone()
+            _xpu_rejection_sync_debug_stage("after_target_logits_clone")
         target_logits = self.apply_logits_processors(
             target_logits, sampling_metadata, metadata
         )
+        _xpu_rejection_sync_debug_stage("after_logits_processors")
         # [num_tokens, vocab_size]
         # NOTE(woosuk): `target_logits` can be updated in place inside the
         # `apply_sampling_constraints` function.
@@ -215,6 +383,7 @@ class RejectionSampler(nn.Module):
             metadata.cu_num_draft_tokens,
             sampling_metadata,
         )
+        _xpu_rejection_sync_debug_stage("after_sampling_constraints")
 
         if draft_only:
             if not sampling_metadata.all_greedy or self.synthetic_mode:
@@ -240,6 +409,16 @@ class RejectionSampler(nn.Module):
                 metadata.max_spec_len,
                 metadata.cu_num_draft_tokens,
                 target_logits,
+            )
+            _xpu_rejection_sync_debug_stage("after_draft_only_greedy_sample")
+            self._trace_xpu_spec_verify_tokens(
+                stage="dense_draft_only",
+                metadata=metadata,
+                output_token_ids=output_token_ids,
+                target_logits=target_logits,
+                bonus_token_ids=None,
+                sampling_metadata=sampling_metadata,
+                draft_only=draft_only,
             )
             # This experimental XPU path is used only for deterministic
             # throughput/parity work. Returning token IDs without logprobs keeps
@@ -273,6 +452,16 @@ class RejectionSampler(nn.Module):
             sampling_metadata,
             synthetic_mode=self.synthetic_mode,
             synthetic_conditional_rates=self.synthetic_conditional_rates,
+        )
+        _xpu_rejection_sync_debug_stage("after_rejection_sample")
+        self._trace_xpu_spec_verify_tokens(
+            stage="dense",
+            metadata=metadata,
+            output_token_ids=output_token_ids,
+            target_logits=target_logits,
+            bonus_token_ids=bonus_token_ids,
+            sampling_metadata=sampling_metadata,
+            draft_only=draft_only,
         )
         self._trace_xpu_bonus_logits(
             metadata=metadata,
@@ -310,6 +499,159 @@ class RejectionSampler(nn.Module):
             xpu_suppressed_bonus_mask=xpu_suppressed_bonus_mask,
             xpu_suppressed_replacement_mask=xpu_suppressed_replacement_mask,
         )
+
+    def forward_from_top_token_ids(
+        self,
+        metadata: SpecDecodeMetadata,
+        # [num_tokens + batch_size]
+        top_token_ids: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+    ) -> SamplerOutput:
+        """Greedy spec verification from target top-token IDs.
+
+        This is an exact replacement for the all-greedy/no-processors branch of
+        ``forward`` when the caller has already computed target argmax IDs for
+        all verifier and bonus rows. It avoids dense-logits sampler plumbing and
+        gives XPU a clean integration point for a future LM-head top-1 kernel.
+        """
+        assert metadata.max_spec_len <= MAX_SPEC_LEN
+        assert sampling_metadata.all_greedy
+        assert top_token_ids.ndim == 1
+        assert top_token_ids.is_contiguous()
+
+        target_argmax = top_token_ids[metadata.target_logits_indices].to(
+            torch.int32)
+        target_argmax = target_argmax.contiguous()
+        bonus_token_ids = top_token_ids[metadata.bonus_logits_indices].to(
+            torch.int32)
+        bonus_token_ids = bonus_token_ids.contiguous()
+
+        output_token_ids = rejection_greedy_sample_from_argmax(
+            metadata.draft_token_ids,
+            metadata.num_draft_tokens,
+            metadata.max_spec_len,
+            metadata.cu_num_draft_tokens,
+            target_argmax,
+            bonus_token_ids,
+        )
+        _xpu_rejection_sync_debug_stage(
+            "after_rejection_top_token_ids_greedy")
+        self._trace_xpu_spec_verify_tokens(
+            stage="top_token_ids",
+            metadata=metadata,
+            output_token_ids=output_token_ids,
+            target_argmax=target_argmax,
+            bonus_token_ids=bonus_token_ids,
+            sampling_metadata=sampling_metadata,
+            draft_only=False,
+        )
+        xpu_suppressed_replacement_mask = None
+        if _xpu_spec_suppress_replacement_enabled():
+            xpu_suppressed_replacement_mask = (
+                self._xpu_spec_decode_replacement_mask(
+                    metadata=metadata,
+                    output_token_ids=output_token_ids,
+                )
+            )
+
+        return SamplerOutput(
+            sampled_token_ids=output_token_ids,
+            logprobs_tensors=None,
+            xpu_suppressed_bonus_mask=None,
+            xpu_suppressed_replacement_mask=xpu_suppressed_replacement_mask,
+        )
+
+    def _trace_xpu_spec_verify_tokens(
+        self,
+        *,
+        stage: str,
+        metadata: SpecDecodeMetadata,
+        output_token_ids: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        target_argmax: torch.Tensor | None = None,
+        target_logits: torch.Tensor | None = None,
+        bonus_token_ids: torch.Tensor | None = None,
+        draft_only: bool = False,
+    ) -> None:
+        if not self.xpu_spec_verify_trace_file:
+            return
+        if (self.xpu_spec_verify_trace_max_lines > 0
+                and self.xpu_spec_verify_trace_lines >=
+                self.xpu_spec_verify_trace_max_lines):
+            return
+        try:
+            if target_argmax is None:
+                if target_logits is None:
+                    return
+                target_argmax = target_logits.argmax(dim=-1).to(torch.int32)
+
+            drafts = metadata.draft_token_ids.detach().cpu().reshape(-1).tolist()
+            targets = target_argmax.detach().cpu().reshape(-1).tolist()
+            outputs = output_token_ids.detach().cpu().tolist()
+            cu_drafts = metadata.cu_num_draft_tokens.detach().cpu().tolist()
+            bonus_ids = (
+                []
+                if bonus_token_ids is None
+                else bonus_token_ids.detach().cpu().reshape(-1).tolist()
+            )
+            target_indices = (
+                metadata.target_logits_indices.detach().cpu().reshape(-1).tolist()
+            )
+            bonus_indices = (
+                metadata.bonus_logits_indices.detach().cpu().reshape(-1).tolist()
+            )
+
+            records = []
+            start = 0
+            for row, num_draft_tokens in enumerate(metadata.num_draft_tokens):
+                end = cu_drafts[row] if row < len(cu_drafts) else start
+                row_drafts = [int(tok) for tok in drafts[start:end]]
+                row_targets = [int(tok) for tok in targets[start:end]]
+                row_output = outputs[row] if row < len(outputs) else []
+                valid_output = [
+                    int(tok) for tok in row_output
+                    if int(tok) != int(PLACEHOLDER_TOKEN_ID)
+                ]
+                prefix_accepted = 0
+                for draft_id, target_id in zip(row_drafts, row_targets):
+                    if draft_id != target_id:
+                        break
+                    prefix_accepted += 1
+                records.append({
+                    "row": int(row),
+                    "num_draft_tokens": int(num_draft_tokens),
+                    "draft_token_ids": row_drafts,
+                    "target_argmax_token_ids": row_targets,
+                    "output_token_ids": valid_output,
+                    "prefix_accepted": int(prefix_accepted),
+                    "full_accept": bool(
+                        prefix_accepted == int(num_draft_tokens)),
+                    "bonus_token_id": (
+                        int(bonus_ids[row]) if row < len(bonus_ids) else None
+                    ),
+                    "target_logits_indices": [
+                        int(idx) for idx in target_indices[start:end]
+                    ],
+                    "bonus_logits_index": (
+                        int(bonus_indices[row])
+                        if row < len(bonus_indices) else None
+                    ),
+                })
+                start = end
+
+            with open(self.xpu_spec_verify_trace_file, "a",
+                      encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "ts": time.time(),
+                    "stage": stage,
+                    "all_greedy": bool(sampling_metadata.all_greedy),
+                    "draft_only": bool(draft_only),
+                    "synthetic_mode": bool(self.synthetic_mode),
+                    "records": records,
+                }, separators=(",", ":")) + "\n")
+            self.xpu_spec_verify_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU spec verify trace")
 
     def _trace_xpu_bonus_logits(
         self,
@@ -454,27 +796,35 @@ class RejectionSampler(nn.Module):
             bonus_margin = bonus_top2[:, 0] - bonus_top2[:, 1]
             suppressed_bonus_mask = bonus_margin < bonus_min_margin
 
-        can_gate_replacement = (
-            metadata.draft_token_ids.numel() == len(metadata.num_draft_tokens)
-            and all(num == 1 for num in metadata.num_draft_tokens)
-        )
-        if (
-            replacement_min_margin > 0.0
-            and target_logits.shape[0]
-            and can_gate_replacement
-        ):
+        if replacement_min_margin > 0.0 and target_logits.shape[0]:
             target_top2 = torch.topk(
                 target_logits.to(torch.float32), k=2, dim=-1)
             target_argmax = target_top2.indices[:, 0].to(
                 metadata.draft_token_ids.dtype)
             target_margin = target_top2.values[:, 0] - target_top2.values[:, 1]
             draft_ids = metadata.draft_token_ids.reshape(-1)
-            # If the verifier rejects the k=1 draft and the replacement row is
-            # low-margin, emit nothing and recompute the next token normally.
-            suppressed_replacement_mask = (
-                (target_argmax != draft_ids)
-                & (target_margin < replacement_min_margin)
-            )
+            masks: list[torch.Tensor] = []
+            start = 0
+            for num_draft_tokens in metadata.num_draft_tokens:
+                num = int(num_draft_tokens)
+                end = start + num
+                if num <= 0 or end > draft_ids.numel():
+                    masks.append(
+                        torch.tensor(False, device=target_logits.device))
+                    start = end
+                    continue
+                row_mismatch = target_argmax[start:end] != draft_ids[start:end]
+                has_reject = torch.any(row_mismatch)
+                # For k>1, the replacement token comes from the first rejected
+                # target row. Gate only that row's confidence instead of
+                # suppressing every partial reject.
+                first_reject = torch.argmax(row_mismatch.to(torch.int32))
+                reject_margin = target_margin[start + first_reject]
+                masks.append(has_reject & (reject_margin < replacement_min_margin))
+                start = end
+            if masks:
+                suppressed_replacement_mask = torch.stack(masks).to(
+                    dtype=torch.bool)
 
         return suppressed_bonus_mask, suppressed_replacement_mask
 
@@ -712,6 +1062,7 @@ def rejection_sample(
         dtype=torch.int32,  # Consistent with SamplerOutput.sampled_token_ids.
         device=device,
     )
+    _xpu_rejection_sync_debug_stage("after_rejection_output_alloc")
 
     if sampling_metadata.all_greedy:
         is_greedy = None
@@ -734,6 +1085,7 @@ def rejection_sample(
     if not sampling_metadata.all_random:
         # Rejection sampling for greedy sampling requests.
         target_argmax = target_logits.argmax(dim=-1)
+        _xpu_rejection_sync_debug_stage("after_rejection_target_argmax")
         rejection_greedy_sample_kernel[(batch_size,)](
             output_token_ids,
             cu_num_draft_tokens,
@@ -746,11 +1098,13 @@ def rejection_sample(
             synthetic_conditional_rates,
             SYNTHETIC_MODE=synthetic_mode,
         )
+        _xpu_rejection_sync_debug_stage("after_rejection_greedy_kernel")
         if sampling_metadata.all_greedy:
             return output_token_ids
 
     # Compute probability distribution from target logits.
     target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+    _xpu_rejection_sync_debug_stage("after_rejection_target_softmax")
     assert target_probs.is_contiguous()
 
     # Sample recovered tokens for each position.
@@ -787,6 +1141,97 @@ def rejection_sample(
     return output_token_ids
 
 
+def rejection_greedy_sample_from_argmax(
+    # [num_tokens]
+    draft_token_ids: torch.Tensor,
+    # [batch_size]
+    num_draft_tokens: list[int],
+    max_spec_len: int,
+    # [batch_size]
+    cu_num_draft_tokens: torch.Tensor,
+    # [num_tokens]
+    target_argmax: torch.Tensor,
+    # [batch_size]
+    bonus_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    assert draft_token_ids.ndim == 1
+    assert cu_num_draft_tokens.ndim == 1
+    assert target_argmax.ndim == 1
+    assert bonus_token_ids.ndim == 1
+
+    batch_size = len(num_draft_tokens)
+    device = target_argmax.device
+    assert draft_token_ids.is_contiguous()
+    assert target_argmax.is_contiguous()
+    assert bonus_token_ids.is_contiguous()
+    assert target_argmax.shape == draft_token_ids.shape
+
+    output_token_ids = torch.full(
+        (batch_size, max_spec_len + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+    _xpu_rejection_sync_debug_stage("after_rejection_topids_output_alloc")
+
+    rejection_greedy_sample_kernel[(batch_size,)](
+        output_token_ids,
+        cu_num_draft_tokens,
+        draft_token_ids,
+        target_argmax,
+        bonus_token_ids,
+        None,
+        max_spec_len,
+        None,
+        None,
+        SYNTHETIC_MODE=False,
+    )
+    _xpu_rejection_sync_debug_stage("after_rejection_topids_greedy_kernel")
+    return output_token_ids
+
+
+def ddtree_greedy_sample(
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: list[int],
+    max_spec_len: int,
+    cu_num_draft_tokens: torch.Tensor,
+    cu_num_sampled_tokens: torch.Tensor,
+    tree_parent_indices: torch.Tensor,
+    target_argmax: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Follow target argmax tokens through a root-plus-node DDTree."""
+
+    batch_size = len(num_draft_tokens)
+    output_token_ids = torch.full(
+        (batch_size, max_spec_len + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=target_argmax.device,
+    )
+    path_indices = torch.full(
+        (batch_size, max_spec_len),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=target_argmax.device,
+    )
+    winner_indices = torch.zeros(
+        (batch_size,), dtype=torch.int32, device=target_argmax.device
+    )
+    ddtree_greedy_sample_kernel[(batch_size,)](
+        output_token_ids,
+        path_indices,
+        winner_indices,
+        cu_num_draft_tokens,
+        cu_num_sampled_tokens,
+        draft_token_ids,
+        tree_parent_indices,
+        target_argmax,
+        max_spec_len,
+        MAX_SPEC_LEN=max_spec_len,
+    )
+    return output_token_ids, path_indices, winner_indices
+
+
 def draft_only_greedy_sample(
     # [num_tokens]
     draft_token_ids: torch.Tensor,
@@ -820,10 +1265,12 @@ def draft_only_greedy_sample(
         dtype=torch.int32,
         device=device,
     )
+    _xpu_rejection_sync_debug_stage("after_draft_only_output_alloc")
     if num_tokens == 0:
         return output_token_ids
 
     target_argmax = target_logits.argmax(dim=-1)
+    _xpu_rejection_sync_debug_stage("after_draft_only_target_argmax")
     draft_only_greedy_sample_kernel[(batch_size,)](
         output_token_ids,
         cu_num_draft_tokens,
@@ -831,6 +1278,7 @@ def draft_only_greedy_sample(
         target_argmax,
         max_spec_len,
     )
+    _xpu_rejection_sync_debug_stage("after_draft_only_kernel")
     return output_token_ids
 
 
@@ -1032,6 +1480,84 @@ def sample_recovered_tokens(
         NO_DRAFT_PROBS=draft_probs is None,
     )
     return recovered_token_ids
+
+
+# NOTE(woosuk): Avoid specialization to prevent unnecessary recompilation.
+@triton.jit(do_not_specialize=["max_spec_len"])
+def ddtree_greedy_sample_kernel(
+    output_token_ids_ptr,
+    path_indices_ptr,
+    winner_indices_ptr,
+    cu_num_draft_tokens_ptr,
+    cu_num_sampled_tokens_ptr,
+    draft_token_ids_ptr,
+    tree_parent_indices_ptr,
+    target_argmax_ptr,
+    max_spec_len,
+    MAX_SPEC_LEN: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    draft_start = (
+        0
+        if req_idx == 0
+        else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
+    )
+    draft_end = tl.load(cu_num_draft_tokens_ptr + req_idx)
+    tree_start = (
+        0
+        if req_idx == 0
+        else tl.load(cu_num_sampled_tokens_ptr + req_idx - 1)
+    )
+    num_drafts = draft_end - draft_start
+
+    current = 0
+    active = True
+    for output_pos in tl.static_range(0, MAX_SPEC_LEN + 1):
+        step_active = active & (output_pos <= num_drafts)
+        target_id = tl.load(
+            target_argmax_ptr + tree_start + current,
+            mask=step_active,
+            other=-1,
+        ).to(tl.int32)
+        tl.store(
+            output_token_ids_ptr
+            + req_idx * (max_spec_len + 1)
+            + output_pos,
+            target_id,
+            mask=step_active,
+        )
+
+        matching_child = -1
+        for child in tl.static_range(1, MAX_SPEC_LEN + 1):
+            valid_child = child <= num_drafts
+            parent = tl.load(
+                tree_parent_indices_ptr + tree_start + child,
+                mask=valid_child,
+                other=-2,
+            )
+            child_token = tl.load(
+                draft_token_ids_ptr + draft_start + child - 1,
+                mask=valid_child,
+                other=-1,
+            )
+            is_match = (
+                step_active
+                & valid_child
+                & (parent == current)
+                & (child_token == target_id)
+                & (matching_child < 0)
+            )
+            matching_child = tl.where(is_match, child, matching_child)
+
+        accepted = step_active & (matching_child >= 0)
+        tl.store(
+            path_indices_ptr + req_idx * max_spec_len + output_pos,
+            matching_child,
+            mask=accepted & (output_pos < max_spec_len),
+        )
+        tl.store(winner_indices_ptr + req_idx, current, mask=step_active & ~accepted)
+        current = tl.where(accepted, matching_child, current)
+        active = active & accepted
 
 
 # NOTE(woosuk): Avoid specialization to prevent unnecessary recompilation.

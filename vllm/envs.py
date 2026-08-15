@@ -277,6 +277,12 @@ if TYPE_CHECKING:
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
     VLLM_XPU_ENABLE_XPU_GRAPH: bool = False
     VLLM_XPU_BLOCK_FP8_REQUANT: bool = False
+    VLLM_XPU_LM_HEAD_INT8: bool = False
+    VLLM_XPU_LM_HEAD_INT8_SCOPE: str = "all"
+    VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE: str = "fp32"
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS: bool = False
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS: bool = True
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT: bool = False
     VLLM_XPU_GDN_REUSE_QKVZ_BA_QUANT: str = "0"
     VLLM_XPU_DEDUP_INT8_QUANT: str = "0"
     VLLM_QWEN35_MTP_FORCE_FP8_BLOCK: bool = False
@@ -1838,6 +1844,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # XPU W8A16 FP8 GEMM format.
     "VLLM_XPU_BLOCK_FP8_REQUANT": lambda: bool(
         int(os.getenv("VLLM_XPU_BLOCK_FP8_REQUANT", "0"))
+    ),
+    # Experimental XPU runtime INT8 LM-head path used by local optimization
+    # lanes. Scope controls target/draft/all LM-head conversion; scale dtype
+    # controls per-output-channel scale tensor storage.
+    "VLLM_XPU_LM_HEAD_INT8": lambda: bool(
+        int(os.getenv("VLLM_XPU_LM_HEAD_INT8", "0"))
+    ),
+    "VLLM_XPU_LM_HEAD_INT8_SCOPE": lambda: os.getenv(
+        "VLLM_XPU_LM_HEAD_INT8_SCOPE", "all"
+    ).strip().lower(),
+    "VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE": lambda: os.getenv(
+        "VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE", "fp32"
+    ).strip().lower(),
+    # Experimental all-greedy speculative verifier path that consumes
+    # precomputed target top-token IDs instead of dense target logits.
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS", "0"))
+    ),
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS", "1"))
+    ),
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT", "0"))
     ),
     # Experimental Qwen3.6 GDN path that reuses the qkvz/ba input activation
     # quantization. Valid values: "0", "1", "true", "clone", "clone-ba",

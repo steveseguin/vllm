@@ -56,6 +56,22 @@ class XpuCommunicator(DeviceCommunicatorBase):
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if (
             torch.compiler.is_compiling()
+            and os.environ.get(
+                "VLLM_XPU_COMPILE_ALLREDUCE_STATIC_INPLACE", "0"
+            )
+            == "1"
+        ):
+            # The clone becomes a graph-owned handoff buffer. The mutating
+            # custom op is split out of command-graph capture, updates that
+            # stable allocation eagerly, and the next graph piece reads it.
+            output = input_.clone()
+            torch.ops.vllm.all_reduce_inplace(
+                output, group_name=self.unique_name
+            )
+            return output
+
+        if (
+            torch.compiler.is_compiling()
             and os.environ.get("VLLM_XPU_COMPILE_ALLREDUCE_CUSTOM_OP", "0") == "1"
         ):
             if (
@@ -165,6 +181,21 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 )
         # Reshape before returning
         return output.movedim(0, dim).contiguous()
+
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        if (
+            torch.compiler.is_compiling()
+            and os.environ.get("VLLM_XPU_COMPILE_ALLGATHER_CUSTOM_OP", "0") == "1"
+        ):
+            # Inductor lowers a compiled distributed all-gather to functional
+            # all_gather_into_tensor + wait_tensor. XPU command graphs reject
+            # that event wait even though direct oneCCL all-gather capture is
+            # valid. Keep the collective opaque so its preallocated direct
+            # implementation executes as one graph-captured custom op.
+            return torch.ops.vllm.all_gather(
+                input_, dim, self.world_size, group_name=self.unique_name
+            )
+        return super().all_gather(input_, dim)
 
     def all_gatherv(
         self,

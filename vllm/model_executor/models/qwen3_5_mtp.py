@@ -74,6 +74,35 @@ def _make_block_fp8_mtp_config(prefix: str) -> Fp8Config:
     return quant_config
 
 
+class Qwen3_5MTPPositionAdapter(nn.Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        rank: int,
+        *,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.down = ColumnParallelLinear(
+            hidden_size,
+            rank,
+            gather_output=True,
+            bias=False,
+            return_bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.down",
+        )
+        self.up = ColumnParallelLinear(
+            rank,
+            hidden_size,
+            gather_output=True,
+            bias=False,
+            return_bias=False,
+            quant_config=None,
+            prefix=f"{prefix}.up",
+        )
+
+
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -135,6 +164,85 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             prefix=f"{prefix}.fc",
         )
 
+        self.num_position_fcs = int(
+            getattr(config, "xpu_mtp_num_position_fcs", 0) or 0
+        )
+        if self.num_position_fcs < 0:
+            raise ValueError("xpu_mtp_num_position_fcs must be non-negative")
+        self.position_fcs = torch.nn.ModuleList(
+            ColumnParallelLinear(
+                self.config.hidden_size * 2,
+                self.config.hidden_size,
+                gather_output=True,
+                bias=False,
+                return_bias=False,
+                # Candidate overlays store these FCs as BF16, matching the
+                # checkpoint's explicit full-precision mtp.fc exception.
+                quant_config=None,
+                prefix=f"{prefix}.position_fcs.{idx}",
+            )
+            for idx in range(self.num_position_fcs)
+        )
+
+        self.num_position_adapters = int(
+            getattr(config, "xpu_mtp_position_adapter_count", 0) or 0
+        )
+        self.position_adapter_rank = int(
+            getattr(config, "xpu_mtp_position_adapter_rank", 0) or 0
+        )
+        if self.num_position_adapters < 0:
+            raise ValueError(
+                "xpu_mtp_position_adapter_count must be non-negative"
+            )
+        if self.num_position_adapters and self.position_adapter_rank <= 0:
+            raise ValueError(
+                "xpu_mtp_position_adapter_rank must be positive when "
+                "xpu_mtp_position_adapter_count is enabled"
+            )
+        if (
+            self.num_position_fcs
+            and self.num_position_adapters
+            and self.num_position_fcs != self.num_position_adapters
+        ):
+            raise ValueError(
+                "position-specific FC and adapter counts must match: "
+                f"{self.num_position_fcs} != {self.num_position_adapters}"
+            )
+        num_speculative_tokens = (
+            vllm_config.speculative_config.num_speculative_tokens
+            if vllm_config.speculative_config is not None
+            else 0
+        )
+        for field, count in (
+            ("xpu_mtp_num_position_fcs", self.num_position_fcs),
+            (
+                "xpu_mtp_position_adapter_count",
+                self.num_position_adapters,
+            ),
+        ):
+            if count and count < num_speculative_tokens:
+                raise ValueError(
+                    f"{field}={count} must cover num_speculative_tokens="
+                    f"{num_speculative_tokens}"
+                )
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        if (
+            self.num_position_adapters
+            and self.position_adapter_rank % tp_size != 0
+        ):
+            raise ValueError(
+                "xpu_mtp_position_adapter_rank must be divisible by tensor "
+                f"parallel size: {self.position_adapter_rank} % {tp_size} != 0"
+            )
+        self.position_adapters = torch.nn.ModuleList(
+            Qwen3_5MTPPositionAdapter(
+                self.config.hidden_size,
+                self.position_adapter_rank,
+                prefix=f"{prefix}.position_adapters.{idx}",
+            )
+            for idx in range(self.num_position_adapters)
+        )
+
         self.layers = torch.nn.ModuleList(
             Qwen3_5DecoderLayer(
                 mtp_vllm_config,
@@ -175,7 +283,16 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
             hidden_states = self.pre_fc_norm_hidden(hidden_states)
             hidden_states = torch.cat([inputs_embeds, hidden_states], dim=-1)
-            hidden_states = self.fc(hidden_states)
+            fc = self.fc
+            if self.num_position_fcs:
+                if not 0 <= spec_step_idx < self.num_position_fcs:
+                    raise ValueError(
+                        "Qwen3.5 MTP spec_step_idx exceeds the configured "
+                        "position-specific FC count: "
+                        f"{spec_step_idx} >= {self.num_position_fcs}"
+                    )
+                fc = self.position_fcs[spec_step_idx]
+            hidden_states = fc(hidden_states)
             residual = None
         else:
             assert intermediate_tensors is not None
@@ -195,6 +312,18 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             )
 
         hidden_states, _ = self.norm(hidden_states, residual)
+        if self.num_position_adapters:
+            if not 0 <= spec_step_idx < self.num_position_adapters:
+                raise ValueError(
+                    "Qwen3.5 MTP spec_step_idx exceeds the configured "
+                    "position-specific adapter count: "
+                    f"{spec_step_idx} >= {self.num_position_adapters}"
+                )
+            position_adapter = self.position_adapters[spec_step_idx]
+            adapter_hidden = position_adapter.down(hidden_states)
+            adapter_hidden = torch.nn.functional.silu(adapter_hidden)
+            adapter_hidden = position_adapter.up(adapter_hidden)
+            hidden_states = hidden_states + adapter_hidden
         return hidden_states
 
     def load_fused_expert_weights(
@@ -378,17 +507,113 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         return loaded_params
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        # positions is of shape (3, seq_len) if mrope is enabled for qwen2-vl,
-        # otherwise (seq_len, ).
-        "positions": -1,
-        "intermediate_tensors": 0,
-        "inputs_embeds": 0,
-        "hidden_states": 0,
-    }
-)
+class _Qwen3_5MTPStaticPositionBase(nn.Module):
+    position_index: int
+
+    def __init__(
+        self,
+        model: "Qwen3_5MTP",
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.model.forward(
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=self.position_index,
+        )
+
+
+_STATIC_POSITION_DYNAMIC_DIMS = {
+    "input_ids": 0,
+    "positions": -1,
+    "intermediate_tensors": 0,
+    "inputs_embeds": 0,
+    "hidden_states": 0,
+}
+
+
+@support_torch_compile(dynamic_arg_dims=_STATIC_POSITION_DYNAMIC_DIMS)
+class Qwen3_5MTPStaticPosition0(_Qwen3_5MTPStaticPositionBase):
+    position_index = 0
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.model.forward(
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=0,
+        )
+
+
+@support_torch_compile(dynamic_arg_dims=_STATIC_POSITION_DYNAMIC_DIMS)
+class Qwen3_5MTPStaticPosition1(_Qwen3_5MTPStaticPositionBase):
+    position_index = 1
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.model.forward(
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=1,
+        )
+
+
+@support_torch_compile(dynamic_arg_dims=_STATIC_POSITION_DYNAMIC_DIMS)
+class Qwen3_5MTPStaticPosition2(_Qwen3_5MTPStaticPositionBase):
+    position_index = 2
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.model.forward(
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=2,
+        )
+
+
+@support_torch_compile(dynamic_arg_dims=_STATIC_POSITION_DYNAMIC_DIMS)
 class Qwen3_5MTP(nn.Module, SupportsMultiModal):
     packed_modules_mapping = _QWEN3_5_MTP_PACKED_MODULES_MAPPING
 
@@ -457,12 +682,48 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal):
         hidden_states: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        spec_step_idx: int = 0,
         **kwargs: object,
     ):
         hidden_states = self.model(
-            input_ids, positions, hidden_states, intermediate_tensors, inputs_embeds
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=spec_step_idx,
         )
         return hidden_states
+
+    def make_static_position_model(
+        self,
+        position_index: int,
+        *,
+        vllm_config: VllmConfig,
+    ) -> nn.Module:
+        configured = max(
+            self.model.num_position_fcs,
+            self.model.num_position_adapters,
+        )
+        if configured < 3:
+            raise ValueError(
+                "Static Qwen3.5 MTP position dispatch requires at least three "
+                f"position-specific modules, found {configured}."
+            )
+        classes: tuple[type[nn.Module], ...] = (
+            Qwen3_5MTPStaticPosition0,
+            Qwen3_5MTPStaticPosition1,
+            Qwen3_5MTPStaticPosition2,
+        )
+        if not 0 <= position_index < len(classes):
+            raise ValueError(
+                f"Unsupported static Qwen3.5 MTP position {position_index}."
+            )
+        return classes[position_index](
+            model=self,
+            vllm_config=vllm_config,
+            prefix=f"position_{position_index}",
+        )
 
     def compute_logits(
         self,
@@ -471,9 +732,45 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    def get_hot_vocab_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        hot_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.logits_processor.get_hot_vocab_tokens(
+            self.lm_head, hidden_states, hot_token_ids)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        config = self.vllm_config.model_config.hf_text_config
+        position_fc_count = int(
+            getattr(config, "xpu_mtp_num_position_fcs", 0) or 0
+        )
+        position_adapter_count = int(
+            getattr(config, "xpu_mtp_position_adapter_count", 0) or 0
+        )
+        required_checkpoint_names = {
+            f"mtp.position_fcs.{index}.weight"
+            for index in range(position_fc_count)
+        }
+        required_checkpoint_names.update(
+            f"mtp.position_adapters.{index}.{direction}.weight"
+            for index in range(position_adapter_count)
+            for direction in ("down", "up")
+        )
+        seen_optional_names: set[str] = set()
+        unexpected_optional_names: set[str] = set()
+
         def remap_weight_names(weights):
             for name, weight in weights:
+                if name.startswith(
+                    ("mtp.position_fcs.", "mtp.position_adapters.")
+                ):
+                    seen_optional_names.add(name)
+                    if name not in required_checkpoint_names:
+                        unexpected_optional_names.add(name)
                 if name.startswith("mtp."):
                     name = name.replace("mtp.", "model.")
                 elif any(key in name for key in ["embed_tokens", "lm_head"]):
@@ -484,7 +781,28 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal):
                 yield name, weight
 
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(remap_weight_names(weights))
+        loaded_params = loader.load_weights(remap_weight_names(weights))
+        missing_checkpoint_names = sorted(
+            required_checkpoint_names - seen_optional_names
+        )
+        if missing_checkpoint_names or unexpected_optional_names:
+            raise ValueError(
+                "Qwen3.5 MTP position-specific checkpoint weights do not "
+                "match the configured counts: "
+                f"missing={missing_checkpoint_names}, "
+                f"unexpected={sorted(unexpected_optional_names)}"
+            )
+        required_param_names = {
+            name.replace("mtp.", "model.")
+            for name in required_checkpoint_names
+        }
+        missing_loaded_params = sorted(required_param_names - loaded_params)
+        if missing_loaded_params:
+            raise ValueError(
+                "Configured Qwen3.5 MTP position-specific parameters were not "
+                f"loaded: {missing_loaded_params}"
+            )
+        return loaded_params
 
 
 class Qwen3_5MoeMTP(Qwen3_5MTP, QwenNextMixtureOfExperts):

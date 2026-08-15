@@ -268,10 +268,16 @@ class Qwen3NextMTP(nn.Module, QwenNextMixtureOfExperts):
         hidden_states: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        spec_step_idx: int = 0,
         **kwargs: object,
     ):
         hidden_states = self.model(
-            input_ids, positions, hidden_states, intermediate_tensors, inputs_embeds
+            input_ids,
+            positions,
+            hidden_states,
+            intermediate_tensors,
+            inputs_embeds,
+            spec_step_idx=spec_step_idx,
         )
         return hidden_states
 
@@ -281,6 +287,17 @@ class Qwen3NextMTP(nn.Module, QwenNextMixtureOfExperts):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    def get_hot_vocab_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        hot_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.logits_processor.get_hot_vocab_tokens(
+            self.lm_head, hidden_states, hot_token_ids)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         shared_weight_names = ["embed_tokens", "lm_head"]
