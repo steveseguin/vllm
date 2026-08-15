@@ -25,6 +25,8 @@ __pycache__/
 
 # C extensions
 *.so
+*.so.backup*
+*.bak*
 
 # Rust binaries
 vllm/vllm-rs
@@ -249,3 +251,7 @@ vllm/grpc/vllm_engine_pb2.pyi
 
 # Ignore generated cpu headers 
 csrc/cpu/cpu_attn_dispatch_generated.h
+
+# root password - never commit
+SUDOPASSWORD.txt
+*.password.txt

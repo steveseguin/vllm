@@ -202,6 +202,14 @@ if TYPE_CHECKING:
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
     MOONCAKE_REQUESTER_LOCAL_HOSTNAME: str | None = None
     VLLM_MAX_TOKENS_PER_EXPERT_FP4_MOE: int = 163840
+    VLLM_MOE_ROUTE_CAPTURE_FILE: str = ""
+    VLLM_MOE_ROUTE_CAPTURE_MAX_LINES: int = 0
+    VLLM_MOE_ROUTE_CAPTURE_EVERY_N: int = 1
+    VLLM_MOE_ROUTE_CAPTURE_INCLUDE_IDS: bool = False
+    VLLM_MOE_ROUTE_CAPTURE_LAYER_REGEX: str = ""
+    VLLM_MOE_ROUTE_CAPTURE_STAGE_REGEX: str = ""
+    VLLM_MOE_ROUTE_CAPTURE_MIN_NUM_TOKENS: int = 0
+    VLLM_MOE_ROUTE_CAPTURE_MAX_NUM_TOKENS: int = 0
     VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS: int = 1
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
@@ -258,6 +266,9 @@ if TYPE_CHECKING:
     VLLM_GC_DEBUG: str = ""
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
+    VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC: bool = False
+    VLLM_XPU_INT8_MOE_PERSISTENT_SCRATCH: bool = False
+    VLLM_XPU_SHARED_EXPERTS_STREAM: bool = False
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
@@ -280,6 +291,16 @@ if TYPE_CHECKING:
     VLLM_NIXL_EP_MAX_NUM_RANKS: int = 32
     VLLM_XPU_ENABLE_XPU_GRAPH: bool = False
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
+    VLLM_XPU_BLOCK_FP8_REQUANT: bool = False
+    VLLM_XPU_LM_HEAD_INT8: bool = False
+    VLLM_XPU_LM_HEAD_INT8_SCOPE: str = "all"
+    VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE: str = "fp32"
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS: bool = False
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS: bool = True
+    VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT: bool = False
+    VLLM_XPU_GDN_REUSE_QKVZ_BA_QUANT: str = "0"
+    VLLM_XPU_DEDUP_INT8_QUANT: str = "0"
+    VLLM_QWEN35_MTP_FORCE_FP8_BLOCK: bool = False
     VLLM_LORA_ENABLE_DUAL_STREAM: bool = False
 
 
@@ -1594,6 +1615,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOE_ROUTING_SIMULATION_STRATEGY": lambda: os.environ.get(
         "VLLM_MOE_ROUTING_SIMULATION_STRATEGY", ""
     ).lower(),
+    # Diagnostic MoE route capture. Disabled unless a file path is provided.
+    # Use a path template such as /tmp/moe-routes-{pid}.jsonl for TP/MP runs.
+    "VLLM_MOE_ROUTE_CAPTURE_FILE": lambda: os.environ.get(
+        "VLLM_MOE_ROUTE_CAPTURE_FILE", ""
+    ),
+    # Maximum JSONL records per process. 0 means unlimited.
+    "VLLM_MOE_ROUTE_CAPTURE_MAX_LINES": lambda: int(
+        os.getenv("VLLM_MOE_ROUTE_CAPTURE_MAX_LINES", "0")
+    ),
+    # Sample every Nth routed MoE call.
+    "VLLM_MOE_ROUTE_CAPTURE_EVERY_N": lambda: int(
+        os.getenv("VLLM_MOE_ROUTE_CAPTURE_EVERY_N", "1")
+    ),
+    # Include full topk_ids arrays. Off by default because histograms are
+    # usually enough for grouped-GEMM tuning and much smaller.
+    "VLLM_MOE_ROUTE_CAPTURE_INCLUDE_IDS": lambda: bool(
+        int(os.getenv("VLLM_MOE_ROUTE_CAPTURE_INCLUDE_IDS", "0"))
+    ),
+    # Optional regex against the FusedMoE layer prefix, for example:
+    # model.layers.(0|1|2).mlp.experts
+    "VLLM_MOE_ROUTE_CAPTURE_LAYER_REGEX": lambda: os.environ.get(
+        "VLLM_MOE_ROUTE_CAPTURE_LAYER_REGEX", ""
+    ),
+    # Optional regex against route-capture stage names, for example:
+    # quark_int8_apply|runner_pre_monolithic
+    "VLLM_MOE_ROUTE_CAPTURE_STAGE_REGEX": lambda: os.environ.get(
+        "VLLM_MOE_ROUTE_CAPTURE_STAGE_REGEX", ""
+    ),
+    # Optional routed-token count bounds. 0 disables the bound.
+    "VLLM_MOE_ROUTE_CAPTURE_MIN_NUM_TOKENS": lambda: int(
+        os.getenv("VLLM_MOE_ROUTE_CAPTURE_MIN_NUM_TOKENS", "0")
+    ),
+    "VLLM_MOE_ROUTE_CAPTURE_MAX_NUM_TOKENS": lambda: int(
+        os.getenv("VLLM_MOE_ROUTE_CAPTURE_MAX_NUM_TOKENS", "0")
+    ),
     # Regex timeout for use by the vLLM tool parsing plugins.
     "VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS": lambda: int(
         os.getenv("VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS", "1")
@@ -1863,6 +1919,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
     ),
+    # Avoid allocating a fresh XPU index tensor from NumPy during dummy graph
+    # capture. This is a diagnostic for XPU graph capture instability.
+    "VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC": lambda: bool(
+        int(os.getenv("VLLM_XPU_DUMMY_LOGIT_INDICES_STATIC", "0"))
+    ),
+    # Enables XPU shared_experts execution via a process-global aux stream.
+    # Off by default while the XPU graph-capture path is validated.
+    "VLLM_XPU_SHARED_EXPERTS_STREAM": lambda: bool(
+        int(os.getenv("VLLM_XPU_SHARED_EXPERTS_STREAM", "0"))
+    ),
+    # Reuse per-layer XPU W8A8 MoE scratch tensors for c1 decode. Default-off
+    # until quality and graph-capture stability are validated.
+    "VLLM_XPU_INT8_MOE_PERSISTENT_SCRATCH": lambda: bool(
+        int(os.getenv("VLLM_XPU_INT8_MOE_PERSISTENT_SCRATCH", "0"))
+    ),
     # Limits when we run shared_experts in a separate stream.
     # We found out that for large batch sizes, the separate stream
     # execution is not beneficial (most likely because of the input clone)
@@ -1962,6 +2033,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # whether use xpu specific sample kernel
     "VLLM_XPU_USE_SAMPLER_KERNEL": lambda: bool(
         int(os.getenv("VLLM_XPU_USE_SAMPLER_KERNEL", "1"))
+    ),
+    # Experimental Intel XPU path that requantizes block-FP8 checkpoints to
+    # XPU W8A16 FP8 GEMM format.
+    "VLLM_XPU_BLOCK_FP8_REQUANT": lambda: bool(
+        int(os.getenv("VLLM_XPU_BLOCK_FP8_REQUANT", "0"))
+    ),
+    # Experimental XPU runtime INT8 LM-head path used by local optimization
+    # lanes. Scope controls target/draft/all LM-head conversion; scale dtype
+    # controls per-output-channel scale tensor storage.
+    "VLLM_XPU_LM_HEAD_INT8": lambda: bool(
+        int(os.getenv("VLLM_XPU_LM_HEAD_INT8", "0"))
+    ),
+    "VLLM_XPU_LM_HEAD_INT8_SCOPE": lambda: os.getenv(
+        "VLLM_XPU_LM_HEAD_INT8_SCOPE", "all"
+    ).strip().lower(),
+    "VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE": lambda: os.getenv(
+        "VLLM_XPU_LM_HEAD_INT8_SCALE_DTYPE", "fp32"
+    ).strip().lower(),
+    # Experimental all-greedy speculative verifier path that consumes
+    # precomputed target top-token IDs instead of dense target logits.
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS", "0"))
+    ),
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_TOKENS", "1"))
+    ),
+    "VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT": lambda: bool(
+        int(os.getenv("VLLM_XPU_SPEC_GREEDY_TOP_IDS_SYNC_STRICT", "0"))
+    ),
+    # Experimental Qwen3.6 GDN path that reuses the qkvz/ba input activation
+    # quantization. Valid values: "0", "1", "true", "clone", "clone-ba",
+    # or "clone-qkvz".
+    "VLLM_XPU_GDN_REUSE_QKVZ_BA_QUANT": lambda: os.getenv(
+        "VLLM_XPU_GDN_REUSE_QKVZ_BA_QUANT", "0"
+    ).strip().lower(),
+    # Experimental XPU INT8 dynamic quantization de-duplication.
+    # Valid values: "0", "1", "true", or "clone".
+    "VLLM_XPU_DEDUP_INT8_QUANT": lambda: os.getenv(
+        "VLLM_XPU_DEDUP_INT8_QUANT", "0"
+    ).strip().lower(),
+    # Local experimental override for hybrid Qwen3.5 MTP checkpoints where the
+    # target model uses compressed-tensors FP8 but mtp.safetensors is block-FP8.
+    "VLLM_QWEN35_MTP_FORCE_FP8_BLOCK": lambda: bool(
+        int(os.getenv("VLLM_QWEN35_MTP_FORCE_FP8_BLOCK", "0"))
     ),
     # Enable simple KV offload.
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(

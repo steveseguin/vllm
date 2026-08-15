@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
 from collections.abc import Iterable
+import os
 
 import torch
 
@@ -45,6 +46,44 @@ class MambaBase(AttentionLayerBase):
         mamba_block_size = vllm_config.cache_config.mamba_block_size
         assert mamba_block_size is not None
         page_size_padded = vllm_config.cache_config.mamba_page_size_padded
+        placebo_spec_decode = (
+            os.environ.get("VLLM_XPU_SPEC_DECODE_PLACEBO", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        ngram_no_mamba_spec_blocks = (
+            os.environ.get("VLLM_XPU_NGRAM_NO_MAMBA_SPEC_BLOCKS", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        num_speculative_blocks = 0
+        if vllm_config.speculative_config and not placebo_spec_decode:
+            spec_method = getattr(vllm_config.speculative_config, "method", None)
+            is_ngram_spec = spec_method in ("ngram", "ngram_gpu")
+            num_speculative_blocks = (
+                0
+                if ngram_no_mamba_spec_blocks and is_ngram_spec
+                else vllm_config.speculative_config.num_speculative_tokens
+            )
+            prefix_base_spec_state = (
+                os.environ.get("VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE", "")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
+            if (
+                prefix_base_spec_state
+                and num_speculative_blocks > 0
+                and vllm_config.cache_config.mamba_cache_mode != "all"
+            ):
+                # GDN prefix-base native spec decode needs one state slot for
+                # the running/base state plus one slot per draft-prefix state.
+                # The scheduler still emits the same number of speculative
+                # tokens; this only widens the Mamba state block table so the
+                # metadata builder does not clamp away the backup/base column.
+                num_speculative_blocks += 1
         return MambaSpec(
             shapes=tuple(self.get_state_shape()),
             dtypes=self.get_state_dtype(),
@@ -52,11 +91,7 @@ class MambaBase(AttentionLayerBase):
             page_size_padded=page_size_padded,
             mamba_type=self.mamba_type,
             mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
-            num_speculative_blocks=(
-                vllm_config.speculative_config.num_speculative_tokens
-                if vllm_config.speculative_config
-                else 0
-            ),
+            num_speculative_blocks=num_speculative_blocks,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:

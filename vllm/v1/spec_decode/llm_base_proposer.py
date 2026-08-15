@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ast
+import json
+import os
+import time
 from importlib.util import find_spec
 from typing import Any, cast
 
@@ -25,9 +29,14 @@ from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
+from vllm.utils.xpu_decode_timing import timed_region
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.tree_attn import (
+    TreeAttentionMetadata,
+    TreeAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
@@ -50,6 +59,99 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+
+def _build_rooted_tree_topology(
+    tree_choices: list[tuple[int, ...]],
+) -> tuple[list[int], list[int], bool]:
+    """Convert a regular breadth-first tree to root-plus-node metadata."""
+    if not tree_choices:
+        raise ValueError("Speculative token tree must contain at least one node")
+    row_by_path: dict[tuple[int, ...], int] = {(): 0}
+    parents = [-1]
+    depths = [0]
+    child_counts: dict[int, int] = {}
+    child_labels: dict[int, list[int]] = {}
+    previous_depth = 0
+
+    for path in tree_choices:
+        if not path:
+            raise ValueError("Speculative token tree paths must be non-empty")
+        if len(path) < previous_depth:
+            raise ValueError(
+                "Speculative token tree paths must be ordered breadth-first"
+            )
+        if path in row_by_path:
+            raise ValueError(f"Duplicate speculative token tree path: {path}")
+        parent_path = path[:-1]
+        parent = row_by_path.get(parent_path)
+        if parent is None:
+            raise ValueError(
+                "Speculative token tree must be breadth-first and include every "
+                f"parent before its children; missing parent {parent_path} for {path}"
+            )
+        row_by_path[path] = len(parents)
+        parents.append(parent)
+        depths.append(len(path))
+        child_counts[parent] = child_counts.get(parent, 0) + 1
+        child_labels.setdefault(parent, []).append(path[-1])
+        previous_depth = len(path)
+
+    max_depth = max(depths)
+    paths_by_depth = {
+        depth: [path for path in tree_choices if len(path) == depth]
+        for depth in range(1, max_depth + 1)
+    }
+    for depth in range(max_depth):
+        rows = [row for row, row_depth in enumerate(depths) if row_depth == depth]
+        counts = {child_counts.get(row, 0) for row in rows}
+        if len(counts) != 1 or 0 in counts:
+            raise ValueError(
+                "Speculative token tree must be regular: every node at a "
+                "non-leaf depth must have the same positive child count"
+            )
+        expected_labels = list(range(next(iter(counts))))
+        if any(child_labels.get(row, []) != expected_labels for row in rows):
+            raise ValueError(
+                "Speculative token tree child labels must be contiguous and "
+                "parent-major at every level"
+            )
+        parent_paths = [()] if depth == 0 else paths_by_depth[depth]
+        expected_paths = [
+            parent_path + (child,)
+            for parent_path in parent_paths
+            for child in expected_labels
+        ]
+        if paths_by_depth[depth + 1] != expected_paths:
+            raise ValueError(
+                "Speculative token tree nodes must be grouped parent-major "
+                "within each breadth-first level"
+            )
+
+    is_branching = any(count > 1 for count in child_counts.values())
+    return parents, depths, is_branching
+
+
+def _adjust_rejected_seq_lens(
+    common_attn_metadata: CommonAttentionMetadata,
+    num_rejected_tokens_gpu: torch.Tensor,
+) -> None:
+    """Remove rejected padded rows once per distinct seq_lens tensor view."""
+    cad_by_gid: dict[int, CommonAttentionMetadata] | None = getattr(
+        common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
+    )
+    metadata_to_adjust = [common_attn_metadata]
+    if cad_by_gid:
+        metadata_to_adjust.extend(cad_by_gid.values())
+    seen_views: set[tuple[str, int, int]] = set()
+    for metadata in metadata_to_adjust:
+        seq_lens = metadata.seq_lens
+        view_key = (str(seq_lens.device), seq_lens.data_ptr(), seq_lens.numel())
+        if view_key not in seen_views:
+            seen_views.add(view_key)
+            seq_lens -= num_rejected_tokens_gpu
+        metadata._seq_lens_cpu = None
+        metadata._num_computed_tokens_cpu = None
 
 
 class SpecDecodeBaseProposer:
@@ -83,6 +185,12 @@ class SpecDecodeBaseProposer:
         # shape (T, hc_mult * hidden_size). Expand the hidden_states buffer
         # so target_hidden_states fits; detect DeepseekV4 via draft hf_config.
         draft_hf_config = self.draft_model_config.hf_config
+        draft_model_type = str(getattr(draft_hf_config, "model_type", ""))
+        self.use_mtp_spec_step_idx = draft_model_type in (
+            "qwen3_5_mtp",
+            "qwen3_next_mtp",
+        )
+        self.static_mtp_position_models: tuple[nn.Module, ...] = ()
         if hasattr(draft_hf_config, "compress_ratios") and hasattr(
             draft_hf_config, "hc_mult"
         ):
@@ -100,12 +208,6 @@ class SpecDecodeBaseProposer:
         )
         self.needs_extra_input_slots = self.net_num_new_slots_per_request > 0
 
-        # When True, all draft steps reuse the same position as the
-        # first step instead of advancing by one each iteration.
-        # Used by draft models with Q-only attention that share KV
-        # with the target and always predict from the same position.
-        self.constant_draft_positions: bool = False
-
         self.parallel_drafting_token_id: int = 0
         self.parallel_drafting_hidden_state_tensor: torch.Tensor | None = None
         if self.parallel_drafting:
@@ -113,10 +215,65 @@ class SpecDecodeBaseProposer:
         self.use_local_argmax_reduction: bool = (
             self.speculative_config.use_local_argmax_reduction
         )
-
+        self.xpu_draft_topk_trace_file = os.environ.get(
+            "VLLM_XPU_DRAFT_TOPK_TRACE_FILE", ""
+        ).strip()
+        self.xpu_draft_topk_trace_k = int(
+            os.environ.get("VLLM_XPU_DRAFT_TOPK_TRACE_K", "8") or "8"
+        )
+        self.xpu_draft_topk_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_DRAFT_TOPK_TRACE_MAX_LINES", "0") or "0"
+        )
+        self.xpu_draft_topk_trace_lines = 0
+        self.xpu_draft_input_trace_file = os.environ.get(
+            "VLLM_XPU_DRAFT_INPUT_TRACE_FILE", ""
+        ).strip()
+        self.xpu_draft_input_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_DRAFT_INPUT_TRACE_MAX_LINES", "0") or "0"
+        )
+        self.xpu_draft_input_trace_lines = 0
+        self.xpu_mtp_next_dispatch_trace_file = os.environ.get(
+            "VLLM_XPU_MTP_NEXT_DISPATCH_TRACE_FILE", ""
+        ).strip()
+        self.xpu_mtp_next_dispatch_trace_max_lines = int(
+            os.environ.get("VLLM_XPU_MTP_NEXT_DISPATCH_TRACE_MAX_LINES", "0") or "0"
+        )
+        self.xpu_mtp_next_dispatch_trace_lines = 0
+        self.xpu_draft_hot_vocab_file = os.environ.get(
+            "VLLM_XPU_DRAFT_HOT_VOCAB_FILE", ""
+        ).strip()
+        self.xpu_draft_hot_vocab_token_ids: torch.Tensor | None = None
+        if self.xpu_draft_hot_vocab_file:
+            with open(self.xpu_draft_hot_vocab_file, encoding="utf-8") as f:
+                hot_vocab_payload = json.load(f)
+            hot_token_ids = (
+                hot_vocab_payload.get("token_ids")
+                if isinstance(hot_vocab_payload, dict)
+                else hot_vocab_payload
+            )
+            if not isinstance(hot_token_ids, list):
+                raise ValueError(
+                    "VLLM_XPU_DRAFT_HOT_VOCAB_FILE must contain a JSON list "
+                    "or an object with a token_ids list"
+                )
+            hot_limit = int(
+                os.environ.get("VLLM_XPU_DRAFT_HOT_VOCAB_LIMIT", "0") or "0"
+            )
+            if hot_limit > 0:
+                hot_token_ids = hot_token_ids[:hot_limit]
+            if not hot_token_ids:
+                raise ValueError("draft hot-vocab file contains no token ids")
+            self.xpu_draft_hot_vocab_token_ids = torch.tensor(
+                hot_token_ids, dtype=torch.long, device=device
+            )
+            logger.info(
+                "Loaded XPU draft hot-vocab proposal set: tokens=%d file=%s",
+                len(hot_token_ids),
+                self.xpu_draft_hot_vocab_file,
+            )
         self.max_batch_size = vllm_config.scheduler_config.max_num_seqs
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self.token_arange_np = np.arange(self.max_num_tokens, dtype=np.int32)
+        self.token_arange_np = np.arange(self.max_num_tokens)
 
         # Can be specialized by methods like DFlash to reduce the limit
         self.max_query_tokens = self.max_num_tokens
@@ -127,9 +284,22 @@ class SpecDecodeBaseProposer:
         self.supports_mm_inputs = self.mm_registry.supports_multimodal_inputs(
             vllm_config.model_config
         )
+        if self.supports_mm_inputs and os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_TEXT_ONLY_MULTIMODAL_OK", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            logger.warning(
+                "Treating speculative drafter path as text-only despite a "
+                "multimodal target model. This is valid only for text-only "
+                "requests and is gated by "
+                "VLLM_XPU_SPEC_DECODE_TEXT_ONLY_MULTIMODAL_OK."
+            )
+            self.supports_mm_inputs = False
 
         self.draft_attn_groups: list[AttentionGroup] = []
         self.kv_cache_gid: int = -1
+        self.draft_kv_cache_gids: list[int] = []
+        self.draft_layer_to_kv_cache_gid: dict[str, int] = {}
+        self.draft_kv_cache_block_sizes_by_gid: dict[int, int] = {}
         self.eagle3_use_aux_hidden_state: bool = (
             self._get_eagle3_use_aux_hidden_state_from_config()
         )
@@ -149,6 +319,16 @@ class SpecDecodeBaseProposer:
         # Use draft model's M-RoPE setting, not target model's
         # Draft models may be text-only even if target is multimodal
         self.uses_mrope = self.draft_model_config.uses_mrope
+        if self.uses_mrope and os.environ.get(
+            "VLLM_XPU_SPEC_DECODE_TEXT_ONLY_MULTIMODAL_OK", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            logger.warning(
+                "Using flat 1D text positions for speculative drafter despite "
+                "draft M-RoPE config. This is valid only for text-only "
+                "requests and is gated by "
+                "VLLM_XPU_SPEC_DECODE_TEXT_ONLY_MULTIMODAL_OK."
+            )
+            self.uses_mrope = False
         self.uses_xdrope_dim = self.vllm_config.model_config.uses_xdrope_dim
         self.draft_uses_xdrope_dim = self.draft_model_config.uses_xdrope_dim
         if self.uses_mrope:
@@ -194,7 +374,7 @@ class SpecDecodeBaseProposer:
 
         if self.needs_extra_input_slots:
             self._raise_if_padded_drafter_batch_disabled()
-            self._warn_if_multimodal()
+            self._raise_if_multimodal()
             self._raise_if_mrope()
 
         self.is_rejected_token_mask: torch.Tensor | None = None
@@ -225,17 +405,13 @@ class SpecDecodeBaseProposer:
             device=device,
             with_numpy=True,
         )
-        self._enable_probabilistic_draft_probs = (
-            self.speculative_config.rejection_sample_method == "standard"
-            and self.speculative_config.draft_sample_method == "probabilistic"
-        )
-        self._last_draft_probs: torch.Tensor | None = None
 
         self._slot_mapping_buffer = torch.zeros(
             self.max_positions,
             dtype=torch.int64,
             device=device,
         )
+        self._slot_mapping_buffers_by_gid: dict[int, torch.Tensor] = {}
 
         # Determine allowed attention backends once during initialization.
         self.allowed_attn_types: tuple | None = None
@@ -284,6 +460,54 @@ class SpecDecodeBaseProposer:
 
             self.allowed_attn_types = tuple(rocm_types)
 
+        # Parse the speculative token tree.
+        spec_token_tree = self.speculative_config.speculative_token_tree
+        assert spec_token_tree is not None
+        self.tree_choices: list[tuple[int, ...]] = ast.literal_eval(spec_token_tree)
+        (
+            self.fixed_tree_parent_indices,
+            self.fixed_tree_depths,
+            self.has_branching_fixed_tree,
+        ) = _build_rooted_tree_topology(self.tree_choices)
+        tree_depth = len(self.tree_choices[-1])
+        # Precompute per-level properties of the tree.
+        num_drafts_per_level = [0] * tree_depth
+        for node in self.tree_choices:
+            num_drafts_per_level[len(node) - 1] += 1
+        self.cu_drafts_per_level = [num_drafts_per_level[0]]
+        self.child_drafts_per_level = [num_drafts_per_level[0]]
+        for level in range(1, tree_depth):
+            self.cu_drafts_per_level.append(
+                self.cu_drafts_per_level[-1] + num_drafts_per_level[level]
+            )
+            self.child_drafts_per_level.append(
+                num_drafts_per_level[level] // num_drafts_per_level[level - 1]
+            )
+        # Precompute draft position offsets in flattened tree.
+        self.tree_draft_pos_offsets = torch.arange(
+            1, len(self.tree_choices) + 1, device=device, dtype=torch.int32
+        ).repeat(self.max_batch_size, 1)
+
+    def get_fixed_tree_metadata(
+        self, num_requests: int
+    ) -> tuple[list[list[int]], list[list[int]]] | None:
+        """Return topology for fixed branching trees actually drafted as trees."""
+        if not self.has_branching_fixed_tree:
+            return None
+        if not self.draft_attn_groups or not all(
+            isinstance(group.get_metadata_builder(), TreeAttentionMetadataBuilder)
+            for group in self.draft_attn_groups
+        ):
+            raise RuntimeError(
+                "A branching speculative_token_tree requires TREE_ATTN for every "
+                "draft attention group; refusing to attach tree metadata to "
+                "serially generated draft tokens"
+            )
+        return (
+            [self.fixed_tree_parent_indices.copy() for _ in range(num_requests)],
+            [self.fixed_tree_depths.copy() for _ in range(num_requests)],
+        )
+
     def _raise_if_padded_drafter_batch_disabled(self):
         if self.speculative_config.disable_padded_drafter_batch:
             raise NotImplementedError(
@@ -292,16 +516,15 @@ class SpecDecodeBaseProposer:
                 "disable_padded_drafter_batch in the speculative_config."
             )
 
-    def _warn_if_multimodal(self):
+    def _raise_if_multimodal(self):
         if self.supports_mm_inputs:
-            logger.warning(
+            raise NotImplementedError(
                 "Speculative Decoding with draft models or parallel drafting "
-                "does not fully support multimodal models yet. "
-                "Proceeding with text-only speculative decoding."
+                "does not support multimodal models yet"
             )
 
     def _raise_if_mrope(self):
-        if self.draft_model_config.uses_mrope:
+        if self.uses_mrope:
             raise NotImplementedError(
                 "Speculative Decoding with draft models or parallel drafting "
                 "does not support M-RoPE yet"
@@ -371,10 +594,37 @@ class SpecDecodeBaseProposer:
         view = self._slot_mapping_buffer[:num_tokens]
         return {name: view for name in self._draft_attn_layer_names}
 
-    def initialize_cudagraph_keys(self, cudagraph_mode: CUDAGraphMode) -> None:
-        """Initialize cudagraph dispatcher keys for the drafter.
+    def _get_slot_mapping_from_common_metadata(
+        self,
+        num_tokens: int,
+        common_attn_metadata: CommonAttentionMetadata,
+    ) -> dict[str, torch.Tensor]:
+        """Return per-layer slot mappings, preserving mixed draft KV groups."""
+        cad_by_gid: dict[int, CommonAttentionMetadata] | None = getattr(
+            common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
+        )
+        if not cad_by_gid or not self.draft_layer_to_kv_cache_gid:
+            return self._get_slot_mapping(num_tokens, common_attn_metadata.slot_mapping)
 
-        Only supports PIECEWISE cudagraphs (via mixed_mode).
+        result: dict[str, torch.Tensor] = {}
+        for layer_name in self._draft_attn_layer_names:
+            gid = self.draft_layer_to_kv_cache_gid.get(layer_name, self.kv_cache_gid)
+            group_cad = cad_by_gid.get(gid, common_attn_metadata)
+            src = group_cad.slot_mapping
+            buffer = self._slot_mapping_buffers_by_gid.get(
+                gid, self._slot_mapping_buffer
+            )
+            num_actual = min(int(src.shape[0]), num_tokens)
+            buffer[:num_actual].copy_(src[:num_actual])
+            if num_tokens > num_actual:
+                buffer[num_actual:num_tokens].fill_(PADDING_SLOT_ID)
+            result[layer_name] = buffer[:num_tokens]
+        return result
+
+    def initialize_cudagraph_keys(self, cudagraph_mode: CUDAGraphMode) -> None:
+        """Initialize cudagraph dispatcher keys for eagle.
+
+        Eagle only supports PIECEWISE cudagraphs (via mixed_mode).
         This should be called after adjust_cudagraph_sizes_for_spec_decode.
         """
         if (
@@ -388,35 +638,252 @@ class SpecDecodeBaseProposer:
 
         self.cudagraph_dispatcher.initialize_cudagraph_keys(eagle_cudagraph_mode)
 
-    def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Greedy-sample draft tokens from hidden states."""
-        if self.use_local_argmax_reduction:
-            return self.model.get_top_tokens(hidden_states)
-        return self.model.compute_logits(hidden_states).argmax(dim=-1)
-
-    def _sample_from_logits(
+    def _trace_xpu_draft_topk(
         self,
+        *,
+        draft_pos: int | None,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not self._enable_probabilistic_draft_probs:
-            return logits.argmax(dim=-1), None
-        if sampling_metadata.all_greedy:
-            return logits.argmax(dim=-1), None
-        return compute_probs_and_sample_next_token(logits, sampling_metadata)
+        sampled_token_ids: torch.Tensor,
+    ) -> None:
+        """Default-off diagnostic trace for MTP draft calibration.
 
-    def _sample_draft_tokens(
+        This intentionally copies compact top-k rows to CPU and appends JSONL;
+        enable it only for non-final calibration suites. It does not change
+        draft selection or target verification semantics.
+        """
+        if not self.xpu_draft_topk_trace_file:
+            return
+        if (
+            self.xpu_draft_topk_trace_max_lines > 0
+            and self.xpu_draft_topk_trace_lines >= self.xpu_draft_topk_trace_max_lines
+        ):
+            return
+        try:
+            topk = max(1, min(int(self.xpu_draft_topk_trace_k), int(logits.shape[-1])))
+            values, indices = torch.topk(logits.detach().float(), k=topk, dim=-1)
+            payload = {
+                "ts": time.time(),
+                "draft_pos": None if draft_pos is None else int(draft_pos),
+                "num_rows": int(indices.shape[0]),
+                "topk": int(topk),
+                "top_token_ids": indices.detach().cpu().tolist(),
+                "top_values": values.detach().cpu().tolist(),
+                "sampled_token_ids": (
+                    sampled_token_ids.detach().cpu().reshape(-1).tolist()
+                ),
+            }
+            with open(self.xpu_draft_topk_trace_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(payload, sort_keys=True) + "\n")
+            self.xpu_draft_topk_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU draft top-k trace")
+
+    def _trace_xpu_draft_inputs(
+        self,
+        *,
+        num_tokens: int,
+        num_input_tokens: int,
+        token_indices_to_sample: torch.Tensor,
+        last_hidden_states: torch.Tensor,
+        sample_hidden_states: torch.Tensor,
+    ) -> None:
+        """Write a compact, default-off trace of proposer sampling inputs."""
+        if not self.xpu_draft_input_trace_file:
+            return
+        if (
+            self.xpu_draft_input_trace_max_lines > 0
+            and self.xpu_draft_input_trace_lines >= self.xpu_draft_input_trace_max_lines
+        ):
+            return
+
+        def tensor_summary(tensor: torch.Tensor) -> dict[str, object]:
+            # Do one compact copy, then reduce on CPU. Multiple XPU scalar
+            # reductions here can serialize or stall the proposal stream and
+            # would make this diagnostic change the behavior being inspected.
+            value = tensor.detach().float().cpu()
+            finite = torch.isfinite(value)
+            finite_values = value[finite]
+            summary: dict[str, object] = {
+                "shape": list(value.shape),
+                "dtype": str(value.dtype),
+                "finite": int(finite.sum().item()),
+                "numel": int(value.numel()),
+                "zeros": int((value == 0).sum().item()),
+            }
+            if finite_values.numel():
+                finite_float = finite_values.float()
+                summary.update(
+                    {
+                        "min": float(finite_float.min().item()),
+                        "max": float(finite_float.max().item()),
+                        "mean": float(finite_float.mean().item()),
+                        "norm": float(finite_float.norm().item()),
+                    }
+                )
+            return summary
+
+        try:
+            payload = {
+                "ts": time.time(),
+                "method": self.method,
+                "num_tokens": int(num_tokens),
+                "num_input_tokens": int(num_input_tokens),
+                "token_indices_to_sample": (
+                    token_indices_to_sample.detach().cpu().tolist()
+                ),
+                "input_ids": self.input_ids[:num_tokens].detach().cpu().tolist(),
+                "positions": self._get_positions(num_tokens).detach().cpu().tolist(),
+                "last_hidden_states": tensor_summary(last_hidden_states),
+                "sample_hidden_states": tensor_summary(sample_hidden_states),
+            }
+            with open(self.xpu_draft_input_trace_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(payload, sort_keys=True) + "\n")
+            self.xpu_draft_input_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU draft input trace")
+
+    def _trace_xpu_mtp_next_dispatch(
+        self,
+        *,
+        token_index: int,
+        batch_size: int,
+        input_batch_size: int,
+        batch_size_across_dp: torch.Tensor | int | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        common_attn_metadata: CommonAttentionMetadata,
+        per_layer_attn_metadata: dict[str, Any],
+        slot_mapping: dict[str, torch.Tensor],
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        if not self.xpu_mtp_next_dispatch_trace_file:
+            return
+        if (
+            self.xpu_mtp_next_dispatch_trace_max_lines > 0
+            and self.xpu_mtp_next_dispatch_trace_lines
+            >= self.xpu_mtp_next_dispatch_trace_max_lines
+        ):
+            return
+
+        def tensor_meta(tensor: torch.Tensor | None) -> dict[str, object] | None:
+            if tensor is None:
+                return None
+            return {
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype),
+                "device": str(tensor.device),
+                "is_contiguous": bool(tensor.is_contiguous()),
+            }
+
+        def maybe_scalar(value: object) -> int | None:
+            if value is None:
+                return None
+            if isinstance(value, int):
+                return int(value)
+            if isinstance(value, torch.Tensor) and value.numel() == 1:
+                try:
+                    return int(value.item())
+                except Exception:
+                    return None
+            return None
+
+        layer_type_counts: dict[str, int] = {}
+        for metadata in per_layer_attn_metadata.values():
+            name = type(metadata).__name__
+            layer_type_counts[name] = layer_type_counts.get(name, 0) + 1
+
+        payload = {
+            "event": "mtp_next_dispatch",
+            "line": int(self.xpu_mtp_next_dispatch_trace_lines),
+            "token_index": int(token_index),
+            "batch_size": int(batch_size),
+            "input_batch_size": int(input_batch_size),
+            "batch_size_across_dp": maybe_scalar(batch_size_across_dp),
+            "cudagraph_runtime_mode": str(cudagraph_runtime_mode),
+            "num_speculative_tokens": int(self.num_speculative_tokens),
+            "method": str(self.method),
+            "parallel_drafting": bool(self.parallel_drafting),
+            "pass_hidden_states_to_model": bool(self.pass_hidden_states_to_model),
+            "uses_mrope": bool(self.uses_mrope),
+            "uses_xdrope_dim": int(self.uses_xdrope_dim),
+            "draft_uses_xdrope_dim": int(self.draft_uses_xdrope_dim),
+            "metadata": {
+                "num_actual_tokens": int(common_attn_metadata.num_actual_tokens),
+                "max_query_len": int(common_attn_metadata.max_query_len),
+                "max_seq_len": int(common_attn_metadata.max_seq_len),
+                "query_start_loc": tensor_meta(common_attn_metadata.query_start_loc),
+                "seq_lens": tensor_meta(common_attn_metadata.seq_lens),
+                "block_table_tensor": tensor_meta(
+                    common_attn_metadata.block_table_tensor
+                ),
+                "slot_mapping": tensor_meta(common_attn_metadata.slot_mapping),
+            },
+            "per_layer_metadata_type_counts": layer_type_counts,
+            "slot_mapping": {
+                name: tensor_meta(tensor) for name, tensor in slot_mapping.items()
+            },
+            "inputs": {
+                "input_ids": tensor_meta(input_ids),
+                "inputs_embeds": tensor_meta(inputs_embeds),
+                "positions": tensor_meta(positions),
+                "hidden_states": tensor_meta(hidden_states),
+            },
+        }
+        try:
+            with open(
+                self.xpu_mtp_next_dispatch_trace_file, "a", encoding="utf-8"
+            ) as handle:
+                handle.write(json.dumps(payload, sort_keys=True) + "\n")
+            self.xpu_mtp_next_dispatch_trace_lines += 1
+        except Exception:
+            logger.exception("Failed to write XPU MTP next dispatch trace")
+
+    def _greedy_sample(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
-            return self._greedy_sample(hidden_states), None
-        logits = self.model.compute_logits(hidden_states)
-        return self._sample_from_logits(logits, sampling_metadata)
+        draft_pos: int | None = None,
+    ) -> torch.Tensor:
+        """Greedy-sample draft tokens from hidden states."""
+        with timed_region("spec_decode.greedy_sample_total"):
+            if self.xpu_draft_hot_vocab_token_ids is not None:
+                with timed_region("spec_decode.greedy_sample.hot_vocab"):
+                    return self.model.get_hot_vocab_tokens(
+                        hidden_states,
+                        self.xpu_draft_hot_vocab_token_ids,
+                    )
+            if self.use_local_argmax_reduction:
+                with timed_region("spec_decode.greedy_sample.local_argmax"):
+                    return self.model.get_top_tokens(hidden_states)
+            with timed_region("spec_decode.greedy_sample.compute_logits"):
+                logits = self.model.compute_logits(hidden_states)
+            with timed_region("spec_decode.greedy_sample.argmax"):
+                sampled_token_ids = logits.argmax(dim=-1)
+            self._trace_xpu_draft_topk(
+                draft_pos=draft_pos,
+                logits=logits,
+                sampled_token_ids=sampled_token_ids,
+            )
+            return sampled_token_ids
 
-    def take_last_draft_probs(self) -> torch.Tensor | None:
-        return self._last_draft_probs
+    def _sample_parallel_drafts(
+        self,
+        hidden_states: torch.Tensor,
+        batch_size: int,
+    ) -> torch.Tensor:
+        draft_token_ids = self._greedy_sample(hidden_states, draft_pos=0)
+        return draft_token_ids.view(-1, self.num_speculative_tokens)
+
+    def _draft_model_for_step(self, spec_step_idx: int) -> nn.Module:
+        if not self.static_mtp_position_models:
+            return self.model
+        if not 0 <= spec_step_idx < len(self.static_mtp_position_models):
+            raise ValueError(
+                "Static MTP position dispatch received out-of-range step "
+                f"{spec_step_idx}; available={len(self.static_mtp_position_models)}."
+            )
+        return self.static_mtp_position_models[spec_step_idx]
 
     def propose(
         self,
@@ -437,8 +904,10 @@ class SpecDecodeBaseProposer:
         | list[dict[str, torch.Tensor]]
         | None = None,
     ) -> torch.Tensor:
-        self._last_draft_probs = None
         batch_size = common_attn_metadata.batch_size()
+        use_drafter_cudagraphs = (
+            os.environ.get("VLLM_XPU_DRAFT_DISABLE_CUDAGRAPHS", "0") != "1"
+        )
 
         if self.method in ("eagle3", "dflash"):
             assert isinstance(
@@ -454,76 +923,106 @@ class SpecDecodeBaseProposer:
             )
             assert target_hidden_states.shape[-1] == self.hidden_size
 
-        num_tokens, token_indices_to_sample, common_attn_metadata = (
-            self.set_inputs_first_pass(
-                target_token_ids=target_token_ids,
-                next_token_ids=next_token_ids,
-                target_positions=target_positions,
-                target_hidden_states=target_hidden_states,
-                token_indices_to_sample=token_indices_to_sample,
-                cad=common_attn_metadata,
-                num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+        with timed_region("spec_decode.propose.set_inputs_first_pass"):
+            num_tokens, token_indices_to_sample, common_attn_metadata = (
+                self.set_inputs_first_pass(
+                    target_token_ids=target_token_ids,
+                    next_token_ids=next_token_ids,
+                    target_positions=target_positions,
+                    target_hidden_states=target_hidden_states,
+                    token_indices_to_sample=token_indices_to_sample,
+                    cad=common_attn_metadata,
+                    num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+                )
             )
+
+        with timed_region("spec_decode.propose.build_attn_metadata_first"):
+            per_group_attn_metadata, per_layer_attn_metadata = (
+                self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
+            )
+
+        with timed_region("spec_decode.propose.determine_padding_first"):
+            cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
+                self._determine_batch_execution_and_padding(
+                    num_tokens, use_cudagraphs=use_drafter_cudagraphs
+                )
+            )
+
+        with timed_region("spec_decode.propose.build_model_inputs_first"):
+            model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
+                num_tokens, num_input_tokens, mm_embed_inputs
+            )
+            if self.use_mtp_spec_step_idx and not self.static_mtp_position_models:
+                model_kwargs["spec_step_idx"] = 0
+
+        with timed_region("spec_decode.propose.forward_context_first_total"):
+            with set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=num_input_tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                slot_mapping=self._get_slot_mapping_from_common_metadata(
+                    slot_mapping_size, common_attn_metadata
+                ),
+            ):
+                with timed_region("spec_decode.propose.model_forward_first"):
+                    draft_model = self._draft_model_for_step(0)
+                    ret_hidden_states = draft_model(**model_kwargs)
+                with timed_region("spec_decode.propose.unpack_forward_first"):
+                    if not self.model_returns_tuple():
+                        last_hidden_states = ret_hidden_states
+                        hidden_states = last_hidden_states
+                    else:
+                        last_hidden_states, hidden_states = ret_hidden_states
+
+        with timed_region("spec_decode.propose.select_sample_hidden_first"):
+            sample_hidden_states = last_hidden_states[token_indices_to_sample]
+
+        self._trace_xpu_draft_inputs(
+            num_tokens=num_tokens,
+            num_input_tokens=num_input_tokens,
+            token_indices_to_sample=token_indices_to_sample,
+            last_hidden_states=last_hidden_states,
+            sample_hidden_states=sample_hidden_states,
         )
-
-        per_group_attn_metadata, per_layer_attn_metadata = (
-            self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
-        )
-
-        cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
-            self._determine_batch_execution_and_padding(num_tokens)
-        )
-
-        model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
-            num_tokens, num_input_tokens, mm_embed_inputs
-        )
-
-        with set_forward_context(
-            per_layer_attn_metadata,
-            self.vllm_config,
-            num_tokens=num_input_tokens,
-            num_tokens_across_dp=num_tokens_across_dp,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            slot_mapping=self._get_slot_mapping(
-                slot_mapping_size, common_attn_metadata.slot_mapping
-            ),
-        ):
-            ret_hidden_states = self.model(**model_kwargs)
-            if not self.model_returns_tuple():
-                last_hidden_states = ret_hidden_states
-                hidden_states = last_hidden_states
-            else:
-                last_hidden_states, hidden_states = ret_hidden_states
-
-        sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
         # Early exit if there is only one draft token to be generated.
         if self.num_speculative_tokens == 1 or self.parallel_drafting:
-            draft_token_ids, draft_probs = self._sample_draft_tokens(
-                sample_hidden_states, sampling_metadata
+            return self._sample_parallel_drafts(sample_hidden_states, batch_size)
+
+        with timed_region("spec_decode.propose.prepare_recurrent_state"):
+            if self.uses_mrope:
+                positions = self.mrope_positions[:, token_indices_to_sample]
+            else:
+                positions = self.positions[token_indices_to_sample]
+            hidden_states = hidden_states[token_indices_to_sample]
+
+        # Padded drafter metadata still includes rejected rows from the previous
+        # verifier step. Correct it before either serial or tree drafting reads
+        # sequence lengths; the tree path returns before the serial loop below.
+        if num_rejected_tokens_gpu is not None:
+            with timed_region("spec_decode.propose.adjust_rejected_seq_lens"):
+                _adjust_rejected_seq_lens(
+                    common_attn_metadata, num_rejected_tokens_gpu
+                )
+
+        if any(isinstance(md, TreeAttentionMetadata) for md in per_group_attn_metadata):
+            # Draft using tree attention - requires full logits for top-k
+            with timed_region("spec_decode.propose.tree_compute_logits"):
+                logits = self.model.compute_logits(sample_hidden_states)
+            draft_token_ids_list = self.propose_tree(
+                batch_size=batch_size,
+                logits=logits,
+                positions=positions,
+                hidden_states=hidden_states,
+                common_attn_metadata=common_attn_metadata,
+                slot_mappings=slot_mappings,
             )
-            if draft_probs is not None:
-                self._last_draft_probs = draft_probs.view(
-                    -1, self.num_speculative_tokens, draft_probs.shape[-1]
-                ).contiguous()
-            return draft_token_ids.view(-1, self.num_speculative_tokens)
+            # [batch_size, num_tree_tokens]
+            return torch.cat(draft_token_ids_list, dim=1)
 
-        if self.uses_mrope:
-            positions = self.mrope_positions[:, token_indices_to_sample]
-        else:
-            positions = self.positions[token_indices_to_sample]
-        hidden_states = hidden_states[token_indices_to_sample]
-
-        if self.constant_draft_positions:
-            # Write the sampling positions into the front of the
-            # positions buffer so that subsequent loop iterations
-            # (which read via _get_positions) use the correct values.
-            self.positions[:batch_size] = positions
-
-        draft_token_ids, draft_probs = self._sample_draft_tokens(
-            sample_hidden_states, sampling_metadata
-        )
-        draft_probs_list = None if draft_probs is None else [draft_probs]
+        draft_token_ids = self._greedy_sample(sample_hidden_states, draft_pos=0)
 
         if self.allowed_attn_types is not None:
             for group_md in per_group_attn_metadata:
@@ -538,26 +1037,19 @@ class SpecDecodeBaseProposer:
         # Generate the remaining draft tokens.
         draft_token_ids_list = [draft_token_ids]
 
-        cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
-            self._determine_batch_execution_and_padding(batch_size)
-        )
+        with timed_region("spec_decode.propose.prepare_next_loop"):
+            cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
+                self._determine_batch_execution_and_padding(
+                    batch_size, use_cudagraphs=use_drafter_cudagraphs
+                )
+            )
 
-        common_attn_metadata.num_actual_tokens = batch_size
-        common_attn_metadata.max_query_len = 1
-        common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
-        common_attn_metadata.query_start_loc_cpu = torch.from_numpy(
-            self.token_arange_np[: batch_size + 1]
-        ).clone()
-
-        # In padded drafter batch, we need to adjust the sequence lengths
-        # to remove the "padding" (i.e. rejected tokens).
-        # Only apply this adjustment when we have rejected tokens
-        # (i.e., not the first proposal).
-        if self.num_speculative_tokens > 1 and num_rejected_tokens_gpu is not None:
-            common_attn_metadata.seq_lens -= num_rejected_tokens_gpu
-            # Invalidate the CPU-side shadows to avoid H<>D sync.
-            common_attn_metadata._seq_lens_cpu = None
-            common_attn_metadata._num_computed_tokens_cpu = None
+            common_attn_metadata.num_actual_tokens = batch_size
+            common_attn_metadata.max_query_len = 1
+            common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
+            common_attn_metadata.query_start_loc_cpu = torch.from_numpy(
+                self.token_arange_np[: batch_size + 1]
+            ).clone()
 
         block_size = self.block_size
         assert block_size > 0, "block_size has not been initialized."
@@ -566,20 +1058,101 @@ class SpecDecodeBaseProposer:
             # cast to int32 is crucial when eagle model is compiled.
             # tensor.argmax() returns int64 by default.
             input_ids = draft_token_ids_list[-1].int()
-
-            if not self.constant_draft_positions:
-                positions = self._update_positions_dependent_metadata(
-                    positions,
-                    common_attn_metadata,
-                    batch_size,
-                    input_batch_size,
-                    block_size,
+            # Use fused kernel for slot mapping and metadata updates.
+            # Write clamped positions directly into the positions buffer to
+            # avoid an extra D2D copy for the common (non-mrope) case.
+            positions_1d = positions[0] if self.uses_mrope else positions
+            if self.uses_mrope:
+                out_pos = self.mrope_positions[0, :batch_size]
+            elif self.uses_xdrope_dim > 0 and self.draft_uses_xdrope_dim > 0:
+                out_pos = self.xdrope_positions[0, :batch_size]
+            else:
+                out_pos = self.positions[:batch_size]
+            with timed_region("spec_decode.propose.update_slot_metadata_next"):
+                cad_by_gid = getattr(
+                    common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
                 )
+                if cad_by_gid:
+                    for gid, group_cad in cad_by_gid.items():
+                        group_block_size = self.draft_kv_cache_block_sizes_by_gid.get(
+                            gid, block_size
+                        )
+                        out_slot_mapping = self._slot_mapping_buffers_by_gid.get(
+                            gid, self._slot_mapping_buffer
+                        )[:input_batch_size]
+                        eagle_step_update_slot_mapping_and_metadata(
+                            positions_1d=positions_1d,
+                            block_table_tensor=group_cad.block_table_tensor,
+                            seq_lens=group_cad.seq_lens,
+                            block_size=group_block_size,
+                            max_model_len=self.max_model_len,
+                            out_clamped_positions=out_pos,
+                            out_slot_mapping=out_slot_mapping,
+                            input_batch_size=input_batch_size,
+                        )
+                        group_cad.slot_mapping = out_slot_mapping[:batch_size]
+                    primary_cad = cad_by_gid.get(
+                        self.kv_cache_gid, common_attn_metadata
+                    )
+                    common_attn_metadata.slot_mapping = primary_cad.slot_mapping
+                else:
+                    eagle_step_update_slot_mapping_and_metadata(
+                        positions_1d=positions_1d,
+                        block_table_tensor=common_attn_metadata.block_table_tensor,
+                        seq_lens=common_attn_metadata.seq_lens,
+                        block_size=block_size,
+                        max_model_len=self.max_model_len,
+                        out_clamped_positions=out_pos,
+                        out_slot_mapping=self._slot_mapping_buffer[:input_batch_size],
+                        input_batch_size=input_batch_size,
+                    )
+                    common_attn_metadata.slot_mapping = self._slot_mapping_buffer[
+                        :batch_size
+                    ]
+            with timed_region("spec_decode.propose.update_positions_next"):
+                if self.uses_mrope:
+                    self.mrope_positions[1:, :batch_size] = self.mrope_positions[
+                        0, :batch_size
+                    ]
+                    positions = self.mrope_positions[:, :batch_size]
+                elif self.uses_xdrope_dim > 0 and self.draft_uses_xdrope_dim > 0:
+                    self.xdrope_positions[1:, :batch_size] = self.xdrope_positions[
+                        0, :batch_size
+                    ]
+                    positions = self.xdrope_positions[0, :batch_size]
+                else:
+                    positions = self.positions[:batch_size]
+            # Increment the maximum sequence length. We increment max_seq_len
+            # unconditionally even though some seq_lens may have been capped above,
+            # as max_seq_len serves as an upper bound for sequence lengths.
+            metadata_to_update = [common_attn_metadata]
+            cad_by_gid = getattr(
+                common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
+            )
+            if cad_by_gid:
+                metadata_to_update.extend(cad_by_gid.values())
+            with timed_region("spec_decode.propose.update_metadata_shadows_next"):
+                seen_metadata = set()
+                for metadata in metadata_to_update:
+                    if id(metadata) in seen_metadata:
+                        continue
+                    seen_metadata.add(id(metadata))
+                    metadata.max_seq_len = min(
+                        metadata.max_seq_len + 1, self.max_model_len
+                    )
 
-            # Rebuild attention metadata. When draft positions are constant
-            # (e.g. Gemma4 MTP), common_attn_metadata is invariant across
-            # loop iterations so we build once and reuse.
-            if not self.constant_draft_positions or token_index == 0:
+                    # Also update the CPU-side shadow; NOTE: this is hacky and
+                    # should be removed in when common_attn_metadata.seq_lens_cpu is
+                    # deprecated.
+                    if metadata._seq_lens_cpu is not None:
+                        metadata._seq_lens_cpu += 1
+                    if metadata._num_computed_tokens_cpu is not None:
+                        metadata._num_computed_tokens_cpu += 1
+                    if metadata.seq_lens_cpu_upper_bound is not None:
+                        metadata.seq_lens_cpu_upper_bound += 1
+
+            # Rebuild attention metadata
+            with timed_region("spec_decode.propose.build_attn_metadata_next"):
                 _, per_layer_attn_metadata = (
                     self.build_per_group_and_layer_attn_metadata(
                         common_attn_metadata, draft_index=token_index + 1
@@ -587,8 +1160,9 @@ class SpecDecodeBaseProposer:
                 )
 
             # copy inputs to buffer for cudagraph
-            self.input_ids[:batch_size] = input_ids
-            self.hidden_states[:batch_size] = hidden_states
+            with timed_region("spec_decode.propose.copy_buffers_next"):
+                self.input_ids[:batch_size] = input_ids
+                self.hidden_states[:batch_size] = hidden_states
             if self.supports_mm_inputs:
                 self.inputs_embeds[:batch_size] = self.model.embed_input_ids(input_ids)
 
@@ -597,97 +1171,71 @@ class SpecDecodeBaseProposer:
             else:
                 input_ids = self.input_ids[:input_batch_size]
                 inputs_embeds = None
+            slot_mapping_for_context = self._get_slot_mapping_from_common_metadata(
+                input_batch_size, common_attn_metadata
+            )
 
             # Run the model.
-            model_kwargs = {
-                "input_ids": input_ids,
-                "positions": self._get_positions(input_batch_size),
-                "inputs_embeds": inputs_embeds,
-            }
-            if self.pass_hidden_states_to_model:
-                model_kwargs["hidden_states"] = self.hidden_states[:input_batch_size]
-
-            with set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch_size,
-                num_tokens_across_dp=batch_size_across_dp,
+            with timed_region("spec_decode.propose.build_model_kwargs_next"):
+                model_kwargs = {
+                    "input_ids": input_ids,
+                    "positions": self._get_positions(input_batch_size),
+                    "inputs_embeds": inputs_embeds,
+                }
+                if self.pass_hidden_states_to_model:
+                    model_kwargs["hidden_states"] = self.hidden_states[
+                        :input_batch_size
+                    ]
+            self._trace_xpu_mtp_next_dispatch(
+                token_index=token_index,
+                batch_size=batch_size,
+                input_batch_size=input_batch_size,
+                batch_size_across_dp=batch_size_across_dp,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
-                slot_mapping=self._get_slot_mapping(input_batch_size),
-            ):
-                ret_hidden_states = self.model(**model_kwargs)
-                if not self.model_returns_tuple():
-                    last_hidden_states = ret_hidden_states
-                    hidden_states = ret_hidden_states
-                else:
-                    last_hidden_states, hidden_states = ret_hidden_states
-
-            hidden_states = hidden_states[:batch_size]
-            draft_token_ids, draft_probs = self._sample_draft_tokens(
-                last_hidden_states[:batch_size], sampling_metadata
+                common_attn_metadata=common_attn_metadata,
+                per_layer_attn_metadata=per_layer_attn_metadata,
+                slot_mapping=slot_mapping_for_context,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                positions=model_kwargs["positions"],
+                hidden_states=model_kwargs["hidden_states"]
+                if self.pass_hidden_states_to_model
+                else self.hidden_states[:input_batch_size],
             )
-            if draft_probs is not None:
-                assert draft_probs_list is not None
-                draft_probs_list.append(draft_probs)
+
+            with timed_region("spec_decode.propose.forward_context_next_total"):
+                if self.use_mtp_spec_step_idx and not self.static_mtp_position_models:
+                    model_kwargs["spec_step_idx"] = token_index + 1
+                with set_forward_context(
+                    per_layer_attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch_size,
+                    num_tokens_across_dp=batch_size_across_dp,
+                    cudagraph_runtime_mode=cudagraph_runtime_mode,
+                    slot_mapping=slot_mapping_for_context,
+                ):
+                    with timed_region("spec_decode.propose.model_forward_next"):
+                        draft_model = self._draft_model_for_step(token_index + 1)
+                        ret_hidden_states = draft_model(**model_kwargs)
+                    with timed_region("spec_decode.propose.unpack_forward_next"):
+                        if not self.model_returns_tuple():
+                            last_hidden_states = ret_hidden_states
+                            hidden_states = ret_hidden_states
+                        else:
+                            last_hidden_states, hidden_states = ret_hidden_states
+
+            with timed_region("spec_decode.propose.select_hidden_next"):
+                hidden_states = hidden_states[:batch_size]
+            draft_token_ids = self._greedy_sample(
+                last_hidden_states[:batch_size],
+                draft_pos=token_index + 1,
+            )
             draft_token_ids_list.append(draft_token_ids)
 
         # [batch_size, num_speculative_tokens]
-        draft_token_ids = torch.stack(draft_token_ids_list, dim=1)
-        if draft_probs_list is not None:
-            self._last_draft_probs = torch.stack(draft_probs_list, dim=1).contiguous()
+        with timed_region("spec_decode.propose.stack_draft_token_ids"):
+            draft_token_ids = torch.stack(draft_token_ids_list, dim=1)
         return draft_token_ids
-
-    def _update_positions_dependent_metadata(
-        self,
-        positions: torch.Tensor,
-        common_attn_metadata,
-        batch_size: int,
-        input_batch_size: int,
-        block_size: int,
-    ) -> torch.Tensor:
-        """Update positions, slot mappings, and sequence metadata for the
-        next draft step. Returns the updated positions tensor."""
-        positions_1d = positions[0] if self.uses_mrope else positions
-        if self.uses_mrope:
-            out_pos = self.mrope_positions[0, :batch_size]
-        elif self.uses_xdrope_dim > 0 and self.draft_uses_xdrope_dim > 0:
-            out_pos = self.xdrope_positions[0, :batch_size]
-        else:
-            out_pos = self.positions[:batch_size]
-        eagle_step_update_slot_mapping_and_metadata(
-            positions_1d=positions_1d,
-            block_table_tensor=common_attn_metadata.block_table_tensor,
-            seq_lens=common_attn_metadata.seq_lens,
-            block_size=block_size,
-            max_model_len=self.max_model_len,
-            out_clamped_positions=out_pos,
-            out_slot_mapping=self._slot_mapping_buffer[:input_batch_size],
-            input_batch_size=input_batch_size,
-        )
-        common_attn_metadata.slot_mapping = self._slot_mapping_buffer[:batch_size]
-        if self.uses_mrope:
-            self.mrope_positions[1:, :batch_size] = self.mrope_positions[0, :batch_size]
-            positions = self.mrope_positions[:, :batch_size]
-        elif self.uses_xdrope_dim > 0 and self.draft_uses_xdrope_dim > 0:
-            self.xdrope_positions[1:, :batch_size] = self.xdrope_positions[
-                0, :batch_size
-            ]
-            positions = self.xdrope_positions[0, :batch_size]
-        else:
-            positions = self.positions[:batch_size]
-        common_attn_metadata.max_seq_len = min(
-            common_attn_metadata.max_seq_len + 1,
-            self.max_model_len,
-        )
-
-        if common_attn_metadata._seq_lens_cpu is not None:
-            common_attn_metadata._seq_lens_cpu += 1
-        if common_attn_metadata._num_computed_tokens_cpu is not None:
-            common_attn_metadata._num_computed_tokens_cpu += 1
-        if common_attn_metadata.seq_lens_cpu_upper_bound is not None:
-            common_attn_metadata.seq_lens_cpu_upper_bound += 1
-
-        return positions
 
     def set_inputs_first_pass(
         self,
@@ -857,11 +1405,19 @@ class SpecDecodeBaseProposer:
     def build_per_group_and_layer_attn_metadata(
         self, common_attn_metadata: CommonAttentionMetadata, draft_index: int = 0
     ) -> tuple[list[object], dict[str, object]]:
+        cad_by_gid: dict[int, CommonAttentionMetadata] | None = getattr(
+            common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
+        )
         per_group_attn_metadata: list[object] = []
         per_layer_attn_metadata: dict[str, object] = {}
         for attn_group in self.draft_attn_groups:
+            group_cad = (
+                cad_by_gid.get(attn_group.kv_cache_group_id, common_attn_metadata)
+                if cad_by_gid
+                else common_attn_metadata
+            )
             attn_metadata = attn_group.get_metadata_builder().build_for_drafting(
-                common_attn_metadata=common_attn_metadata, draft_index=draft_index
+                common_attn_metadata=group_cad, draft_index=draft_index
             )
             per_group_attn_metadata.append(attn_metadata)
             for layer_name in attn_group.layer_names:
@@ -988,6 +1544,15 @@ class SpecDecodeBaseProposer:
             token_indices_to_sample,
             num_rejected_tokens_gpu,
             num_reqs,
+            DRAFT_ONLY=os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "")
+            .strip()
+            .lower()
+            in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ),
         )
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -1011,12 +1576,250 @@ class SpecDecodeBaseProposer:
             causal=True,
             dcp_local_seq_lens=common_attn_metadata.dcp_local_seq_lens,
         )
+        cad_by_gid: dict[int, CommonAttentionMetadata] | None = getattr(
+            common_attn_metadata, "_draft_common_attn_metadata_by_gid", None
+        )
+        if cad_by_gid:
+            spec_common_attn_metadata._draft_common_attn_metadata_by_gid = {
+                gid: CommonAttentionMetadata(
+                    query_start_loc=common_attn_metadata.query_start_loc,
+                    seq_lens=group_cad.seq_lens,
+                    query_start_loc_cpu=query_start_loc_cpu,
+                    _seq_lens_cpu=group_cad._seq_lens_cpu,
+                    _num_computed_tokens_cpu=group_cad._num_computed_tokens_cpu,
+                    seq_lens_cpu_upper_bound=(group_cad.seq_lens_cpu_upper_bound),
+                    num_reqs=common_attn_metadata.num_reqs,
+                    num_actual_tokens=total_num_tokens,
+                    max_query_len=new_query_len_per_req.max().item(),
+                    max_seq_len=group_cad.max_seq_len,
+                    block_table_tensor=group_cad.block_table_tensor,
+                    slot_mapping=group_cad.slot_mapping[:total_num_tokens],
+                    causal=True,
+                    dcp_local_seq_lens=group_cad.dcp_local_seq_lens,
+                )
+                for gid, group_cad in cad_by_gid.items()
+            }
 
         return (
             spec_common_attn_metadata,
             token_indices_to_sample,
             num_rejected_tokens_gpu,
         )
+
+    def propose_tree(
+        self,
+        batch_size: int,
+        # [num_tokens, vocab_size]
+        logits: torch.Tensor,
+        # [num_tokens] or [3, num_tokens] when M-RoPE is enabled
+        positions: torch.Tensor,
+        # [num_tokens, hidden_size]
+        hidden_states: torch.Tensor,
+        common_attn_metadata: CommonAttentionMetadata,
+        slot_mappings: dict[str, torch.Tensor]
+        | list[dict[str, torch.Tensor]]
+        | None = None,
+    ) -> list[torch.Tensor]:
+        tree_attn_metadata_builder = self.draft_attn_groups[0].get_metadata_builder()
+        assert isinstance(tree_attn_metadata_builder, TreeAttentionMetadataBuilder)
+
+        total_num_drafts = self.cu_drafts_per_level[0]
+        level_num_drafts = total_num_drafts
+        # Sample a draft token for each child at the tree root level.
+        num_children = self.child_drafts_per_level[0]
+        if num_children == 1:
+            draft_token_ids = logits.argmax(dim=-1).view(batch_size, -1)
+        else:
+            draft_token_ids = torch.topk(logits, num_children, dim=-1).indices.view(
+                batch_size, -1
+            )
+        draft_token_ids_list = [draft_token_ids]
+        draft_hidden_states = hidden_states.view(batch_size, 1, -1)
+
+        # Initialize empty tensors for concatenation with the level outputs.
+        tree_input_ids = torch.empty(
+            0, device=self.input_ids.device, dtype=self.input_ids.dtype
+        )
+        if self.uses_mrope:
+            tree_positions = torch.empty(
+                (3, batch_size, 0),
+                device=self.mrope_positions.device,
+                dtype=self.mrope_positions.dtype,
+            )
+            physical_base_positions = positions[0].view(batch_size, 1)
+        else:
+            tree_positions = torch.empty(
+                (batch_size, 0),
+                device=self.positions.device,
+                dtype=self.positions.dtype,
+            )
+            physical_base_positions = positions.view(batch_size, 1)
+        tree_hidden_states = torch.empty(
+            0, device=self.hidden_states.device, dtype=self.hidden_states.dtype
+        )
+        # Precompute the draft token positions.
+        flattened_draft_positions = (
+            physical_base_positions
+            + self.tree_draft_pos_offsets[:batch_size, :]
+        )
+        tree_depth = len(self.cu_drafts_per_level)
+        for level in range(tree_depth - 1):
+            # Get draft positions for RoPE.
+            exceeds_max_model_len = (
+                physical_base_positions.view(batch_size) + total_num_drafts
+            ) >= self.max_model_len
+            if self.uses_mrope:
+                draft_positions = (positions + (level + 1)).unsqueeze(-1)
+                position_mask = exceeds_max_model_len.view(1, batch_size, 1)
+                position_repeat_dim = 2
+            else:
+                draft_positions = (positions + (level + 1)).view(batch_size, 1)
+                position_mask = exceeds_max_model_len.view(batch_size, 1)
+                position_repeat_dim = 1
+            # Mask out the position ids that exceed the max model length.
+            # Otherwise, we may get out-of-range error in RoPE.
+            draft_positions = torch.where(
+                position_mask,
+                0,
+                draft_positions,
+            )
+
+            if level_num_drafts > 1:
+                # Repeat the positions for each draft at this level.
+                draft_positions = draft_positions.repeat_interleave(
+                    level_num_drafts, dim=position_repeat_dim
+                )
+
+            if num_children > 1:
+                # Repeat draft hidden states for each child.
+                draft_hidden_states = draft_hidden_states.repeat_interleave(
+                    num_children, dim=1
+                )
+
+            # Concatenate the draft tokens, positions, and hidden states.
+            tree_input_ids = torch.cat([tree_input_ids, draft_token_ids], dim=1)
+            tree_positions = torch.cat(
+                [tree_positions, draft_positions], dim=position_repeat_dim
+            )
+            tree_hidden_states = torch.cat(
+                [tree_hidden_states, draft_hidden_states], dim=1
+            )
+
+            # Build new attention metadata for the next level of drafts.
+            # This is necessary to support tree attention.
+            query_len = total_num_drafts
+            common_attn_metadata = replace(
+                common_attn_metadata,
+                query_start_loc=query_len * self.arange[: batch_size + 1],
+                seq_lens=common_attn_metadata.seq_lens + level_num_drafts,
+                num_actual_tokens=batch_size * query_len,
+                max_query_len=query_len,
+            )
+            attn_metadata = tree_attn_metadata_builder.build_for_drafting(
+                common_attn_metadata=common_attn_metadata, draft_index=level + 1
+            )
+
+            # Apply new attention metadata to all draft layers.
+            per_layer_attn_metadata = {}
+            for attn_group in self.draft_attn_groups:
+                for layer_name in attn_group.layer_names:
+                    per_layer_attn_metadata[layer_name] = attn_metadata
+
+            # Consider max model length.
+            attn_metadata.max_seq_len = min(
+                attn_metadata.max_seq_len, self.max_model_len
+            )
+            # For the requests that exceed the max model length, we set the
+            # sequence length to 1 to minimize their overheads in attention.
+            attn_metadata.seq_lens.masked_fill_(exceeds_max_model_len, 1)
+
+            # Compute the slot mapping.
+            block_size = tree_attn_metadata_builder.kv_cache_spec.block_size
+            query_positions = flattened_draft_positions[:, :query_len]
+            block_numbers = query_positions // block_size
+            block_ids = attn_metadata.block_table.gather(dim=1, index=block_numbers)
+            slot_mapping = block_ids * block_size + query_positions % block_size
+            # Mask out the slot mappings that exceed the max model length.
+            # Otherwise, the KV cache will be inadvertently updated with the
+            # padding tokens.
+            slot_mapping[exceeds_max_model_len] = PADDING_SLOT_ID
+            attn_metadata.slot_mapping = slot_mapping.view(-1)
+
+            # Copy inputs to buffer for cudagraph.
+            num_tokens = attn_metadata.num_actual_tokens
+            input_ids = tree_input_ids.view(-1)
+            self.input_ids[:num_tokens] = input_ids
+            if self.uses_mrope:
+                self.mrope_positions[:, :num_tokens] = tree_positions.view(
+                    3, num_tokens
+                )
+            else:
+                self.positions[:num_tokens] = tree_positions.view(-1)
+            self.hidden_states[:num_tokens] = tree_hidden_states.view(num_tokens, -1)
+
+            cudagraph_runtime_mode, batch_desc = self.cudagraph_dispatcher.dispatch(
+                num_tokens
+            )
+            num_input_tokens = batch_desc.num_tokens
+            # Run the model.
+            with set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=num_input_tokens,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                slot_mapping=self._get_slot_mapping(
+                    num_input_tokens, attn_metadata.slot_mapping
+                ),
+                skip_compiled=bool(self.speculative_config.enforce_eager),
+            ):
+                draft_model = self._draft_model_for_step(level + 1)
+                ret_hidden_states = draft_model(
+                    input_ids=self.input_ids[:num_input_tokens],
+                    positions=self._get_positions(num_input_tokens),
+                    hidden_states=self.hidden_states[:num_input_tokens],
+                    inputs_embeds=None,
+                    **(
+                        {"spec_step_idx": level + 1}
+                        if (
+                            self.use_mtp_spec_step_idx
+                            and not self.static_mtp_position_models
+                        )
+                        else {}
+                    ),
+                )
+                if not self.model_returns_tuple():
+                    last_hidden_states = ret_hidden_states
+                    hidden_states = ret_hidden_states
+                else:
+                    last_hidden_states, hidden_states = ret_hidden_states
+
+            # Get the output hidden states for the draft tokens.
+            draft_hidden_states = hidden_states[:num_tokens].view(
+                batch_size, query_len, -1
+            )[:, -level_num_drafts:]
+            draft_last_hidden_states = last_hidden_states[:num_tokens].view(
+                batch_size, query_len, -1
+            )[:, -level_num_drafts:]
+
+            # Get the output logits for the draft tokens.
+            logits = self.model.compute_logits(
+                draft_last_hidden_states.reshape(batch_size * level_num_drafts, -1)
+            )
+
+            # Sample a draft token for each child at the next tree level.
+            num_children = self.child_drafts_per_level[level + 1]
+            if num_children == 1:
+                draft_token_ids = logits.argmax(dim=-1).view(batch_size, -1)
+            else:
+                draft_token_ids = torch.topk(logits, num_children, dim=-1).indices.view(
+                    batch_size, -1
+                )
+            draft_token_ids_list.append(draft_token_ids)
+
+            # Update the # drafts counters for the next tree level.
+            level_num_drafts = self.cu_drafts_per_level[level + 1] - total_num_drafts
+            total_num_drafts = self.cu_drafts_per_level[level + 1]
+        return draft_token_ids_list
 
     def prepare_inputs(
         self,
@@ -1167,6 +1970,7 @@ class SpecDecodeBaseProposer:
         from vllm.compilation.backends import set_model_tag
 
         draft_vllm_config = self._create_draft_vllm_config()
+        self._draft_vllm_config = draft_vllm_config
         with set_model_tag("eagle_head"):
             model = get_model(
                 vllm_config=draft_vllm_config,
@@ -1214,11 +2018,9 @@ class SpecDecodeBaseProposer:
             # handle multimodality
             assert hasattr(target_model, "config")
             if self.get_model_name(target_model) in [
-                "Cohere2VisionForConditionalGeneration",
                 "Exaone4_5_ForConditionalGeneration",
                 "GlmOcrForConditionalGeneration",
                 "HunYuanVLForConditionalGeneration",
-                "InternS2PreviewForConditionalGeneration",
                 "MiMoV2OmniForCausalLM",
                 "Qwen2_5_VLForConditionalGeneration",
                 "Qwen3_5ForConditionalGeneration",
@@ -1248,6 +2050,44 @@ class SpecDecodeBaseProposer:
 
         self._maybe_share_embeddings(target_language_model)
         self._maybe_share_lm_head(target_language_model)
+
+        static_factory = getattr(self.model, "make_static_position_model", None)
+        configured_positions = max(
+            int(getattr(getattr(self.model, "model", None), "num_position_fcs", 0)),
+            int(
+                getattr(
+                    getattr(self.model, "model", None),
+                    "num_position_adapters",
+                    0,
+                )
+            ),
+        )
+        if configured_positions:
+            if self.num_speculative_tokens != 3:
+                raise ValueError(
+                    "Static position-specific Qwen MTP currently requires "
+                    "num_speculative_tokens=3."
+                )
+            if static_factory is None:
+                raise TypeError(
+                    "Position-specific MTP model does not expose static dispatch."
+                )
+            from vllm.compilation.backends import set_model_tag
+
+            static_models = []
+            for index in range(self.num_speculative_tokens):
+                with set_model_tag(f"eagle_head_position_{index}"):
+                    static_models.append(
+                        static_factory(
+                            index,
+                            vllm_config=self._draft_vllm_config,
+                        )
+                    )
+            self.static_mtp_position_models = tuple(static_models)
+            logger.info(
+                "Enabled %d statically compiled MTP position entry points.",
+                len(self.static_mtp_position_models),
+            )
 
         if (
             self.parallel_drafting
@@ -1373,11 +2213,26 @@ class SpecDecodeBaseProposer:
                 )
         else:
             # MTP model
-            share_lm_head = True
-            logger.info(
-                "Detected MTP model. "
-                "Sharing target model lm_head weights with the draft model."
+            draft_head = getattr(self.model, "lm_head", None)
+            keep_int4_draft_head = (
+                os.environ.get("VLLM_XPU_DRAFT_LM_HEAD_INT4", "0").strip().lower()
+                in ("1", "true", "yes", "on")
+                and draft_head is not None
+                and hasattr(draft_head, "_xpu_lm_head_int4_weight_t")
             )
+            if keep_int4_draft_head:
+                share_lm_head = False
+                logger.info(
+                    "Detected MTP model with experimental INT4 draft lm_head. "
+                    "Keeping the draft lm_head separate from the target verifier "
+                    "lm_head."
+                )
+            else:
+                share_lm_head = True
+                logger.info(
+                    "Detected MTP model. "
+                    "Sharing target model lm_head weights with the draft model."
+                )
 
         if share_lm_head and hasattr(target_language_model, "lm_head"):
             if hasattr(self.model, "lm_head"):
@@ -1438,6 +2293,27 @@ class SpecDecodeBaseProposer:
                     "(communication: O(2*tp_size) vs O(vocab_size))."
                 )
 
+        if self.xpu_draft_hot_vocab_token_ids is not None:
+            if not hasattr(self.model, "get_hot_vocab_tokens"):
+                raise ValueError(
+                    "VLLM_XPU_DRAFT_HOT_VOCAB_FILE is set but draft model "
+                    f"{self.model.__class__.__name__} does not implement "
+                    "get_hot_vocab_tokens()."
+                )
+            if (
+                hasattr(self.model, "draft_id_to_target_id")
+                and self.model.draft_id_to_target_id is not None
+            ):
+                raise ValueError(
+                    "draft hot-vocab proposal IDs use the target vocabulary "
+                    "and cannot be combined with draft_id_to_target_id "
+                    "vocabulary remapping."
+                )
+            logger.info(
+                "Using XPU draft hot-vocab proposal head for draft token "
+                "generation only; target verification remains full-vocab exact."
+            )
+
     @torch.inference_mode()
     def dummy_run(
         self,
@@ -1448,7 +2324,10 @@ class SpecDecodeBaseProposer:
     ) -> None:
         # FIXME: when using tree-based specdec, adjust number of forward-passes
         # according to the depth of the tree.
-        only_one_forward_pass = is_graph_capturing or self.parallel_drafting
+        only_one_forward_pass = (
+            (is_graph_capturing and not self.static_mtp_position_models)
+            or self.parallel_drafting
+        )
         for fwd_idx in range(
             1 if only_one_forward_pass else self.num_speculative_tokens
         ):
@@ -1491,7 +2370,10 @@ class SpecDecodeBaseProposer:
                 )
                 if self.pass_hidden_states_to_model:
                     kwargs["hidden_states"] = self.hidden_states[:num_input_tokens]
-                self.model(**kwargs)
+                draft_model = self._draft_model_for_step(fwd_idx)
+                if self.use_mtp_spec_step_idx and not self.static_mtp_position_models:
+                    kwargs["spec_step_idx"] = fwd_idx
+                draft_model(**kwargs)
 
     def _get_eagle3_use_aux_hidden_state_from_config(self) -> bool:
         """
@@ -1546,53 +2428,87 @@ class SpecDecodeBaseProposer:
             AttentionLayerBase,  # type: ignore[type-abstract]
         )
 
-        # Find which kv_cache_group the draft layers belong to
-        self.validate_same_kv_cache_group(kv_cache_config)
-        kv_cache_spec = None
+        self.draft_layer_to_kv_cache_gid = {}
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if self._draft_attn_layer_names & set(group.layer_names):
-                self.kv_cache_gid = gid
-                kv_cache_spec = group.kv_cache_spec
-                break
+            for layer_name in self._draft_attn_layer_names & set(group.layer_names):
+                self.draft_layer_to_kv_cache_gid[layer_name] = gid
 
-        attention_groups: dict[tuple[str, str], AttentionGroup] = {}
-        if kv_cache_spec is not None:
-            for layer_name in self._draft_attn_layer_names:
-                attn_backend = all_attn_layers[layer_name].get_attn_backend()
-                backend_key = attn_backend.full_cls_name()
-                if backend_key not in attention_groups:
-                    layer_kv_cache_spec = kv_cache_spec
-                    if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
-                        layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[
-                            layer_name
-                        ]
+        missing = self._draft_attn_layer_names - set(self.draft_layer_to_kv_cache_gid)
+        if missing:
+            raise ValueError(
+                f"Draft model layers missing from KV cache groups: {sorted(missing)}"
+            )
 
-                    kernel_block_size = (
-                        kernel_block_sizes[self.kv_cache_gid]
-                        if kernel_block_sizes is not None
-                        and self.kv_cache_gid < len(kernel_block_sizes)
-                        else None
+        self.draft_kv_cache_gids = sorted(
+            set(self.draft_layer_to_kv_cache_gid.values())
+        )
+        if not self.draft_kv_cache_gids:
+            return
+        self.kv_cache_gid = self.draft_kv_cache_gids[0]
+
+        attention_groups: dict[tuple[int, str, object], AttentionGroup] = {}
+        block_sizes_by_gid: dict[int, int] = {}
+        for layer_name in sorted(self._draft_attn_layer_names):
+            gid = self.draft_layer_to_kv_cache_gid[layer_name]
+            layer_kv_cache_spec = kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+            if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
+                layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
+
+            attn_backend = all_attn_layers[layer_name].get_attn_backend()
+            backend_key = attn_backend.full_cls_name()
+            group_key = (gid, backend_key, layer_kv_cache_spec)
+            if group_key not in attention_groups:
+                kernel_block_size = (
+                    kernel_block_sizes[gid]
+                    if kernel_block_sizes is not None and gid < len(kernel_block_sizes)
+                    else None
+                )
+                attn_group = AttentionGroup(
+                    backend=attn_backend,
+                    layer_names=[layer_name],
+                    kv_cache_spec=layer_kv_cache_spec,
+                    kv_cache_group_id=gid,
+                )
+                attn_group.create_metadata_builders(
+                    self.vllm_config,
+                    self.device,
+                    kernel_block_size=kernel_block_size,
+                )
+                attention_groups[group_key] = attn_group
+                block_size = attn_group.get_metadata_builder().kv_cache_spec.block_size
+                previous_block_size = block_sizes_by_gid.get(gid)
+                if (
+                    previous_block_size is not None
+                    and previous_block_size != block_size
+                ):
+                    raise ValueError(
+                        "Draft model KV group has mixed block sizes within "
+                        f"group {gid}: {previous_block_size} vs {block_size}"
                     )
-                    attn_group = AttentionGroup(
-                        backend=attn_backend,
-                        layer_names=[layer_name],
-                        kv_cache_spec=layer_kv_cache_spec,
-                        kv_cache_group_id=self.kv_cache_gid,
-                    )
-                    attn_group.create_metadata_builders(
-                        self.vllm_config,
-                        self.device,
-                        kernel_block_size=kernel_block_size,
-                    )
-                    attention_groups[backend_key] = attn_group
-                else:
-                    attention_groups[backend_key].layer_names.append(layer_name)
+                block_sizes_by_gid[gid] = block_size
+            else:
+                attention_groups[group_key].layer_names.append(layer_name)
 
         self.draft_attn_groups = list(attention_groups.values())
-        self.block_size = (
-            self.draft_attn_groups[0].get_metadata_builder().kv_cache_spec.block_size
-        )
+        self.draft_kv_cache_block_sizes_by_gid = block_sizes_by_gid
+        self.block_size = block_sizes_by_gid[self.kv_cache_gid]
+
+        self._slot_mapping_buffers_by_gid = {}
+        for gid in self.draft_kv_cache_gids:
+            if gid == self.kv_cache_gid:
+                self._slot_mapping_buffers_by_gid[gid] = self._slot_mapping_buffer
+            else:
+                self._slot_mapping_buffers_by_gid[gid] = torch.zeros(
+                    self.max_positions,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+
         logger.debug("Using block size %d for drafting layers", self.block_size)
+        logger.info(
+            "Initialized draft model attention over KV groups %s",
+            self.draft_kv_cache_gids,
+        )
 
     def _determine_batch_execution_and_padding(
         self,

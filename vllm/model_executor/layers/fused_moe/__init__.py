@@ -114,6 +114,7 @@ if HAS_TRITON:
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
         XPUExperts,
         XPUExpertsFp8,
+        XPUExpertsInt8,
         XPUExpertsMXFp4,
     )
     from vllm.model_executor.layers.fused_moe.fused_moe import (
@@ -145,6 +146,7 @@ if HAS_TRITON:
         "TritonOrDeepGemmExperts",
         "XPUExperts",
         "XPUExpertsFp8",
+        "XPUExpertsInt8",
         "XPUExpertsMXFp4",
     ]
 else:

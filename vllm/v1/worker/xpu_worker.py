@@ -21,6 +21,22 @@ from .utils import request_memory
 logger = init_logger(__name__)
 
 
+def _mapped_xpu_device_index(local_rank: int) -> int:
+    mapping = os.getenv("VLLM_XPU_LOCAL_RANK_DEVICE_MAP", "").strip()
+    if not mapping:
+        return local_rank
+    try:
+        values = [int(item.strip()) for item in mapping.split(",")]
+        if local_rank < 0 or local_rank >= len(values):
+            raise ValueError("local rank outside device map")
+        return values[local_rank]
+    except Exception as err:
+        raise RuntimeError(
+            "Invalid VLLM_XPU_LOCAL_RANK_DEVICE_MAP. Expected a comma-separated "
+            "list of XPU device indexes, for example '3,2,1,0'."
+        ) from err
+
+
 class XPUWorker(Worker):
     """A XPU worker class."""
 
@@ -74,12 +90,16 @@ class XPUWorker(Worker):
             and device.type == "xpu"
             and current_platform.is_xpu()
         ):
-            self.device = torch.device(f"xpu:{self.local_rank}")
-            torch.accelerator.set_device_index(self.device)
+            device_index = _mapped_xpu_device_index(self.local_rank)
+            self.device = torch.device(f"xpu:{device_index}")
+            try:
+                torch.xpu.set_device(device_index)
+            except Exception:
+                torch.accelerator.set_device_index(device_index)
             current_platform.check_if_supports_dtype(self.model_config.dtype)
             torch.accelerator.empty_cache()
             self.init_gpu_memory = torch.xpu.get_device_properties(
-                self.local_rank
+                device_index
             ).total_memory
         else:
             raise RuntimeError(f"Not support device type: {self.device_config.device}")
@@ -91,6 +111,21 @@ class XPUWorker(Worker):
         os.environ["CCL_ATL_TRANSPORT"] = ENV_CCL_ATL_TRANSPORT
         os.environ["LOCAL_WORLD_SIZE"] = ENV_LOCAL_WORLD_SIZE
         os.environ["LOCAL_RANK"] = str(self.local_rank)
+        if os.getenv("VLLM_XPU_SET_CCL_LOCAL_RANK", "0") == "1":
+            tp_pp_world_size = (
+                self.parallel_config.pipeline_parallel_size
+                * self.parallel_config.tensor_parallel_size
+            )
+            dp_local_rank = self.parallel_config.data_parallel_rank_local
+            if dp_local_rank is None:
+                dp_local_rank = self.parallel_config.data_parallel_index
+            ccl_local_rank = dp_local_rank * tp_pp_world_size + self.local_rank
+            ccl_local_size = (
+                self.parallel_config.data_parallel_size_local * tp_pp_world_size
+            )
+            os.environ.setdefault("CCL_PROCESS_LAUNCHER", "none")
+            os.environ["CCL_LOCAL_RANK"] = str(ccl_local_rank)
+            os.environ["CCL_LOCAL_SIZE"] = str(ccl_local_size)
 
         init_worker_distributed_environment(
             self.vllm_config,

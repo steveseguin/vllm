@@ -12,6 +12,8 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, NewType, TypeAlias, cast, overload
 
+import torch
+
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -1233,6 +1235,116 @@ def _get_kv_cache_config_deepseek_v4(
     return num_blocks, kv_cache_tensors
 
 
+def _xpu_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _xpu_gdn_replayssm_cache_len(max_spec_len: int) -> int:
+    raw = os.environ.get("VLLM_XPU_GDN_REPLAYSSM_SPEC_CACHE_LEN", "").strip()
+    if raw:
+        try:
+            cache_len = int(raw)
+        except ValueError:
+            cache_len = 2 * max_spec_len
+    else:
+        cache_len = 2 * max_spec_len
+    cache_len = max(cache_len, 1)
+    if cache_len < 2 * max_spec_len:
+        cache_len = 2 * max_spec_len
+    if cache_len & (cache_len - 1):
+        cache_len = 1 << (cache_len - 1).bit_length()
+    return cache_len
+
+
+def _gdn_replayssm_extra_bytes_for_spec(
+    vllm_config: VllmConfig, spec: MambaSpec
+) -> int:
+    spec_config = vllm_config.speculative_config
+    if (
+        spec_config is None
+        or getattr(spec_config, "num_speculative_tokens", 0) <= 0
+        or spec.mamba_type != "gdn_attention"
+        or not _xpu_truthy_env("VLLM_XPU_GDN_REPLAYSSM_SPEC")
+    ):
+        return 0
+    if len(spec.shapes) < 2 or len(spec.dtypes) < 2:
+        return 0
+
+    conv_shape = spec.shapes[0]
+    ssm_shape = spec.shapes[1]
+    if len(conv_shape) != 2 or len(ssm_shape) != 3:
+        return 0
+
+    max_spec_len = int(spec_config.num_speculative_tokens) + 1
+    cache_len = _xpu_gdn_replayssm_cache_len(max_spec_len)
+    conv_dim = max(int(conv_shape[0]), int(conv_shape[1]))
+    num_v_heads = int(ssm_shape[0])
+    head_v_dim = int(ssm_shape[1])
+    head_k_dim = int(ssm_shape[2])
+    if conv_dim <= 0 or num_v_heads <= 0 or head_v_dim <= 0 or head_k_dim <= 0:
+        return 0
+
+    key_projection_dim = conv_dim - num_v_heads * head_v_dim
+    if key_projection_dim > 0 and key_projection_dim % (2 * head_k_dim) == 0:
+        num_k_heads = key_projection_dim // (2 * head_k_dim)
+    else:
+        # Fall back to the value-head count if an unfamiliar GDN shape reaches
+        # this path; over-accounting is safer than leaving the scratch rings out.
+        num_k_heads = num_v_heads
+
+    conv_dtype_size = get_dtype_size(spec.dtypes[0])
+    ssm_dtype_size = get_dtype_size(spec.dtypes[1])
+    return (
+        num_v_heads * cache_len * head_v_dim * ssm_dtype_size
+        + num_k_heads * cache_len * head_k_dim * ssm_dtype_size
+        + num_v_heads * cache_len * get_dtype_size(torch.float32)
+        + max_spec_len * conv_dim * conv_dtype_size
+        + 3 * get_dtype_size(torch.int32)
+        + 2 * get_dtype_size(torch.int8)
+    )
+
+
+def _xpu_gdn_replayssm_extra_bytes_per_block(
+    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
+) -> int:
+    total = 0
+    for group in kv_cache_groups:
+        group_spec = group.kv_cache_spec
+        if isinstance(group_spec, MambaSpec):
+            total += len(group.layer_names) * _gdn_replayssm_extra_bytes_for_spec(
+                vllm_config, group_spec
+            )
+        elif isinstance(group_spec, UniformTypeKVCacheSpecs):
+            for layer_name in group.layer_names:
+                layer_spec = group_spec.kv_cache_specs.get(layer_name)
+                if isinstance(layer_spec, MambaSpec):
+                    total += _gdn_replayssm_extra_bytes_for_spec(
+                        vllm_config, layer_spec
+                    )
+    return total
+
+
+def _get_num_blocks_with_external_bytes(
+    vllm_config: VllmConfig,
+    available_memory: int,
+    pool_bytes_per_block: int,
+    external_bytes_per_block: int,
+) -> int:
+    bytes_per_block = pool_bytes_per_block + external_bytes_per_block
+    num_blocks_without_external = max(int(available_memory // pool_bytes_per_block), 0)
+    num_blocks = max(int(available_memory // bytes_per_block), 0)
+    num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    if external_bytes_per_block > 0:
+        logger.info_once(
+            "Accounting for XPU ReplaySSM spec scratch: %s MiB per KV block; "
+            "planned KV blocks %d -> %d",
+            f"{external_bytes_per_block / (1 << 20):.2f}",
+            may_override_num_blocks(vllm_config, num_blocks_without_external),
+            num_blocks,
+        )
+    return num_blocks
+
+
 def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -1258,6 +1370,10 @@ def get_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
         )
 
+    replay_extra_bytes_per_block = _xpu_gdn_replayssm_extra_bytes_per_block(
+        vllm_config, kv_cache_groups
+    )
+
     # Determine how model runners should initialize the KV cache tensors.
     if len(kv_cache_groups) == 1 and isinstance(
         kv_cache_groups[0].kv_cache_spec, UniformTypeKVCacheSpecs
@@ -1265,10 +1381,13 @@ def get_kv_cache_config_from_groups(
         # Special case: all layers have the same type of KV cache but with
         # different hidden sizes. Allocate different amount of memory for each
         # layer based on its hidden size.
-        num_blocks = (
-            available_memory // kv_cache_groups[0].kv_cache_spec.page_size_bytes
+        pool_bytes_per_block = kv_cache_groups[0].kv_cache_spec.page_size_bytes
+        num_blocks = _get_num_blocks_with_external_bytes(
+            vllm_config,
+            available_memory,
+            pool_bytes_per_block,
+            replay_extra_bytes_per_block,
         )
-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
         per_layer_specs = kv_cache_groups[0].kv_cache_spec.kv_cache_specs
         kv_cache_tensors = [
             KVCacheTensor(
@@ -1286,6 +1405,28 @@ def get_kv_cache_config_from_groups(
         num_blocks, kv_cache_tensors = _get_kv_cache_config_deepseek_v4(
             vllm_config, kv_cache_groups, available_memory
         )
+        if replay_extra_bytes_per_block > 0:
+            full_mla_spec = cast(UniformTypeKVCacheSpecs,
+                                 kv_cache_groups[0].kv_cache_spec)
+            pool_bytes_per_block = (
+                sum(full_mla_spec.get_page_sizes())
+                * max(
+                    cast(UniformTypeKVCacheSpecs,
+                         g.kv_cache_spec).get_num_layer_tuples()
+                    for g in kv_cache_groups
+                )
+            )
+            adjusted_num_blocks = _get_num_blocks_with_external_bytes(
+                vllm_config,
+                available_memory,
+                pool_bytes_per_block,
+                replay_extra_bytes_per_block,
+            )
+            if adjusted_num_blocks < num_blocks:
+                for tensor in kv_cache_tensors:
+                    assert tensor.size % num_blocks == 0
+                    tensor.size = tensor.size // num_blocks * adjusted_num_blocks
+                num_blocks = adjusted_num_blocks
     else:
         # General case:
         # We will have group_size memory pools, each is shared by one layer from
@@ -1301,8 +1442,11 @@ def get_kv_cache_config_from_groups(
             [group.kv_cache_spec for group in kv_cache_groups]
         )
         assert group_size > 0, "group_size must be greater than 0"
-        num_blocks = get_num_blocks(
-            vllm_config, group_size, available_memory, page_size
+        num_blocks = _get_num_blocks_with_external_bytes(
+            vllm_config,
+            available_memory,
+            page_size * group_size,
+            replay_extra_bytes_per_block,
         )
         kv_cache_tensors = []
         for i in range(group_size):
@@ -2031,8 +2175,30 @@ def get_kv_cache_configs(
             vllm_config, projected_groups_per_worker, available_memory
         )
 
+    admission_memory = available_memory
+
+    # Experimental XPU CPU-KV-offload admission path: kv_offloading_size is
+    # configured as a total host-side KV budget across KV ranks. Include it only
+    # in the max-model-len preflight, not in available_memory itself, because
+    # available_memory is also used to size the on-device KV tensors.
+    if vllm_config.cache_config.kv_offloading_size is not None:
+        num_kv_workers = max(1, len(available_memory))
+        cpu_kv_bytes_per_worker = int(
+            vllm_config.cache_config.kv_offloading_size
+            * (1 << 30)
+            / num_kv_workers
+        )
+        logger.warning(
+            "Experimental KV-offload admission: adding %s GiB CPU KV budget "
+            "per worker to max-context preflight only.",
+            format_gib(cpu_kv_bytes_per_worker),
+        )
+        admission_memory = [
+            avail_mem + cpu_kv_bytes_per_worker for avail_mem in available_memory
+        ]
+
     # Check if the available memory is enough per worker.
-    for groups, avail_mem in zip(projected_groups_per_worker, available_memory):
+    for groups, avail_mem in zip(projected_groups_per_worker, admission_memory):
         if not groups:
             continue
         _check_enough_kv_cache_memory(

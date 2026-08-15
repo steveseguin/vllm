@@ -99,7 +99,6 @@ class TorchCompileWithNoGuardsWrapper:
         self.evaluate_guards = (
             vllm_config.compilation_config.dynamic_shapes_config.evaluate_guards
         )
-
         ds_type = vllm_config.compilation_config.dynamic_shapes_config.type
 
         if mode != CompilationMode.STOCK_TORCH_COMPILE:

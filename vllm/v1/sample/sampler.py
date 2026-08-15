@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A layer that samples the next tokens from the model's outputs."""
 
+import json
+import os
+import time
+
 import torch
 import torch.nn as nn
 
@@ -15,6 +19,207 @@ from vllm.v1.sample.ops.penalties import apply_all_penalties
 from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
 
 _SAMPLING_EPS = 1e-5
+_XPU_SAMPLER_DEVICE_TIMING = (
+    os.environ.get("VLLM_XPU_SAMPLER_DEVICE_TIMING", "0") == "1"
+)
+_XPU_GREEDY_BF16_TOPK_FASTPATH = (
+    os.environ.get("VLLM_XPU_GREEDY_SAMPLE_BF16_TOPK_FASTPATH", "0") == "1"
+)
+_XPU_GREEDY_TOPK_PER_ROW_CACHE: dict[tuple[str, int, int], tuple[
+    torch.Tensor, torch.Tensor
+]] = {}
+_XPU_LOGIT_MARGIN_TRACE_LINES = 0
+
+
+def _xpu_logit_margin_trace_int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)) or str(default))
+    except ValueError:
+        return default
+
+
+def _xpu_logit_margin_trace_write(
+    *,
+    logits: torch.Tensor,
+    sampled: torch.Tensor,
+    sampling_metadata: SamplingMetadata,
+) -> None:
+    trace_file = os.environ.get("VLLM_XPU_LOGIT_MARGIN_TRACE_FILE")
+    if not trace_file:
+        return
+
+    global _XPU_LOGIT_MARGIN_TRACE_LINES
+    max_lines = _xpu_logit_margin_trace_int_env(
+        "VLLM_XPU_LOGIT_MARGIN_TRACE_MAX_LINES", 0)
+    if max_lines > 0 and _XPU_LOGIT_MARGIN_TRACE_LINES >= max_lines:
+        return
+
+    try:
+        top_k = max(2, _xpu_logit_margin_trace_int_env(
+            "VLLM_XPU_LOGIT_MARGIN_TRACE_TOPK", 5))
+        top_k = min(top_k, int(logits.shape[-1]))
+        top_values, top_indices = torch.topk(logits, k=top_k, dim=-1)
+        sampled_cpu = sampled.detach().to(torch.int64).cpu().reshape(-1)
+        top_values_cpu = top_values.detach().to(torch.float32).cpu()
+        top_indices_cpu = top_indices.detach().to(torch.int64).cpu()
+        rows = []
+        for row in range(top_values_cpu.shape[0]):
+            vals = [float(x) for x in top_values_cpu[row].tolist()]
+            ids = [int(x) for x in top_indices_cpu[row].tolist()]
+            margin = vals[0] - vals[1] if len(vals) > 1 else None
+            rows.append({
+                "row": row,
+                "sampled": int(sampled_cpu[row])
+                if row < sampled_cpu.numel() else None,
+                "top_ids": ids,
+                "top_values": vals,
+                "top1_top2_margin": margin,
+            })
+        record = {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "shape": list(logits.shape),
+            "all_greedy": bool(sampling_metadata.all_greedy),
+            "all_random": bool(sampling_metadata.all_random),
+            "max_num_logprobs": sampling_metadata.max_num_logprobs,
+            "spec_token_ids": sampling_metadata.spec_token_ids,
+            "rows": rows,
+        }
+        trace_dir = os.path.dirname(trace_file)
+        if trace_dir:
+            os.makedirs(trace_dir, exist_ok=True)
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        _XPU_LOGIT_MARGIN_TRACE_LINES += 1
+    except Exception:
+        # Sampler tracing must never affect generation.
+        return
+
+
+def _xpu_sampler_record_event(device_type: str):
+    if not _XPU_SAMPLER_DEVICE_TIMING:
+        return None
+    try:
+        if device_type == "xpu" and hasattr(torch, "xpu"):
+            event = torch.xpu.Event(enable_timing=True)
+        elif device_type == "cuda" and torch.cuda.is_available():
+            event = torch.cuda.Event(enable_timing=True)
+        else:
+            return None
+        event.record()
+        return event
+    except Exception:
+        return None
+
+
+def _xpu_sampler_mark(timeline: dict[str, object] | None, key: str) -> None:
+    if timeline is None:
+        return
+    device_type = timeline.get("device_type")
+    if not isinstance(device_type, str):
+        return
+    event = _xpu_sampler_record_event(device_type)
+    if event is not None:
+        timeline[key] = event
+
+
+def _xpu_topk_per_row_greedy_sample(
+    logits: torch.Tensor,
+    *,
+    use_cache: bool = True,
+    synchronize: bool = False,
+) -> torch.Tensor:
+    if logits.dim() != 2 or logits.dtype != torch.float32:
+        return torch.topk(logits, k=1, dim=-1).indices.view(-1)
+
+    num_rows = int(logits.shape[0])
+    vocab_size = int(logits.shape[1])
+    if num_rows <= 0 or vocab_size <= 0:
+        return torch.topk(logits, k=1, dim=-1).indices.view(-1)
+
+    cached = None
+    if use_cache:
+        cache_key = (str(logits.device), num_rows, vocab_size)
+        cached = _XPU_GREEDY_TOPK_PER_ROW_CACHE.get(cache_key)
+    if cached is None:
+        indices = torch.empty((num_rows, 1),
+                              dtype=torch.int32,
+                              device=logits.device)
+        seq_lens = torch.full((num_rows, ),
+                              vocab_size,
+                              dtype=torch.int32,
+                              device=logits.device)
+        if use_cache:
+            cached = (indices, seq_lens)
+            _XPU_GREEDY_TOPK_PER_ROW_CACHE[cache_key] = cached
+    else:
+        indices, seq_lens = cached
+
+    try:
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,  # next_n
+            seq_lens,
+            indices,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            1,  # topK
+        )
+        sampled = indices.view(-1).long()
+        if synchronize:
+            torch.xpu.synchronize()
+        return sampled
+    except Exception:
+        return torch.topk(logits, k=1, dim=-1).indices.view(-1)
+
+
+def _xpu_non_argmax_processors_are_inactive(
+    sampling_metadata: SamplingMetadata,
+) -> bool:
+    for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
+        if hasattr(processor, "min_toks"):
+            if getattr(processor, "min_toks"):
+                return False
+            continue
+        if hasattr(processor, "biases"):
+            if getattr(processor, "biases"):
+                return False
+            continue
+        # Unknown non-argmax-invariant processors can change greedy output.
+        return False
+    return True
+
+
+def _xpu_can_use_bf16_greedy_topk_fastpath(
+    logits: torch.Tensor,
+    sampling_metadata: SamplingMetadata,
+    predict_bonus_token: bool,
+) -> bool:
+    if not _XPU_GREEDY_BF16_TOPK_FASTPATH:
+        return False
+    if logits.device.type != "xpu" or logits.dtype != torch.bfloat16:
+        return False
+    if logits.dim() != 2:
+        return False
+    if predict_bonus_token or sampling_metadata.spec_token_ids is not None:
+        return False
+    if not sampling_metadata.all_greedy or sampling_metadata.all_random:
+        return False
+    if sampling_metadata.max_num_logprobs is not None:
+        return False
+    if sampling_metadata.logprob_token_ids:
+        return False
+    if not sampling_metadata.no_penalties:
+        return False
+    if sampling_metadata.allowed_token_ids_mask is not None:
+        return False
+    if sampling_metadata.bad_words_token_ids:
+        return False
+    holder = sampling_metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
+        return False
+    return _xpu_non_argmax_processors_are_inactive(sampling_metadata)
 
 
 class Sampler(nn.Module):
@@ -72,6 +277,53 @@ class Sampler(nn.Module):
         logprobs_mode_override: LogprobsMode | None = None,
     ) -> SamplerOutput:
         logprobs_mode = logprobs_mode_override or self.logprobs_mode
+        sampler_timeline: dict[str, object] | None = None
+        if _XPU_SAMPLER_DEVICE_TIMING:
+            device_type = getattr(logits.device, "type", "")
+            if device_type in ("xpu", "cuda"):
+                sampler_timeline = {
+                    "device_type": device_type,
+                    "sampler_logprobs_mode": str(logprobs_mode),
+                    "sampler_num_logprobs": sampling_metadata.max_num_logprobs,
+                    "sampler_all_greedy": bool(sampling_metadata.all_greedy),
+                    "sampler_all_random": bool(sampling_metadata.all_random),
+                    "sampler_no_penalties": bool(sampling_metadata.no_penalties),
+                    "sampler_has_allowed_token_mask": (
+                        sampling_metadata.allowed_token_ids_mask is not None
+                    ),
+                    "sampler_bad_words_count": len(
+                        sampling_metadata.bad_words_token_ids or ()
+                    ),
+                    "sampler_logprob_token_ids_count": len(
+                        sampling_metadata.logprob_token_ids or {}
+                    ),
+                }
+                _xpu_sampler_mark(sampler_timeline, "sampler_entry_event")
+        if _xpu_can_use_bf16_greedy_topk_fastpath(
+            logits, sampling_metadata, predict_bonus_token
+        ):
+            if sampler_timeline is not None:
+                sampler_timeline["sampler_topk_fastpath"] = str(logits.dtype)
+            _xpu_sampler_mark(sampler_timeline, "sampler_greedy_start_event")
+            sampled = torch.topk(logits, k=1, dim=-1).indices.view(-1)
+            _xpu_sampler_mark(sampler_timeline, "sampler_greedy_end_event")
+            sampled = sampled.long()
+            _xpu_sampler_mark(sampler_timeline, "sampler_long_end_event")
+            _xpu_logit_margin_trace_write(
+                logits=logits,
+                sampled=sampled,
+                sampling_metadata=sampling_metadata,
+            )
+            sampled = sampled.to(torch.int32)
+            _xpu_sampler_mark(sampler_timeline, "sampler_int32_end_event")
+            sampler_output = SamplerOutput(
+                sampled_token_ids=sampled.unsqueeze(-1),
+                logprobs_tensors=None,
+            )
+            _xpu_sampler_mark(sampler_timeline, "sampler_output_ready_event")
+            if sampler_timeline is not None:
+                sampler_output._xpu_sampler_timeline = sampler_timeline
+            return sampler_output
         # NOTE(woosuk): Use the original logits (before any penalties or
         # temperature scaling) for the top-k logprobs.
         # This is different from the V0 sampler, which uses the logits that
@@ -86,15 +338,23 @@ class Sampler(nn.Module):
                     raw_logprobs = logits.clone()
                 else:
                     raw_logprobs = logits.to(torch.float32)
+        _xpu_sampler_mark(sampler_timeline, "sampler_raw_logprobs_end_event")
 
         # Use float32 for the logits.
         logits = logits.to(torch.float32)
+        _xpu_sampler_mark(sampler_timeline, "sampler_fp32_cast_end_event")
 
         logits = self.apply_logits_processors(
             logits, sampling_metadata, predict_bonus_token
         )
+        _xpu_sampler_mark(sampler_timeline, "sampler_processors_end_event")
         # Sample the next token.
-        sampled, processed_logprobs = self.sample(logits, sampling_metadata)
+        self._xpu_sampler_timeline = sampler_timeline
+        try:
+            sampled, processed_logprobs = self.sample(logits, sampling_metadata)
+        finally:
+            self._xpu_sampler_timeline = None
+        _xpu_sampler_mark(sampler_timeline, "sampler_sample_call_end_event")
         if processed_logprobs is not None:
             raw_logprobs = processed_logprobs
         # Convert sampled token ids to int64 (long) type to ensure compatibility
@@ -102,6 +362,12 @@ class Sampler(nn.Module):
         # This conversion is necessary because FlashInfer sampling operations
         # return int32 (while PyTorch argmax and topk return int64).
         sampled = sampled.long()
+        _xpu_sampler_mark(sampler_timeline, "sampler_long_end_event")
+        _xpu_logit_margin_trace_write(
+            logits=logits,
+            sampled=sampled,
+            sampling_metadata=sampling_metadata,
+        )
 
         # Handle logprob_token_ids if specified (more efficient than full vocab)
         # This is used by generative_scoring API to get logprobs for specific tokens
@@ -111,6 +377,7 @@ class Sampler(nn.Module):
             logprob_token_ids_tensors = self.gather_specific_token_logprobs(
                 raw_logprobs, sampling_metadata.logprob_token_ids, sampled
             )
+        _xpu_sampler_mark(sampler_timeline, "sampler_specific_logprobs_end_event")
 
         if num_logprobs is None:
             logprobs_tensors = logprob_token_ids_tensors
@@ -132,6 +399,7 @@ class Sampler(nn.Module):
 
         # Use int32 to reduce the tensor size.
         sampled = sampled.to(torch.int32)
+        _xpu_sampler_mark(sampler_timeline, "sampler_int32_end_event")
 
         # These are GPU tensors.
         sampler_output = SamplerOutput(
@@ -141,6 +409,9 @@ class Sampler(nn.Module):
             sampled_token_ids=sampled.unsqueeze(-1),
             logprobs_tensors=logprobs_tensors,
         )
+        _xpu_sampler_mark(sampler_timeline, "sampler_output_ready_event")
+        if sampler_timeline is not None:
+            sampler_output._xpu_sampler_timeline = sampler_timeline
         return sampler_output
 
     def gather_specific_token_logprobs(
@@ -233,6 +504,48 @@ class Sampler(nn.Module):
 
     @staticmethod
     def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
+        if logits.device.type == "xpu":
+            fallback = os.environ.get(
+                "VLLM_XPU_GREEDY_SAMPLE_XPU_FALLBACK", ""
+            ).strip().lower()
+            if (
+                not fallback
+                and os.environ.get("VLLM_XPU_GREEDY_SAMPLE_TOPK_FALLBACK", "0")
+                == "1"
+            ):
+                fallback = "topk"
+            if fallback == "topk":
+                return torch.topk(logits, k=1, dim=-1).indices.view(-1)
+            if fallback in ("xpu_topk", "topk_per_row", "topk_per_row_decode"):
+                return _xpu_topk_per_row_greedy_sample(logits)
+            if fallback in (
+                "xpu_topk_nocache",
+                "topk_per_row_nocache",
+                "topk_per_row_decode_nocache",
+            ):
+                return _xpu_topk_per_row_greedy_sample(logits, use_cache=False)
+            if fallback in (
+                "xpu_topk_sync",
+                "topk_per_row_sync",
+                "topk_per_row_decode_sync",
+            ):
+                return _xpu_topk_per_row_greedy_sample(logits, synchronize=True)
+            if fallback in (
+                "xpu_topk_nocache_sync",
+                "topk_per_row_nocache_sync",
+                "topk_per_row_decode_nocache_sync",
+            ):
+                return _xpu_topk_per_row_greedy_sample(
+                    logits, use_cache=False, synchronize=True
+                )
+            if fallback == "max":
+                return torch.max(logits, dim=-1).indices.view(-1)
+            if fallback == "clone_argmax":
+                return logits.clone().argmax(dim=-1).view(-1)
+            if fallback == "contiguous_argmax":
+                return logits.contiguous().argmax(dim=-1).view(-1)
+            if fallback == "float_argmax":
+                return logits.float().argmax(dim=-1).view(-1)
         return logits.argmax(dim=-1).view(-1)
 
     def sample(
@@ -252,7 +565,15 @@ class Sampler(nn.Module):
         if sampling_metadata.all_random:
             greedy_sampled = None
         else:
+            _xpu_sampler_mark(
+                getattr(self, "_xpu_sampler_timeline", None),
+                "sampler_greedy_start_event",
+            )
             greedy_sampled = self.greedy_sample(logits)
+            _xpu_sampler_mark(
+                getattr(self, "_xpu_sampler_timeline", None),
+                "sampler_greedy_end_event",
+            )
             if sampling_metadata.all_greedy:
                 processed_logprobs = None
                 if (

@@ -39,8 +39,13 @@ def get_eagle3_aux_layers_from_config(
         return None
     hf_config = spec_config.draft_model_config.hf_config
     if not hasattr(hf_config, "eagle_aux_hidden_state_layer_ids"):
-        return None
-    layer_ids = hf_config.eagle_aux_hidden_state_layer_ids
+        eagle_config = getattr(hf_config, "eagle_config", None)
+        if isinstance(eagle_config, dict):
+            layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+        else:
+            return None
+    else:
+        layer_ids = hf_config.eagle_aux_hidden_state_layer_ids
     if layer_ids and isinstance(layer_ids, (list, tuple)):
         return tuple(layer_ids)
     return None

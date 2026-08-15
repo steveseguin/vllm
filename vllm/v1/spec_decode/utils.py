@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import (
     CommonAttentionMetadata,
@@ -141,6 +140,7 @@ def eagle_prepare_inputs_padded_kernel(
     token_indices_to_sample_ptr,  # [num_reqs] (output)
     num_rejected_tokens_gpu_ptr,  # [num_reqs] (output)
     num_reqs,  # tl.int32
+    DRAFT_ONLY: tl.constexpr,
 ):
     """
     Fused kernel for Eagle prepare_input_padded. This kernel computes the
@@ -164,7 +164,12 @@ def eagle_prepare_inputs_padded_kernel(
         num_draft_tokens = cu_draft_curr - cu_draft_prev
 
     valid_count = tl.load(valid_sampled_tokens_count_ptr + req_idx)
-    num_rejected_tokens = num_draft_tokens + 1 - valid_count
+    if DRAFT_ONLY:
+        # The sampled row contains only accepted draft tokens.  There is no
+        # verifier bonus/replacement token in valid_count.
+        num_rejected_tokens = num_draft_tokens - valid_count
+    else:
+        num_rejected_tokens = num_draft_tokens + 1 - valid_count
     num_rejected_tokens = tl.where(num_draft_tokens > 0, num_rejected_tokens, 0)
 
     # query_start_loc[req_idx + 1] is the start position of the next request,
@@ -563,7 +568,50 @@ def copy_and_expand_dflash_inputs_kernel(
     )
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
+@triton.jit
+def update_num_computed_tokens_for_batch_change_kernel(
+    num_computed_tokens_ptr,
+    num_accepted_tokens_ptr,
+    prev_positions_ptr,
+    valid_sampled_token_count_ptr,
+    prev_num_draft_tokens_ptr,
+    cpu_num_computed_tokens_ptr,
+    n: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK_SIZE)
+    mask = offs < n
+
+    prev_positions = tl.load(prev_positions_ptr + offs, mask=mask, other=-1)
+    gather_indices = tl.maximum(prev_positions, 0)
+
+    valid_counts = tl.load(
+        valid_sampled_token_count_ptr + gather_indices,
+        mask=mask,
+        other=0,
+    )
+    prev_computed = tl.load(
+        num_computed_tokens_ptr + gather_indices,
+        mask=mask,
+        other=0,
+    )
+    prev_drafts = tl.load(
+        prev_num_draft_tokens_ptr + gather_indices,
+        mask=mask,
+        other=0,
+    )
+    cpu_values = tl.load(cpu_num_computed_tokens_ptr + offs, mask=mask, other=0)
+
+    participating = (prev_positions >= 0) & (prev_drafts > 0)
+    corrected = prev_computed + valid_counts
+    next_computed = tl.where(participating, corrected, cpu_values)
+    tl.store(num_computed_tokens_ptr + offs, next_computed, mask=mask)
+
+    prev_accepted = tl.load(num_accepted_tokens_ptr + offs, mask=mask, other=1)
+    next_accepted = tl.where(participating, valid_counts, prev_accepted)
+    tl.store(num_accepted_tokens_ptr + offs, next_accepted, mask=mask)
+
+
 def update_num_computed_tokens_for_batch_change(
     num_computed_tokens: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
@@ -577,6 +625,24 @@ def update_num_computed_tokens_for_batch_change(
     Requests that had drafts: corrected = prev_gpu + valid_count.
     New requests or non-draft (e.g. prefills): use CPU value directly.
     """
+    n = prev_positions.shape[0]
+    if n == 0:
+        return
+
+    if num_computed_tokens.device.type == "xpu":
+        block_size = min(next_power_of_2(n), 1024)
+        update_num_computed_tokens_for_batch_change_kernel[(1,)](
+            num_computed_tokens,
+            num_accepted_tokens,
+            prev_positions,
+            valid_sampled_token_count,
+            prev_num_draft_tokens,
+            cpu_num_computed_tokens,
+            n,
+            BLOCK_SIZE=block_size,
+        )
+        return
+
     # Clamp because prev_positions can be -1 for new requests
     gather_indices = prev_positions.clamp(min=0)
 

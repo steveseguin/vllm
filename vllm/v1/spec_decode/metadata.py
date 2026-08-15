@@ -22,6 +22,11 @@ class SpecDecodeMetadata:
     bonus_logits_indices: torch.Tensor
     # [num_tokens + batch_size]
     logits_indices: torch.Tensor
+    # Optional root-plus-node DDTree topology flattened by request. The row
+    # offsets are ``cu_num_sampled_tokens``; draft offsets use
+    # ``cu_num_draft_tokens``.
+    tree_parent_indices: torch.Tensor | None = None
+    tree_depths: torch.Tensor | None = None
 
     def __post_init__(self):
         self.max_spec_len = max(self.num_draft_tokens)

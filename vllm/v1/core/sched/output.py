@@ -240,6 +240,11 @@ class SchedulerOutput:
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
 
+    # Dynamic speculative tree topology. Each row includes the target-owned
+    # root plus one entry per scheduled draft node.
+    scheduled_spec_decode_parents: dict[str, list[int]] | None = None
+    scheduled_spec_decode_depths: dict[str, list[int]] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

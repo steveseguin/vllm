@@ -96,6 +96,9 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         assert self.moe_kernel is not None
+        route_capture = getattr(layer, "route_capture", None)
+        if route_capture is not None:
+            route_capture.capture(topk_ids, stage="modular_apply")
         return self.moe_kernel.apply(
             hidden_states=x,
             w1=layer.w13_weight,

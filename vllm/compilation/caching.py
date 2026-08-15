@@ -506,6 +506,7 @@ def reconstruct_serializable_fn_from_mega_artifact(
             vllm_backend=vllm_backend,
             returns_tuple=returns_tuple,
             compiled_runnables=runnables,
+            submod_name=submod_name,
         )
 
         is_first = i == 0

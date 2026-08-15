@@ -7,6 +7,8 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -57,6 +59,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_VARLEN: tl.constexpr,
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
+    SPEC_INIT_FROM_FIRST_STATE: tl.constexpr,
+    SPEC_STATE_OFFSET_PLUS_ONE: tl.constexpr,
+    STORE_ACCEPTED_ONLY: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -103,7 +108,12 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     if USE_INITIAL_STATE:
         if IS_CONTINUOUS_BATCHING:
             if IS_SPEC_DECODING:
-                i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
+                if SPEC_INIT_FROM_FIRST_STATE:
+                    i_t = 0
+                elif SPEC_STATE_OFFSET_PLUS_ONE:
+                    i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64)
+                else:
+                    i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
             else:
                 i_t = 0
             # Load state index and check for invalid entries
@@ -155,15 +165,23 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
         # keep the states for multi-query tokens
         if INPLACE_FINAL_STATE:
-            # Load state index and check for invalid entries
-            final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
-            ).to(tl.int64)
-            # Only store if state index is valid (not NULL_BLOCK_ID=0)
-            if final_state_idx > 0:
-                p_ht = ht + final_state_idx * stride_final_state_token
-                p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-                tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            store_final_state = True
+            if IS_SPEC_DECODING and STORE_ACCEPTED_ONLY:
+                accepted_state_limit = tl.load(num_accepted_tokens + i_n).to(
+                    tl.int64)
+                if SPEC_STATE_OFFSET_PLUS_ONE:
+                    accepted_state_limit += 1
+                store_final_state = i_t < accepted_state_limit
+            if store_final_state:
+                # Load state index and check for invalid entries
+                final_state_idx = tl.load(
+                    ssm_state_indices + i_n * stride_indices_seq + i_t
+                ).to(tl.int64)
+                # Only store if state index is valid (not NULL_BLOCK_ID=0)
+                if final_state_idx > 0:
+                    p_ht = ht + final_state_idx * stride_final_state_token
+                    p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
         else:
             p_ht = ht + (bos + i_t) * stride_final_state_token
             p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
@@ -239,6 +257,24 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
     grid = (NK, NV, N * HV)
+    store_accepted_only = (
+        os.environ.get("VLLM_XPU_GDN_SPEC_STORE_ACCEPTED_ONLY", "1")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    spec_init_from_first_state = (
+        os.environ.get("VLLM_XPU_GDN_SPEC_INIT_FROM_FIRST_STATE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    spec_state_offset_plus_one = (
+        os.environ.get("VLLM_XPU_GDN_SPEC_STATE_OFFSET_PLUS_ONE", "0")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
         a=a.contiguous(),
@@ -271,6 +307,9 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_indices_tok=stride_indices_tok,
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        SPEC_INIT_FROM_FIRST_STATE=spec_init_from_first_state,
+        SPEC_STATE_OFFSET_PLUS_ONE=spec_state_offset_plus_one,
+        STORE_ACCEPTED_ONLY=store_accepted_only,
         IS_KDA=is_kda,
         num_warps=num_warps,
         num_stages=num_stages,

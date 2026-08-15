@@ -3,6 +3,9 @@
 """Attention layer with FlashAttention."""
 
 import copy
+import json
+import os
+import time
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -773,6 +776,47 @@ class FlashAttentionImpl(AttentionImpl):
             k_descale = layer._k_scale.expand(descale_shape)
             v_descale = layer._v_scale.expand(descale_shape)
 
+            trace_file = os.environ.get("VLLM_XPU_FA_TRACE_FILE")
+            if trace_file and current_platform.is_xpu():
+                try:
+                    max_lines = int(os.environ.get("VLLM_XPU_FA_TRACE_MAX_LINES",
+                                                   "200"))
+                    layer_filter = os.environ.get("VLLM_XPU_FA_TRACE_LAYER", "")
+                    layer_name = getattr(layer, "layer_name", "")
+                    if (not layer_filter or layer_filter in layer_name):
+                        trace_dir = os.path.dirname(trace_file)
+                        if trace_dir:
+                            os.makedirs(trace_dir, exist_ok=True)
+                        query_lens = (
+                            cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+                        ).detach().to("cpu").tolist()
+                        record = {
+                            "ts": time.time(),
+                            "pid": os.getpid(),
+                            "layer": layer_name,
+                            "num_actual_tokens": int(num_actual_tokens),
+                            "max_seqlen_q": int(max_seqlen_q),
+                            "max_seqlen_k": int(max_seqlen_k),
+                            "causal": bool(attn_metadata.causal),
+                            "query_start_loc": cu_seqlens_q.detach()
+                            .to("cpu")
+                            .tolist(),
+                            "query_lens": query_lens,
+                            "seq_lens": seqused_k.detach().to("cpu").tolist(),
+                            "block_table_head": block_table[:2, :8].detach()
+                            .to("cpu")
+                            .tolist(),
+                        }
+                        should_write = True
+                        if max_lines >= 0 and os.path.exists(trace_file):
+                            with open(trace_file, "r", encoding="utf-8") as f:
+                                should_write = sum(1 for _ in f) < max_lines
+                        if should_write:
+                            with open(trace_file, "a", encoding="utf-8") as f:
+                                f.write(json.dumps(record) + "\n")
+                except Exception:
+                    logger.exception("Failed to write XPU FlashAttention trace")
+
             if self.dcp_world_size > 1:
                 self._forward_with_dcp(
                     query[:num_actual_tokens],
@@ -793,6 +837,80 @@ class FlashAttentionImpl(AttentionImpl):
                     if self.sliding_window is not None
                     else None
                 )
+                serial_spec_mode = os.environ.get(
+                    "VLLM_XPU_FA_SERIAL_SPEC_MODE", "").strip().lower()
+                if not serial_spec_mode and os.environ.get(
+                        "VLLM_XPU_FA_SERIAL_SPEC_DECODE",
+                        "0").strip().lower() in ("1", "true", "yes", "on"):
+                    serial_spec_mode = "progressive"
+                if serial_spec_mode in ("1", "true", "yes", "on"):
+                    serial_spec_mode = "progressive"
+                if (
+                    current_platform.is_xpu()
+                    and serial_spec_mode
+                    and serial_spec_mode not in ("0", "false", "no", "off")
+                    and max_seqlen_q > 1
+                    and num_actual_tokens <= cu_seqlens_q[-1].item()
+                ):
+                    progressive_seq_len = serial_spec_mode in (
+                        "progressive", "progressive_causal",
+                        "progressive_nocausal")
+                    serial_causal = serial_spec_mode not in (
+                        "same_nocausal", "progressive_nocausal")
+                    single_cu_seqlens_q = torch.tensor(
+                        [0, 1], dtype=torch.int32, device=query.device)
+                    for req_idx in range(cu_seqlens_q.shape[0] - 1):
+                        q_start = int(cu_seqlens_q[req_idx].item())
+                        q_end = int(cu_seqlens_q[req_idx + 1].item())
+                        q_len = q_end - q_start
+                        if q_len <= 0:
+                            continue
+                        seq_len = int(seqused_k[req_idx].item())
+                        req_block_table = block_table[req_idx:req_idx + 1]
+                        req_q_descale = (
+                            q_descale[req_idx:req_idx + 1]
+                            if q_descale is not None else None
+                        )
+                        req_k_descale = k_descale[req_idx:req_idx + 1]
+                        req_v_descale = v_descale[req_idx:req_idx + 1]
+                        for rel_pos in range(q_len):
+                            token_idx = q_start + rel_pos
+                            if progressive_seq_len:
+                                token_seq_len = seq_len - (
+                                    q_len - 1 - rel_pos)
+                            else:
+                                token_seq_len = seq_len
+                            if token_seq_len <= 0:
+                                continue
+                            token_seqused_k = torch.tensor(
+                                [token_seq_len],
+                                dtype=seqused_k.dtype,
+                                device=seqused_k.device,
+                            )
+                            flash_attn_varlen_func(
+                                q=query[token_idx:token_idx + 1],
+                                k=key_cache,
+                                v=value_cache,
+                                out=output[token_idx:token_idx + 1],
+                                cu_seqlens_q=single_cu_seqlens_q,
+                                max_seqlen_q=1,
+                                seqused_k=token_seqused_k,
+                                max_seqlen_k=token_seq_len,
+                                softmax_scale=self.scale,
+                                causal=attn_metadata.causal and serial_causal,
+                                alibi_slopes=self.alibi_slopes,
+                                window_size=sliding_window_size,
+                                block_table=req_block_table,
+                                softcap=self.logits_soft_cap,
+                                scheduler_metadata=None,
+                                fa_version=self.vllm_flash_attn_version,
+                                q_descale=req_q_descale,
+                                k_descale=req_k_descale,
+                                v_descale=req_v_descale,
+                                num_splits=0,
+                                s_aux=self.sinks,
+                            )
+                    return output
                 flash_attn_varlen_func(
                     q=query[:num_actual_tokens],
                     k=key_cache,

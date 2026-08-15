@@ -3916,3 +3916,32 @@ if hasattr(torch.ops._C, "minimax_allreduce_rms_qk"):
             torch.empty([token_num, q_size], dtype=qkv.dtype, device=qkv.device),
             torch.empty([token_num, kv_size], dtype=qkv.dtype, device=qkv.device),
         )
+
+
+if hasattr(torch.ops._C, "minimax_qk_rms_var"):
+
+    @register_fake("_C::minimax_qk_rms_var")
+    def _minimax_qk_rms_var_fake(
+        qkv: torch.Tensor,
+        qk_var: torch.Tensor,
+        q_size: int,
+        kv_size: int,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "minimax_qk_rms_apply"):
+
+    @register_fake("_C::minimax_qk_rms_apply")
+    def _minimax_qk_rms_apply_fake(
+        qkv: torch.Tensor,
+        qk_var: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        q_size: int,
+        kv_size: int,
+        eps: float,
+    ) -> None:
+        return None

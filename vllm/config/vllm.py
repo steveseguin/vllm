@@ -1236,7 +1236,7 @@ class VllmConfig:
                 # override related settings when enforce eager
                 self.compilation_config.max_cudagraph_capture_size = 0
                 self.compilation_config.cudagraph_capture_sizes = []
-            else:
+            elif os.environ.get("VLLM_XPU_PRESERVE_CUDAGRAPH_WARMUPS", "0") != "1":
                 self.compilation_config.cudagraph_num_of_warmups = 1
 
             self._set_cudagraph_sizes()
@@ -1775,7 +1775,10 @@ class VllmConfig:
 
         # The upper bound of the compile ranges is the max_num_batched_tokens.
         compile_range_end = self.scheduler_config.max_num_batched_tokens
-        if compile_range_end is not None:
+        if (
+            compile_range_end is not None
+            and os.environ.get("VLLM_XPU_DISABLE_AUTO_COMPILE_RANGES", "0") != "1"
+        ):
             computed_compile_ranges_endpoints.append(compile_range_end)
 
         # Add the compile ranges for flashinfer/aiter.

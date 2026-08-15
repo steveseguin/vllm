@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
+import json
 import os
 import pickle
 import queue
@@ -64,6 +65,109 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOu
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 logger = init_logger(__name__)
+
+_XPU_RPC_TIMING = os.environ.get("VLLM_XPU_RPC_TIMING", "0") == "1"
+_XPU_RPC_TIMING_PRINT_EVERY = max(
+    1, int(os.environ.get("VLLM_XPU_RPC_TIMING_PRINT_EVERY", "1") or "1")
+)
+_XPU_RPC_TIMING_SKIP_FIRST = max(
+    0, int(os.environ.get("VLLM_XPU_RPC_TIMING_SKIP_FIRST", "0") or "0")
+)
+_XPU_RPC_TIMING_METHODS = {
+    method.strip()
+    for method in os.environ.get(
+        "VLLM_XPU_RPC_TIMING_METHODS", "execute_model,sample_tokens"
+    ).split(",")
+    if method.strip()
+}
+_XPU_RPC_TIMING_RANK = os.environ.get("VLLM_XPU_RPC_TIMING_RANK")
+_XPU_RPC_CALL_SEQ = 0
+
+
+def _xpu_rpc_method_selected(method_name: str) -> bool:
+    return (
+        not _XPU_RPC_TIMING_METHODS
+        or "all" in _XPU_RPC_TIMING_METHODS
+        or method_name in _XPU_RPC_TIMING_METHODS
+    )
+
+
+def _xpu_rpc_rank_selected(rank: int) -> bool:
+    if _XPU_RPC_TIMING_RANK is None or _XPU_RPC_TIMING_RANK == "":
+        return True
+    try:
+        return int(_XPU_RPC_TIMING_RANK) == int(rank)
+    except ValueError:
+        return str(rank) == _XPU_RPC_TIMING_RANK
+
+
+def _xpu_rpc_histogram(values: list[int]) -> dict[str, int]:
+    histogram: dict[str, int] = {}
+    for value in values:
+        key = str(int(value))
+        histogram[key] = histogram.get(key, 0) + 1
+    return histogram
+
+
+def _xpu_rpc_scheduler_metadata(args: tuple) -> dict[str, object]:
+    if not args or not isinstance(args[0], SchedulerOutput):
+        return {}
+    scheduler_output = args[0]
+    scheduled_counts = [
+        int(value) for value in scheduler_output.num_scheduled_tokens.values()
+    ]
+    num_reqs = len(scheduler_output.num_scheduled_tokens)
+    decode_req_count = sum(1 for value in scheduled_counts if value == 1)
+    prefill_req_count = num_reqs - decode_req_count
+    is_pure_decode = num_reqs > 0 and prefill_req_count == 0
+    return {
+        "num_reqs": num_reqs,
+        "total_num_scheduled_tokens": int(
+            scheduler_output.total_num_scheduled_tokens
+        ),
+        "max_num_scheduled_tokens": max(scheduled_counts)
+        if scheduled_counts
+        else 0,
+        "scheduled_token_histogram": _xpu_rpc_histogram(scheduled_counts),
+        "decode_req_count": decode_req_count,
+        "prefill_req_count": prefill_req_count,
+        "is_pure_decode": is_pure_decode,
+        "scheduled_new_reqs": len(scheduler_output.scheduled_new_reqs),
+        "scheduled_cached_reqs": scheduler_output.scheduled_cached_reqs.num_reqs,
+        "finished_req_count": len(scheduler_output.finished_req_ids),
+    }
+
+
+def _xpu_rpc_make_timing_meta(
+    method_name: str,
+    output_rank: int | None,
+    args: tuple,
+) -> dict[str, object] | None:
+    global _XPU_RPC_CALL_SEQ
+    if not _XPU_RPC_TIMING or not _xpu_rpc_method_selected(method_name):
+        return None
+    _XPU_RPC_CALL_SEQ += 1
+    call_id = _XPU_RPC_CALL_SEQ
+    if (
+        call_id <= _XPU_RPC_TIMING_SKIP_FIRST
+        or (call_id - _XPU_RPC_TIMING_SKIP_FIRST) % _XPU_RPC_TIMING_PRINT_EVERY
+        != 0
+    ):
+        return None
+    return {
+        "call_id": call_id,
+        "method": method_name,
+        "output_rank": output_rank,
+        "driver_enqueue_start_ns": time.perf_counter_ns(),
+        "scheduler": _xpu_rpc_scheduler_metadata(args),
+    }
+
+
+def _xpu_rpc_print(tag: str, payload: dict[str, object]) -> None:
+    print(
+        tag + " " + json.dumps(payload, sort_keys=True, separators=(",", ":")),
+        flush=True,
+    )
 
 
 class FutureWrapper(Future):
@@ -368,9 +472,30 @@ class MultiprocExecutor(Executor):
 
         if isinstance(method, str):
             send_method = method
+            method_name = method
         else:
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
-        self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+            method_name = "<cloudpickle>"
+        rpc_timing_meta = _xpu_rpc_make_timing_meta(method_name, output_rank, args)
+        if rpc_timing_meta is None:
+            self.rpc_broadcast_mq.enqueue((send_method, args, kwargs, output_rank))
+        else:
+            enqueue_start_ns = int(rpc_timing_meta["driver_enqueue_start_ns"])
+            self.rpc_broadcast_mq.enqueue(
+                (send_method, args, kwargs, output_rank, rpc_timing_meta)
+            )
+            enqueue_end_ns = time.perf_counter_ns()
+            _xpu_rpc_print(
+                "[vllm-xpu-executor-rpc]",
+                {
+                    "event": "enqueue",
+                    "call_id": rpc_timing_meta["call_id"],
+                    "method": method_name,
+                    "output_rank": output_rank,
+                    "enqueue_ms": (enqueue_end_ns - enqueue_start_ns) / 1e6,
+                    "scheduler": rpc_timing_meta.get("scheduler", {}),
+                },
+            )
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
         if output_rank is not None:
@@ -378,20 +503,50 @@ class MultiprocExecutor(Executor):
 
         def get_response():
             responses = []
+            dequeue_rows = []
+            response_start_ns = time.perf_counter_ns()
             for mq in response_mqs:
                 dequeue_timeout = (
                     None if deadline is None else (deadline - time.monotonic())
                 )
+                dequeue_start_ns = time.perf_counter_ns()
                 try:
                     status, result = mq.dequeue(timeout=dequeue_timeout)
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
+                dequeue_end_ns = time.perf_counter_ns()
+                if rpc_timing_meta is not None:
+                    dequeue_rows.append(
+                        {
+                            "dequeue_ms": (
+                                dequeue_end_ns - dequeue_start_ns
+                            )
+                            / 1e6,
+                        }
+                    )
                 if status != WorkerProc.ResponseStatus.SUCCESS:
                     raise RuntimeError(
                         f"Worker failed with error '{result}', please check the"
                         " stack trace above for the root cause"
                     )
                 responses.append(result)
+            if rpc_timing_meta is not None:
+                response_end_ns = time.perf_counter_ns()
+                _xpu_rpc_print(
+                    "[vllm-xpu-executor-rpc]",
+                    {
+                        "event": "response_dequeue",
+                        "call_id": rpc_timing_meta["call_id"],
+                        "method": method_name,
+                        "output_rank": output_rank,
+                        "response_count": len(responses),
+                        "response_wait_ms": (
+                            response_end_ns - response_start_ns
+                        )
+                        / 1e6,
+                        "response_dequeue_rows": dequeue_rows,
+                    },
+                )
             return responses[0] if output_rank is not None else responses
 
         future = FutureWrapper(
@@ -898,30 +1053,110 @@ class WorkerProc:
         SUCCESS = auto()
         FAILURE = auto()
 
-    def enqueue_output(self, output: Any):
+    def enqueue_output(
+        self,
+        output: Any,
+        rpc_timing_meta: dict[str, object] | None = None,
+    ):
         """Prepares output from the worker and enqueues it to the
         worker_response_mq. If the output is an Exception, it is
         converted to a FAILURE response.
         """
+        enqueue_start_ns = time.perf_counter_ns()
+        is_async_output = isinstance(output, AsyncModelRunnerOutput)
+        output_object_id = id(output) if is_async_output else None
+        async_created_ns = (
+            getattr(output, "_xpu_async_output_created_ns", None)
+            if is_async_output
+            else None
+        )
+        async_copy_submit_end_ns = (
+            getattr(output, "_xpu_async_output_copy_submit_end_ns", None)
+            if is_async_output
+            else None
+        )
+        async_created_to_worker_output_ms = (
+            (enqueue_start_ns - async_created_ns) / 1e6
+            if isinstance(async_created_ns, int)
+            else None
+        )
+        async_copy_end_to_worker_output_ms = (
+            (enqueue_start_ns - async_copy_submit_end_ns) / 1e6
+            if isinstance(async_copy_submit_end_ns, int)
+            else None
+        )
+        async_get_output_ms = None
         if isinstance(output, AsyncModelRunnerOutput):
+            async_get_output_start_ns = time.perf_counter_ns()
             output = output.get_output()
+            async_get_output_ms = (
+                time.perf_counter_ns() - async_get_output_start_ns
+            ) / 1e6
 
+        result_pack_start_ns = time.perf_counter_ns()
         if isinstance(output, Exception):
             result = (WorkerProc.ResponseStatus.FAILURE, str(output))
         else:
             result = (WorkerProc.ResponseStatus.SUCCESS, output)
-        if (response_mq := self.worker_response_mq) is not None:
-            response_mq.enqueue(result)
+        result_pack_end_ns = time.perf_counter_ns()
 
-    def handle_output(self, output: Any):
+        response_mq_enqueue_ms = None
+        if (response_mq := self.worker_response_mq) is not None:
+            response_mq_enqueue_start_ns = time.perf_counter_ns()
+            response_mq.enqueue(result)
+            response_mq_enqueue_ms = (
+                time.perf_counter_ns() - response_mq_enqueue_start_ns
+            ) / 1e6
+        enqueue_end_ns = time.perf_counter_ns()
+        if rpc_timing_meta is not None and _xpu_rpc_rank_selected(self.rank):
+            driver_enqueue_start_ns = rpc_timing_meta.get("driver_enqueue_start_ns")
+            worker_output_start_offset_ms = (
+                (enqueue_start_ns - driver_enqueue_start_ns) / 1e6
+                if isinstance(driver_enqueue_start_ns, int)
+                else None
+            )
+            _xpu_rpc_print(
+                "[vllm-xpu-worker-output]",
+                {
+                    "event": "response_enqueue",
+                    "call_id": rpc_timing_meta.get("call_id"),
+                    "method": rpc_timing_meta.get("method"),
+                    "rank": self.rank,
+                    "is_async_output": is_async_output,
+                    "output_object_id": output_object_id,
+                    "enqueue_ms": (enqueue_end_ns - enqueue_start_ns) / 1e6,
+                    "worker_output_start_offset_ms": worker_output_start_offset_ms,
+                    "async_created_to_worker_output_ms": (
+                        async_created_to_worker_output_ms
+                    ),
+                    "async_copy_end_to_worker_output_ms": (
+                        async_copy_end_to_worker_output_ms
+                    ),
+                    "async_get_output_ms": async_get_output_ms,
+                    "result_pack_ms": (
+                        result_pack_end_ns - result_pack_start_ns
+                    )
+                    / 1e6,
+                    "response_mq_enqueue_ms": response_mq_enqueue_ms,
+                    "status": "failure"
+                    if result[0] is WorkerProc.ResponseStatus.FAILURE
+                    else "success",
+                },
+            )
+
+    def handle_output(
+        self,
+        output: Any,
+        rpc_timing_meta: dict[str, object] | None = None,
+    ):
         """Handles output from the worker. If async scheduling is enabled,
         it is passed to the async_output_busy_loop thread. Otherwise, it is
         enqueued directly to the worker_response_mq.
         """
         if self.use_async_scheduling:
-            self.async_output_queue.put(output)
+            self.async_output_queue.put((output, rpc_timing_meta))
         else:
-            self.enqueue_output(output)
+            self.enqueue_output(output, rpc_timing_meta)
 
     def async_output_busy_loop(self):
         """Entrypoint for the thread which handles outputs asynchronously."""
@@ -938,23 +1173,53 @@ class WorkerProc:
             current_platform.set_device(self.worker.device)
 
         while True:
-            output = self.async_output_queue.get()
-            self.enqueue_output(output)
+            item = self.async_output_queue.get()
+            if isinstance(item, tuple) and len(item) == 2:
+                output, rpc_timing_meta = item
+            else:
+                output = item
+                rpc_timing_meta = None
+            self.enqueue_output(output, rpc_timing_meta)
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers"""
         assert self.rpc_broadcast_mq is not None
         while True:
-            method, args, kwargs, output_rank = self.rpc_broadcast_mq.dequeue(
-                indefinite=True
-            )
+            dequeue_start_ns = time.perf_counter_ns()
+            message = self.rpc_broadcast_mq.dequeue(indefinite=True)
+            dequeue_end_ns = time.perf_counter_ns()
+            rpc_timing_meta: dict[str, object] | None = None
+            if isinstance(message, tuple) and len(message) == 5:
+                method, args, kwargs, output_rank, rpc_timing_meta = message
+            else:
+                method, args, kwargs, output_rank = message
+            method_name = "<unknown>"
             try:
                 if isinstance(method, str):
                     func = getattr(self.worker, method)
+                    method_name = method
                 elif isinstance(method, bytes):
                     func = partial(cloudpickle.loads(method), self.worker)
+                    method_name = "<cloudpickle>"
 
+                if os.environ.get("VLLM_XPU_TRACE_WORKER_RPC", "0") == "1":
+                    logger.warning(
+                        "XPU worker RPC start rank=%s method=%s output_rank=%s",
+                        self.rank,
+                        method_name,
+                        output_rank,
+                    )
+
+                func_start_ns = time.perf_counter_ns()
                 output = func(*args, **kwargs)
+                func_end_ns = time.perf_counter_ns()
+                if os.environ.get("VLLM_XPU_TRACE_WORKER_RPC", "0") == "1":
+                    logger.warning(
+                        "XPU worker RPC done rank=%s method=%s output_rank=%s",
+                        self.rank,
+                        method_name,
+                        output_rank,
+                    )
             except Exception as e:
                 # Notes have been introduced in python 3.11
                 if hasattr(e, "add_note"):
@@ -963,11 +1228,84 @@ class WorkerProc:
                 # exception might not be serializable, so we convert it to
                 # string, only for logging purpose.
                 if output_rank is None or self.rank == output_rank:
-                    self.handle_output(e)
+                    handle_start_ns = time.perf_counter_ns()
+                    self.handle_output(e, rpc_timing_meta)
+                    handle_end_ns = time.perf_counter_ns()
+                else:
+                    handle_start_ns = handle_end_ns = time.perf_counter_ns()
+                if (
+                    rpc_timing_meta is not None
+                    and _xpu_rpc_rank_selected(self.rank)
+                ):
+                    _xpu_rpc_print(
+                        "[vllm-xpu-worker-rpc]",
+                        {
+                            "status": "error",
+                            "call_id": rpc_timing_meta.get("call_id"),
+                            "method": rpc_timing_meta.get("method", method_name),
+                            "rank": self.rank,
+                            "output_rank": output_rank,
+                            "dequeue_wait_ms": (
+                                dequeue_end_ns - dequeue_start_ns
+                            )
+                            / 1e6,
+                            "driver_enqueue_to_dequeue_ms": (
+                                dequeue_end_ns
+                                - int(
+                                    rpc_timing_meta.get(
+                                        "driver_enqueue_start_ns",
+                                        dequeue_end_ns,
+                                    )
+                                )
+                            )
+                            / 1e6,
+                            "handle_output_ms": (
+                                handle_end_ns - handle_start_ns
+                            )
+                            / 1e6,
+                        },
+                    )
                 continue
 
             if output_rank is None or self.rank == output_rank:
-                self.handle_output(output)
+                handle_start_ns = time.perf_counter_ns()
+                self.handle_output(output, rpc_timing_meta)
+                handle_end_ns = time.perf_counter_ns()
+            else:
+                handle_start_ns = handle_end_ns = time.perf_counter_ns()
+            if rpc_timing_meta is not None and _xpu_rpc_rank_selected(self.rank):
+                final_ns = time.perf_counter_ns()
+                driver_start_ns = int(
+                    rpc_timing_meta.get("driver_enqueue_start_ns", dequeue_end_ns)
+                )
+                _xpu_rpc_print(
+                    "[vllm-xpu-worker-rpc]",
+                    {
+                        "status": "ok",
+                        "call_id": rpc_timing_meta.get("call_id"),
+                        "method": rpc_timing_meta.get("method", method_name),
+                        "rank": self.rank,
+                        "output_rank": output_rank,
+                        "dequeue_wait_ms": (
+                            dequeue_end_ns - dequeue_start_ns
+                        )
+                        / 1e6,
+                        "driver_enqueue_to_dequeue_ms": (
+                            dequeue_end_ns - driver_start_ns
+                        )
+                        / 1e6,
+                        "func_ms": (func_end_ns - func_start_ns) / 1e6,
+                        "handle_output_ms": (
+                            handle_end_ns - handle_start_ns
+                        )
+                        / 1e6,
+                        "worker_after_dequeue_ms": (
+                            final_ns - dequeue_end_ns
+                        )
+                        / 1e6,
+                        "scheduler": rpc_timing_meta.get("scheduler", {}),
+                    },
+                )
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:

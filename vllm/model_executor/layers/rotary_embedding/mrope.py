@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import numpy as np
 import torch
 
@@ -279,6 +281,20 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         assert positions.ndim == 1 or positions.ndim == 2
         assert key is not None
 
+        if (
+            query.device.type == "xpu"
+            and positions.ndim == 2
+            and positions.shape[0] == 3
+            and os.environ.get("VLLM_XPU_MROPE_TEXT_ONLY_FASTPATH", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        ):
+            # Text-only M-RoPE repeats the same positions in T/H/W rows. In that
+            # case the ordinary RoPE XPU kernel is equivalent and avoids the
+            # PyTorch split/cat path.
+            return self._forward_xpu_rotary_embedding(positions[0], query, key)
+
         cos_sin_cache = self._match_cos_sin_cache_dtype(query)
         num_tokens = positions.shape[-1]
         cos_sin = cos_sin_cache[positions]
@@ -320,6 +336,56 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         )
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
         return query, key
+
+    def _forward_xpu_rotary_embedding(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm import _custom_ops as ops
+
+        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+        ops.rotary_embedding(
+            positions,
+            query,
+            key,
+            self.head_size,
+            cos_sin_cache,
+            self.is_neox_style,
+        )
+        return query, key
+
+    def forward_xpu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if key is None:
+            return self.forward_native(positions, query, key, offsets)
+
+        positions_1d: torch.Tensor | None = None
+        if positions.ndim == 1:
+            positions_1d = positions
+        elif (
+            positions.ndim == 2
+            and positions.shape[0] == 3
+            and os.environ.get("VLLM_XPU_MROPE_TEXT_ONLY_FASTPATH", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        ):
+            # Text-only M-RoPE repeats the same positions in T/H/W rows. In that
+            # case the ordinary RoPE XPU kernel is equivalent and avoids the
+            # PyTorch split/cat path.
+            positions_1d = positions[0]
+
+        if positions_1d is None:
+            return self.forward_native(positions, query, key, offsets)
+
+        return self._forward_xpu_rotary_embedding(positions_1d, query, key)
 
     def forward_cuda(
         self,

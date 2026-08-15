@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
+import os
 from typing import Any, NamedTuple
 
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
@@ -130,8 +131,9 @@ class RequestOffloadState:
     req_context: ReqContext = field(init=False)
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
-    # In-flight job IDs. Per the connector's invariant, at any given time
-    # this contains either a single load job, or one or more store jobs.
+    # In-flight job IDs. Normally this contains either a single load job, or
+    # one or more store jobs. Chunked prefill with CPU spill can briefly have
+    # flushed store jobs plus the following load job for the same request.
     transfer_jobs: set[int] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -246,6 +248,18 @@ class OffloadingConnectorScheduler:
             pending.remove(job_id)
             if not pending:
                 del self._block_id_to_pending_jobs[bid]
+
+    def _split_transfer_jobs(
+        self, req_status: RequestOffloadState
+    ) -> tuple[set[int], set[int]]:
+        store_jobs: set[int] = set()
+        load_jobs: set[int] = set()
+        for job_id in req_status.transfer_jobs:
+            if self._jobs[job_id].is_store:
+                store_jobs.add(job_id)
+            else:
+                load_jobs.add(job_id)
+        return store_jobs, load_jobs
 
     def _maximal_prefix_lookup(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
@@ -492,7 +506,8 @@ class OffloadingConnectorScheduler:
 
         self._touch(req_status)
 
-        return num_hit_tokens, bool(num_hit_tokens)
+        sync_loads = os.environ.get("VLLM_KV_OFFLOAD_SYNC_LOADS") == "1"
+        return num_hit_tokens, bool(num_hit_tokens) and not sync_loads
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
@@ -588,8 +603,12 @@ class OffloadingConnectorScheduler:
             req_id=request.request_id,
             transfer_spec=(src_spec, dst_spec),
         )
-        # a load can only be issued when no other jobs are pending.
-        assert not req_status.transfer_jobs
+        # A load must not overlap another load for the same request. If earlier
+        # stores are still in flight, fence them before the load so CPU has a
+        # complete copy of the blocks the load may read.
+        store_jobs, load_jobs = self._split_transfer_jobs(req_status)
+        assert not load_jobs
+        self._current_batch_jobs_to_flush.update(store_jobs)
         req_status.transfer_jobs.add(load_job_id)
         self._jobs[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
@@ -671,6 +690,15 @@ class OffloadingConnectorScheduler:
                 req_status.advance_stored_idx(num_offloadable_tokens)
                 continue
 
+            _, load_jobs = self._split_transfer_jobs(req_status)
+            if load_jobs:
+                logger.debug(
+                    "Request %s: delaying store while load jobs are pending: %s",
+                    req_id,
+                    sorted(load_jobs),
+                )
+                continue
+
             store_output = self.manager.prepare_store(
                 new_offload_keys, req_status.req_context
             )
@@ -736,9 +764,8 @@ class OffloadingConnectorScheduler:
 
             job_id = self._generate_job_id()
             # a store can only be issued when no load is pending.
-            if req_status.transfer_jobs:
-                any_jid = next(iter(req_status.transfer_jobs))
-                assert self._jobs[any_jid].is_store
+            _, load_jobs = self._split_transfer_jobs(req_status)
+            assert not load_jobs
             req_status.transfer_jobs.add(job_id)
 
             # Watch sliding window blocks as they may get evicted
@@ -778,9 +805,8 @@ class OffloadingConnectorScheduler:
             req_status = self._req_status.get(req_id)
             if req_status is None or not req_status.transfer_jobs:
                 continue
-            any_jid = next(iter(req_status.transfer_jobs))
-            assert self._jobs[any_jid].is_store
-            self._current_batch_jobs_to_flush.update(req_status.transfer_jobs)
+            store_jobs, _ = self._split_transfer_jobs(req_status)
+            self._current_batch_jobs_to_flush.update(store_jobs)
 
         # If all tracked requests are finished, flush all pending jobs
         # (both store and load) - there might not be a future scheduler

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import threading
 from weakref import WeakValueDictionary
 
@@ -186,18 +187,42 @@ class DeviceCommunicatorBase:
             # Convert negative dim to positive.
             dim += input_.dim()
         input_size = input_.size()
-        # NOTE: we have to use concat-style all-gather here,
-        # stack-style all-gather has compatibility issues with
-        # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
-        output_size = (input_size[0] * self.world_size,) + input_size[1:]
-        # Allocate output tensor.
-        output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
+        input_for_gather = (
+            input_.contiguous()
+            if os.environ.get("VLLM_XPU_CONTIGUOUS_ALL_GATHER", "0") == "1"
+            else input_
         )
-        # All-gather.
-        dist.all_gather_into_tensor(output_tensor, input_, group=self.device_group)
+        if (
+            os.environ.get("VLLM_XPU_SYNC_ALL_GATHER", "0") == "1"
+            and input_.device.type == "xpu"
+        ):
+            torch.xpu.synchronize()
+        if os.environ.get("VLLM_XPU_LIST_ALL_GATHER", "0") == "1":
+            gather_list = [
+                torch.empty_like(input_for_gather) for _ in range(self.world_size)
+            ]
+            dist.all_gather(gather_list, input_for_gather, group=self.device_group)
+            output_tensor = torch.stack(gather_list, dim=0)
+        else:
+            # NOTE: we have to use concat-style all-gather here,
+            # stack-style all-gather has compatibility issues with
+            # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
+            output_size = (input_size[0] * self.world_size,) + input_size[1:]
+            # Allocate output tensor.
+            output_tensor = torch.empty(
+                output_size, dtype=input_.dtype, device=input_.device
+            )
+            # All-gather.
+            dist.all_gather_into_tensor(
+                output_tensor, input_for_gather, group=self.device_group
+            )
+            output_tensor = output_tensor.reshape((self.world_size,) + input_size)
+        if (
+            os.environ.get("VLLM_XPU_SYNC_ALL_GATHER", "0") == "1"
+            and input_.device.type == "xpu"
+        ):
+            torch.xpu.synchronize()
         # Reshape
-        output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         output_tensor = output_tensor.reshape(
             input_size[:dim]

@@ -945,6 +945,120 @@ def test_spec_decoding_stats_empty_output():
     assert scheduler_stats is None or scheduler_stats.spec_decoding_stats is None
 
 
+def test_tree_speculation_is_not_partially_scheduled():
+    scheduler = create_scheduler(
+        num_speculative_tokens=6,
+        max_num_seqs=1,
+        max_num_batched_tokens=4,
+        max_model_len=32,
+    )
+    request = create_requests(num_requests=1, num_tokens=1)[0]
+    req_id = request.request_id
+    scheduler.add_request(request)
+
+    prefill_output = scheduler.schedule()
+    scheduler.update_from_output(
+        prefill_output,
+        ModelRunnerOutput(
+            req_ids=[req_id],
+            req_id_to_index={req_id: 0},
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler.update_draft_token_ids(
+        DraftTokenIds(
+            req_ids=[req_id],
+            draft_token_ids=[[1, 2, 3, 4, 5, 6]],
+            draft_parent_indices=[[-1, 0, 0, 1, 1, 2, 2]],
+            draft_depths=[[0, 1, 1, 2, 2, 2, 2]],
+        )
+    )
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[req_id] == 1
+    assert req_id not in output.scheduled_spec_decode_tokens
+    assert output.scheduled_spec_decode_parents is None
+    assert output.scheduled_spec_decode_depths is None
+
+
+def test_tree_output_with_invalid_topology_drops_all_drafts():
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    request = create_requests(num_requests=1, num_tokens=1)[0]
+    req_id = request.request_id
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    output.scheduled_spec_decode_tokens[req_id] = [-1, -1, -1]
+
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds(
+            req_ids=[req_id],
+            draft_token_ids=[[1, 2, 3]],
+            draft_parent_indices=[[-1, 0, 0]],
+            draft_depths=[[0, 1, 1]],
+        ),
+        output,
+    )
+
+    assert output.scheduled_spec_decode_tokens[req_id] == [-1, -1, -1]
+    assert output.num_invalid_spec_tokens == {req_id: 3}
+    assert output.scheduled_spec_decode_parents is None
+    assert output.scheduled_spec_decode_depths is None
+
+
+def test_tree_speculation_fails_closed_for_structured_output():
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    request = create_requests(num_requests=1, num_tokens=1)[0]
+    scheduler.add_request(request)
+    scheduler.structured_output_manager = Mock()
+    scheduler.structured_output_manager.should_advance.return_value = True
+    request.structured_output_request = Mock()
+
+    scheduler.update_draft_token_ids(
+        DraftTokenIds(
+            req_ids=[request.request_id],
+            draft_token_ids=[[1, 2, 3]],
+            draft_parent_indices=[[-1, 0, 0, 1]],
+            draft_depths=[[0, 1, 1, 2]],
+        )
+    )
+
+    assert request.spec_token_ids == []
+    scheduler.structured_output_manager.should_advance.assert_called_once_with(request)
+    request.structured_output_request.grammar.validate_tokens.assert_not_called()
+
+
+def test_async_tree_speculation_fails_closed_for_structured_output():
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    request = create_requests(num_requests=1, num_tokens=1)[0]
+    req_id = request.request_id
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    output.scheduled_spec_decode_tokens[req_id] = [-1, -1, -1]
+    scheduler.structured_output_manager = Mock()
+    scheduler.structured_output_manager.should_advance.return_value = True
+    request.structured_output_request = Mock()
+
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds(
+            req_ids=[req_id],
+            draft_token_ids=[[1, 2, 3]],
+            draft_parent_indices=[[-1, 0, 0, 1]],
+            draft_depths=[[0, 1, 1, 2]],
+        ),
+        output,
+    )
+
+    assert output.scheduled_spec_decode_tokens[req_id] == [-1, -1, -1]
+    assert output.num_invalid_spec_tokens == {req_id: 3}
+    assert output.scheduled_spec_decode_parents is None
+    assert output.scheduled_spec_decode_depths is None
+    scheduler.structured_output_manager.should_advance.assert_called_once_with(request)
+    request.structured_output_request.grammar.validate_tokens.assert_not_called()
+
+
 def test_no_spec_tokens_scheduled_for_prefill_chunks():
     """Test that draft tokens are ignored for prefill chunk requests.
 

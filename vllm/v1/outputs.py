@@ -189,6 +189,16 @@ class SamplerOutput:
     # PLACEHOLDER_TOKEN_ID (-1 by default) is used for padding.
     sampled_token_ids: torch.Tensor
     logprobs_tensors: LogprobsTensors | None
+    # XPU speculative decode diagnostics/guards.  These masks are optional and
+    # are consumed only by opt-in scheduler paths; normal sampling leaves them
+    # unset.
+    xpu_suppressed_bonus_mask: torch.Tensor | None = None
+    xpu_suppressed_replacement_mask: torch.Tensor | None = None
+    # Dynamic DDTree diagnostics/state-commit data. Path entries are local
+    # verifier row indices for accepted candidate nodes; winner is the last
+    # processed verifier row whose state must be committed.
+    xpu_ddtree_path_indices: torch.Tensor | None = None
+    xpu_ddtree_winner_indices: torch.Tensor | None = None
 
 
 @dataclass
@@ -241,6 +251,11 @@ class ModelRunnerOutput:
     # generated in the current step. It can be different for
     # each request due to speculative/jump decoding.
     sampled_token_ids: list[list[int]] = field(default_factory=list)
+
+    # Request IDs whose speculative output should be accounted for but not
+    # emitted.  Used by opt-in XPU parity repairs.
+    xpu_suppressed_bonus_req_ids: list[str] = field(default_factory=list)
+    xpu_suppressed_replacement_req_ids: list[str] = field(default_factory=list)
 
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs, max_num_logprobs + 1]
@@ -299,6 +314,10 @@ class DraftTokenIds:
     req_ids: list[str]
     # num_reqs x num_draft_tokens
     draft_token_ids: list[list[int]]
+    # Optional root-plus-node DDTree topology, one row per request. Parent row
+    # zero is the target-owned root; draft node i occupies row i+1.
+    draft_parent_indices: list[list[int]] | None = None
+    draft_depths: list[list[int]] | None = None
 
 
 def make_empty_encoder_model_runner_output(

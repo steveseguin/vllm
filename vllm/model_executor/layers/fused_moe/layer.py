@@ -38,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.fused_moe_modular_method import (
 from vllm.model_executor.layers.fused_moe.router.router_factory import (
     create_fused_moe_router,
 )
+from vllm.model_executor.layers.fused_moe.router.route_capture import (
+    maybe_create_route_capture,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
 )
@@ -313,6 +316,13 @@ class FusedMoE(PluggableLayer):
             num_logical_experts=self.logical_num_experts,
             hash_indices_table=self.hash_indices_table,
         )
+        self.route_capture = maybe_create_route_capture(
+            layer_name=self.layer_name,
+            num_experts=self.global_num_experts,
+            top_k=top_k,
+        )
+        if self.route_capture is not None:
+            self.router.set_capture_fn(self.route_capture)
         self.routing_method_type: RoutingMethodType = self.router.routing_method_type
 
         self.moe_config: FusedMoEConfig = FusedMoEConfig(

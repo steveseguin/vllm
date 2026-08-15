@@ -3,7 +3,8 @@
 # Datastructures defining a GPU input batch
 
 from dataclasses import dataclass
-from typing import cast
+import os
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -481,11 +482,16 @@ class InputBatch:
         return req_index
 
     def update_req_spec_token_ids(
-        self, request: CachedRequestState, scheduled_spec_tokens: dict[str, list[int]]
-    ) -> None:
+        self,
+        request: CachedRequestState,
+        scheduled_spec_tokens: dict[str, list[int]],
+        trace: bool = False,
+    ) -> dict[str, Any] | None:
         req_id = request.req_id
         req_index = self.req_id_to_index[req_id]
         cur_spec_token_ids = self.spec_token_ids[req_index]
+        prev_spec_token_ids = list(cur_spec_token_ids[:16]) if trace else None
+        prev_num_draft_len = request.prev_num_draft_len
         # When speculative decoding is used with structured output,
         # the scheduler can drop draft tokens that do not
         # conform to the schema. This can result in
@@ -495,17 +501,40 @@ class InputBatch:
         spec_token_ids = scheduled_spec_tokens.get(req_id, ())
         num_spec_tokens = len(spec_token_ids)
         request.prev_num_draft_len = num_spec_tokens
+        start_index = int(self.num_tokens_no_spec[req_index])
+        end_token_index = start_index + num_spec_tokens
+        trace_record: dict[str, Any] | None = None
+        if trace:
+            trace_record = {
+                "req_id": req_id,
+                "req_index": int(req_index),
+                "scheduled_spec_len": int(num_spec_tokens),
+                "scheduled_spec_head": list(spec_token_ids[:16]),
+                "prev_spec_token_ids_head": prev_spec_token_ids,
+                "prev_num_draft_len_before": int(prev_num_draft_len),
+                "prev_num_draft_len_after": int(request.prev_num_draft_len),
+                "num_tokens_no_spec": start_index,
+                "write_start": start_index if num_spec_tokens else None,
+                "write_end": end_token_index if num_spec_tokens else None,
+            }
         if not spec_token_ids:
-            return
+            return trace_record
 
         # For async scheduling, token_ids_cpu assigned from
         # spec_token_ids are placeholders and will be overwritten in
         # _prepare_input_ids.
-        start_index = self.num_tokens_no_spec[req_index]
-        end_token_index = start_index + num_spec_tokens
         self.token_ids_cpu[req_index, start_index:end_token_index] = spec_token_ids
         self.is_token_ids[req_index, start_index:end_token_index] = True
         cur_spec_token_ids.extend(spec_token_ids)
+        if trace_record is not None:
+            window_start = max(0, start_index - 8)
+            window_end = min(self.max_model_len, end_token_index + 8)
+            trace_record["token_ids_window_start"] = int(window_start)
+            trace_record["token_ids_window"] = self.token_ids_cpu[
+                req_index, window_start:window_end
+            ].tolist()
+            trace_record["spec_token_ids_after_head"] = list(cur_spec_token_ids[:16])
+        return trace_record
 
     def remove_request(self, req_id: str) -> int | None:
         """This method must always be followed by a call to condense().
@@ -1040,7 +1069,20 @@ class InputBatch:
             if sampled_token_ids is None:
                 assert self.async_copy_ready_event is not None
                 self.async_copy_ready_event.synchronize()
-                sampled_token_ids = self.sampled_token_ids_cpu.tolist()
+                if (
+                    os.environ.get(
+                        "VLLM_XPU_FAST_ASYNC_UPDATE_OUTPUT_IDS", "0"
+                    )
+                    == "1"
+                    and self.sampled_token_ids_cpu.dim() == 2
+                    and self.sampled_token_ids_cpu.shape[0] == 1
+                    and self.sampled_token_ids_cpu.shape[1] == 1
+                ):
+                    sampled_token_ids = [
+                        [int(self.sampled_token_ids_cpu[0, 0])]
+                    ]
+                else:
+                    sampled_token_ids = self.sampled_token_ids_cpu.tolist()
             # Replace placeholder token id(s) with actual sampled id(s).
             new_ids: list[int] = sampled_token_ids[prev_index]
             if not new_ids:

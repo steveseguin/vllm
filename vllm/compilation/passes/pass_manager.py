@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
 from collections.abc import Callable
 from typing import Any, ParamSpec, TypeVar
 
@@ -40,11 +41,24 @@ if current_platform.is_cuda_alike():
     from .fusion.sequence_parallelism import SequenceParallelismPass
     from .utility.scatter_split_replace import ScatterSplitReplacementPass
     from .utility.split_coalescing import SplitCoalescingPass
+elif current_platform.is_xpu():
+    from .fusion.rms_quant_fusion import RMSNormQuantFusionPass
+    from .fusion.sequence_parallelism import SequenceParallelismPass
+    from .utility.xpu_dedup_int8_quant import XpuDedupInt8QuantPass
+    from .utility.xpu_inplace_allreduce import XpuSafeInplaceAllReducePass
 
-if current_platform.is_cuda():
+if current_platform.is_cuda() or (
+    current_platform.is_xpu()
+    and os.getenv("VLLM_XPU_EXPERIMENTAL_FUSE_ALLREDUCE_RMS", "0") == "1"
+):
     from .fusion.allreduce_rms_fusion import AllReduceFusionPass
+if current_platform.is_cuda():
     from .fusion.collective_fusion import AsyncTPPass
+
+try:
     from .fusion.minimax_qk_norm_fusion import MiniMaxQKNormPass
+except Exception:
+    MiniMaxQKNormPass = None
 
 from .inductor_pass import (
     CustomGraphPass,
@@ -155,7 +169,12 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     self.passes += [AllReduceFusionPass(config)]
 
             if self.pass_config.fuse_minimax_qk_norm:
-                self.passes += [MiniMaxQKNormPass(config)]
+                if MiniMaxQKNormPass is None:
+                    logger.warning_once(
+                        "MiniMaxQKNormPass unavailable on this platform/build."
+                    )
+                else:
+                    self.passes += [MiniMaxQKNormPass(config)]
 
             if self.pass_config.fuse_norm_quant:
                 if rocm_aiter_ops.is_enabled():
@@ -188,9 +207,28 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 self.passes += [AttnQuantFusionPass(config)]
                 self.passes += [MLAAttnQuantFusionPass(config)]
 
+            if (
+                current_platform.is_xpu()
+                and os.getenv("VLLM_XPU_DEDUP_INT8_QUANT", "0")
+                .strip()
+                .lower()
+                in ("1", "true", "clone")
+            ):
+                logger.info("Enabling XPU duplicate INT8 quant elimination pass")
+                self.passes += [XpuDedupInt8QuantPass(config)]
+
             if self.pass_config.enable_qk_norm_rope_fusion:
                 self.passes += [SplitCoalescingPass(config)]
                 self.passes += [QKNormRoPEFusionPass(config)]
+
+            if (
+                current_platform.is_xpu()
+                and os.getenv(
+                    "VLLM_XPU_EXPERIMENTAL_SAFE_INPLACE_ALLREDUCE", "0"
+                )
+                == "1"
+            ):
+                self.passes += [XpuSafeInplaceAllReducePass(config)]
 
             self.ir_lowering = VllmIRLoweringPass(config)
             self.clone_elimination = UnsafeCloneEliminationPass(config)

@@ -159,6 +159,42 @@ class CudagraphDispatcher:
             num_active_loras=num_active_loras,
         )
 
+    def _create_piecewise_uniform_batch_descriptor(
+        self,
+        num_tokens: int,
+        has_lora: bool,
+        num_active_loras: int = 0,
+    ) -> BatchDescriptor | None:
+        """Create a PIECEWISE key for speculative decode-shaped batches.
+
+        PIECEWISE normally relaxes uniform decode batches to the general mixed
+        key. Spec decode needs a separate graph because attention/SSM metadata
+        follows the packed verifier shape: one target row per draft plus the
+        bonus row, i.e. ``1 + num_speculative_tokens`` tokens per request.
+        """
+        uniform_decode_query_len = self.uniform_decode_query_len
+        if self.vllm_config.speculative_config is None or uniform_decode_query_len <= 1:
+            return None
+
+        num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
+        max_decode_tokens = (
+            uniform_decode_query_len * self.vllm_config.scheduler_config.max_num_seqs
+        )
+        if (
+            num_tokens_padded < uniform_decode_query_len
+            or num_tokens_padded > max_decode_tokens
+            or num_tokens_padded % uniform_decode_query_len != 0
+        ):
+            return None
+
+        return BatchDescriptor(
+            num_tokens=num_tokens_padded,
+            num_reqs=None,
+            uniform=True,
+            has_lora=has_lora,
+            num_active_loras=num_active_loras,
+        )
+
     def add_cudagraph_key(
         self, runtime_mode: CUDAGraphMode, batch_descriptor: BatchDescriptor
     ):
@@ -205,6 +241,15 @@ class CudagraphDispatcher:
                 if cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE:
                     batch_desc = replace(batch_desc, num_reqs=None, uniform=False)
                 self.add_cudagraph_key(cudagraph_mode.mixed_mode(), batch_desc)
+                if (
+                    cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE
+                    and cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
+                ):
+                    spec_batch_desc = self._create_piecewise_uniform_batch_descriptor(
+                        bs, num_active_loras > 0, num_active_loras
+                    )
+                    if spec_batch_desc is not None:
+                        self.add_cudagraph_key(CUDAGraphMode.PIECEWISE, spec_batch_desc)
 
         # if decode cudagraph mode is FULL, and we don't already have mixed
         # mode full cudagraphs then add them here.
@@ -315,6 +360,15 @@ class CudagraphDispatcher:
                 return CUDAGraphMode.FULL, batch_desc_to_check
 
         if CUDAGraphMode.PIECEWISE in allowed_modes:
+            if uniform_decode:
+                batch_desc_to_check = replace(
+                    batch_desc,
+                    num_reqs=None,
+                    uniform=True,
+                )
+                if batch_desc_to_check in self.cudagraph_keys[CUDAGraphMode.PIECEWISE]:
+                    return CUDAGraphMode.PIECEWISE, batch_desc_to_check
+
             # also check if the relaxed key exists for more "general"
             # piecewise cudagraph
             batch_desc_to_check = replace(batch_desc, num_reqs=None, uniform=False)
@@ -344,11 +398,17 @@ class CudagraphDispatcher:
         for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
             descs = list(self.cudagraph_keys[mode])
             if descs:
-                # Sort by (num_tokens, num_active_loras) descending
-                descs.sort(
-                    key=lambda d: (d.num_tokens, d.num_active_loras),
-                    reverse=True,
-                )
-                result.append((mode, descs))
+                # Sort by (num_tokens, num_active_loras) descending.
+                # Keep uniform and non-uniform PIECEWISE captures in separate
+                # sweeps so the model runner builds matching dummy metadata.
+                for uniform in (False, True):
+                    group = [d for d in descs if d.uniform == uniform]
+                    if not group:
+                        continue
+                    group.sort(
+                        key=lambda d: (d.num_tokens, d.num_active_loras),
+                        reverse=True,
+                    )
+                    result.append((mode, group))
 
         return result

@@ -142,6 +142,8 @@ class Request:
         self.async_tokens_to_discard = 0
 
         self.spec_token_ids: list[int] = []
+        self.spec_token_parent_indices: list[int] | None = None
+        self.spec_token_depths: list[int] | None = None
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 
