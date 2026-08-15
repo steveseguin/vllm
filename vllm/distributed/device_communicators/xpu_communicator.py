@@ -34,6 +34,10 @@ class XpuCommunicator(DeviceCommunicatorBase):
         unique_name: str = "",
     ):
         super().__init__(cpu_group, device, device_group, unique_name)
+        # ProcessGroupCoordinator's shared graph-capture path probes this
+        # attribute for both CUDA and XPU communicators. XPU has no custom
+        # all-reduce capture object, so explicitly expose the disabled value.
+        self.ca_comm: None = None
         if self.use_all2all:
             if self.all2all_backend in ("naive", "allgather_reducescatter"):
                 from .all2all import AgRsAll2AllManager
