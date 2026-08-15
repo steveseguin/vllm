@@ -4342,3 +4342,10 @@ def fused_gdn_gating(
         num_warps=1,
     )
     return g, beta_output
+
+
+# The current Qwen3.5/Qwen3-Next model modules use the upstream class name,
+# while the preserved XPU speculative implementation predates that rename.
+# Keep one implementation and expose both names so the experimental XPU path
+# remains compatible with the newer model registry on main.
+QwenGatedDeltaNetAttention = GatedDeltaNetAttention
