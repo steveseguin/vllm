@@ -1244,10 +1244,37 @@ def _gdn_attention_core_xpu_impl(
                 :num_spec_decodes, 0]
             single_state_slot = _xpu_gdn_truthy_env(
                 "VLLM_XPU_GDN_NATIVE_SPEC_SINGLE_STATE_SLOT")
+            use_prefill_sequence = _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_SEQUENCE")
+            if native_spec_decode_serial and not use_prefill_sequence:
+                # Match gdn_attention_spec_decode's accepted-state contract.
+                # num_accepted_tokens belongs to the previous verifier row;
+                # its accepted state is stored in column count - 1. Promote
+                # that state into the running column before row 0 overwrites
+                # it. Without this step, a full accept leaves column 0 stale
+                # and the next verifier repeats the prior target token.
+                num_accepted_tokens = getattr(
+                    attn_metadata, "num_accepted_tokens", None)
+                if num_accepted_tokens is not None:
+                    accepted_offsets = torch.clamp(
+                        num_accepted_tokens[:num_spec_decodes].to(torch.long)
+                        - 1,
+                        min=0,
+                        max=spec_loop_len - 1,
+                    )
+                    accepted_state_indices = spec_state_indices_tensor[
+                        :num_spec_decodes
+                    ].gather(1, accepted_offsets.unsqueeze(1)).squeeze(1)
+                    _xpu_gdn_promote_running_state_native(
+                        conv_state=conv_state,
+                        ssm_state=ssm_state,
+                        dest_indices=initial_state_indices,
+                        source_indices=accepted_state_indices,
+                        num_tokens=num_spec_decodes,
+                    )
             replay_exact_serial_state = False
             exact_serial_state_offset_plus_one = False
-            if _xpu_gdn_truthy_env(
-                    "VLLM_XPU_GDN_NATIVE_SPEC_PREFILL_SEQUENCE"):
+            if use_prefill_sequence:
                 spec_token_count = min(
                     spec_token_count,
                     int(spec_query_start_loc[num_spec_decodes].item()))
