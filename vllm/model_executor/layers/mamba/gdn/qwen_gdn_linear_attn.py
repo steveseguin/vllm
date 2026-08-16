@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3-Next/Qwen3.5 model."""
 
+import hashlib
 import json
 import os
 import re
@@ -374,12 +375,17 @@ def _gdn_row_tensor_digest(tensor: torch.Tensor, row: int) -> dict[str, object]:
         row_tensor = tensor[0, row].reshape(-1)
     else:
         row_tensor = tensor[row].reshape(-1)
-    row_cpu = row_tensor.detach().to(torch.float32).cpu()
+    row_native_cpu = row_tensor.detach().contiguous().cpu()
+    row_sha256 = hashlib.sha256(
+        row_native_cpu.view(torch.uint8).numpy().tobytes()).hexdigest()
+    row_cpu = row_native_cpu.to(torch.float32)
     head_limit = max(0, _gdn_row_trace_int_env(
         "VLLM_XPU_GDN_ROW_TRACE_HEAD", 8))
     return {
         "row": row,
         "shape": list(row_tensor.shape),
+        "dtype": str(row_tensor.dtype),
+        "sha256": row_sha256,
         "min": float(row_cpu.min().item()),
         "max": float(row_cpu.max().item()),
         "mean": float(row_cpu.mean().item()),
@@ -435,11 +441,15 @@ def _gdn_row_trace_selected_states(
                 continue
             seen.add(idx)
             row = state[idx].detach().reshape(-1)
-            row_cpu = row.to(torch.float32).cpu()
+            row_native_cpu = row.contiguous().cpu()
+            row_sha256 = hashlib.sha256(
+                row_native_cpu.view(torch.uint8).numpy().tobytes()).hexdigest()
+            row_cpu = row_native_cpu.to(torch.float32)
             rows.append({
                 "index": idx,
                 "shape": list(state[idx].shape),
                 "dtype": str(state.dtype),
+                "sha256": row_sha256,
                 "min": float(row_cpu.min().item()),
                 "max": float(row_cpu.max().item()),
                 "mean": float(row_cpu.mean().item()),
