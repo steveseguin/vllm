@@ -8415,6 +8415,17 @@ class GPUModelRunner(
 
         if os.environ.get("VLLM_XPU_SPEC_GREEDY_TOP_IDS", "0") != "1":
             return disabled("env flag is not enabled")
+        try:
+            verify_trace_topk = int(
+                os.environ.get(
+                    "VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_TOPK", "1"
+                )
+                or "1"
+            )
+        except ValueError:
+            verify_trace_topk = 1
+        if verify_trace_topk > 1:
+            return disabled("verifier trace top-k needs dense logits")
         if spec_decode_metadata is None:
             return disabled("spec decode metadata is absent")
         if os.environ.get("VLLM_XPU_SPEC_DECODE_DRAFT_ONLY", "0") == "1":

@@ -70,6 +70,29 @@ def _xpu_spec_decode_draft_only_enabled() -> bool:
     )
 
 
+def _xpu_spec_verify_trace_topk() -> int:
+    """Return the bounded verifier-logit trace width.
+
+    Values above one require the dense-logits verifier path.  The ordinary
+    top-token-ID path remains untouched when this diagnostic is absent.
+    """
+    try:
+        return max(
+            1,
+            min(
+                16,
+                int(
+                    os.environ.get(
+                        "VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_TOPK", "1"
+                    )
+                    or "1"
+                ),
+            ),
+        )
+    except ValueError:
+        return 1
+
+
 def _xpu_rejection_sync_debug_stage(stage: str) -> None:
     stages = {
         item.strip()
@@ -585,6 +608,28 @@ class RejectionSampler(nn.Module):
                     return
                 target_argmax = target_logits.argmax(dim=-1).to(torch.int32)
 
+            target_top_token_ids: list[list[int]] = []
+            target_top_values: list[list[float]] = []
+            target_top1_top2_margins: list[float | None] = []
+            trace_topk = _xpu_spec_verify_trace_topk()
+            if target_logits is not None and trace_topk > 1:
+                topk = min(trace_topk, int(target_logits.shape[-1]))
+                top = torch.topk(
+                    target_logits.to(torch.float32), k=topk, dim=-1
+                )
+                target_top_token_ids = [
+                    [int(token_id) for token_id in row]
+                    for row in top.indices.detach().cpu().tolist()
+                ]
+                target_top_values = [
+                    [float(value) for value in row]
+                    for row in top.values.detach().cpu().tolist()
+                ]
+                target_top1_top2_margins = [
+                    float(row[0] - row[1]) if len(row) >= 2 else None
+                    for row in target_top_values
+                ]
+
             drafts = metadata.draft_token_ids.detach().cpu().reshape(-1).tolist()
             targets = target_argmax.detach().cpu().reshape(-1).tolist()
             outputs = output_token_ids.detach().cpu().tolist()
@@ -622,6 +667,11 @@ class RejectionSampler(nn.Module):
                     "num_draft_tokens": int(num_draft_tokens),
                     "draft_token_ids": row_drafts,
                     "target_argmax_token_ids": row_targets,
+                    "target_top_token_ids": target_top_token_ids[start:end],
+                    "target_top_values": target_top_values[start:end],
+                    "target_top1_top2_margins": (
+                        target_top1_top2_margins[start:end]
+                    ),
                     "output_token_ids": valid_output,
                     "prefix_accepted": int(prefix_accepted),
                     "full_accept": bool(

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
@@ -27,6 +29,46 @@ def rejection_sampler():
     mock_sampler = Mock(spec=Sampler)
     mock_sampler.logprobs_mode = "raw_logprobs"
     return RejectionSampler(mock_sampler)
+
+
+def test_xpu_verify_trace_records_target_row_topk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    trace_path = tmp_path / "verify-trace.jsonl"
+    monkeypatch.setenv("VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_FILE", str(trace_path))
+    monkeypatch.setenv("VLLM_XPU_SPEC_DECODE_VERIFY_TRACE_TOPK", "2")
+
+    mock_sampler = Mock(spec=Sampler)
+    mock_sampler.logprobs_mode = "raw_logprobs"
+    sampler = RejectionSampler(mock_sampler)
+    device = torch.device("cpu")
+    spec_metadata = SpecDecodeMetadata.make_dummy([[1, 2]], device=device)
+    spec_metadata.target_logits_indices = torch.tensor(
+        [0, 1], dtype=torch.int32, device=device
+    )
+    spec_metadata.bonus_logits_indices = torch.tensor(
+        [2], dtype=torch.int32, device=device
+    )
+    target_logits = torch.tensor(
+        [[9.0, 7.0, 1.0], [2.0, 8.0, 7.5]], device=device
+    )
+    output_token_ids = torch.tensor([[0, 1, 2]], device=device)
+
+    sampler._trace_xpu_spec_verify_tokens(
+        stage="test",
+        metadata=spec_metadata,
+        output_token_ids=output_token_ids,
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([2], device=device),
+        sampling_metadata=create_sampling_metadata(all_greedy=True),
+    )
+
+    payload = json.loads(trace_path.read_text(encoding="utf-8"))
+    record = payload["records"][0]
+    assert record["target_argmax_token_ids"] == [0, 1]
+    assert record["target_top_token_ids"] == [[0, 1], [1, 2]]
+    assert record["target_top_values"] == [[9.0, 7.0], [8.0, 7.5]]
+    assert record["target_top1_top2_margins"] == [2.0, 0.5]
 
 
 def mock_sampler_output(
