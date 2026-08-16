@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom normalization layers."""
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -163,6 +165,19 @@ class GemmaRMSNorm(CustomOp):
                 else x + residual
             )
             residual = x
+        if os.environ.get(
+            "VLLM_XPU_QWEN_GEMMA_RMSNORM_BATCH_INVARIANT", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            out = rms_norm_batch_invariant(
+                x,
+                weight,
+                self.variance_epsilon,
+            )
+            return (
+                out.to(orig_dtype)
+                if residual is None
+                else (out.to(orig_dtype), residual)
+            )
         # ir.ops.rms_norm handles fp32 upcast internally
         out = ir.ops.rms_norm(x, weight, self.variance_epsilon)
         return (
