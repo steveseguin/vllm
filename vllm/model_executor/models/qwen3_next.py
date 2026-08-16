@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3Next model."""
 
+import hashlib
 import json
 import os
 import time
@@ -100,10 +101,15 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _tensor_digest(tensor: torch.Tensor, row: int) -> dict[str, object]:
-    row_tensor = tensor[row].detach().to(torch.float32)
-    row_cpu = row_tensor.cpu()
+    row_tensor = tensor[row].detach()
+    row_native_cpu = row_tensor.contiguous().cpu()
+    row_sha256 = hashlib.sha256(
+        row_native_cpu.view(torch.uint8).numpy().tobytes()).hexdigest()
+    row_cpu = row_native_cpu.to(torch.float32)
     return {
         "row": row,
+        "dtype": str(row_tensor.dtype),
+        "sha256": row_sha256,
         "min": float(row_cpu.min().item()),
         "max": float(row_cpu.max().item()),
         "mean": float(row_cpu.mean().item()),
