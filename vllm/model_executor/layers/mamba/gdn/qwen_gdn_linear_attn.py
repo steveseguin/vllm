@@ -2539,6 +2539,8 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 layer_idx=self.layer_idx,
                 attn_metadata=trace_attn_metadata,
                 tensors={
+                    "projected_states_qkvz": projected_states_qkvz,
+                    "projected_states_ba": projected_states_ba,
                     "core_attn_out": core_attn_out,
                     "z": z,
                 },
