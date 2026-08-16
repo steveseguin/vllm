@@ -11,7 +11,12 @@ import pytest
 import torch
 from utils import skip_unsupported
 
-from vllm.model_executor.layers.batch_invariant import rms_norm as triton_rms_norm
+from vllm.model_executor.layers.batch_invariant import (
+    qwen_gemma_rms_norm_batch_invariant,
+)
+from vllm.model_executor.layers.batch_invariant import (
+    rms_norm as triton_rms_norm,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.platforms import current_platform
 
@@ -69,6 +74,40 @@ def test_rms_norm_batch_invariant_vs_standard(
         f"hidden_size={hidden_size}, "
         f"dtype={dtype}, eps={eps}",
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike() and not current_platform.is_xpu(),
+    reason="A Triton-capable CUDA-like or XPU device is required",
+)
+def test_qwen_gemma_rms_norm_batch_invariant_opaque_compile():
+    """The Qwen wrapper stays row-invariant and opaque to torch.compile."""
+    device = torch.device(DEVICE_TYPE)
+    hidden_size = 5120
+
+    torch.manual_seed(20260816)
+    x_single = torch.randn((1, hidden_size), dtype=torch.float32, device=device)
+    x_batch = torch.cat(
+        (
+            x_single,
+            torch.randn((3, hidden_size), dtype=torch.float32, device=device),
+        ),
+        dim=0,
+    )
+    weight = torch.randn(hidden_size, dtype=torch.float32, device=device)
+
+    def op(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return qwen_gemma_rms_norm_batch_invariant(x, w, 1e-6)
+
+    eager_single = op(x_single, weight)
+    eager_batch = op(x_batch, weight)
+    compiled = torch.compile(op, backend="inductor", fullgraph=True)
+    compiled_first = compiled(x_batch, weight)
+    compiled_second = compiled(x_batch, weight)
+
+    assert torch.equal(eager_single[0], eager_batch[0])
+    assert torch.equal(compiled_first, eager_batch)
+    assert torch.equal(compiled_second, compiled_first)
 
 
 @skip_unsupported

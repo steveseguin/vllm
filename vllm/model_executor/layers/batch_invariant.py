@@ -12,7 +12,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import is_torch_equal_or_newer
+from vllm.utils.torch_utils import direct_register_custom_op, is_torch_equal_or_newer
 
 
 def _matmul_launch_metadata(
@@ -867,6 +867,35 @@ def rms_norm(
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return output.reshape(original_shape)
+
+
+def _qwen_gemma_rms_norm_batch_invariant_impl(
+    input: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    return rms_norm(input, weight, eps=eps)
+
+
+def _qwen_gemma_rms_norm_batch_invariant_fake(
+    input: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    del weight, eps
+    return torch.empty_like(input)
+
+
+# Keep the Triton kernel opaque to torch.compile.  Directly tracing a Triton
+# launch currently makes mutation analysis fail on XPU and can stall PIECEWISE
+# graph capture.  The custom op has no mutations and returns a fresh tensor.
+direct_register_custom_op(
+    op_name="qwen_gemma_rms_norm_batch_invariant",
+    op_func=_qwen_gemma_rms_norm_batch_invariant_impl,
+    fake_impl=_qwen_gemma_rms_norm_batch_invariant_fake,
+)
+
+
+def qwen_gemma_rms_norm_batch_invariant(
+    input: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    return torch.ops.vllm.qwen_gemma_rms_norm_batch_invariant(input, weight, eps)
 
 
 def rms_norm_batch_invariant(

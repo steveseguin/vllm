@@ -14,7 +14,10 @@ from vllm import envs, ir
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
-from vllm.model_executor.layers.batch_invariant import rms_norm_batch_invariant
+from vllm.model_executor.layers.batch_invariant import (
+    qwen_gemma_rms_norm_batch_invariant,
+    rms_norm_batch_invariant,
+)
 
 logger = init_logger(__name__)
 
@@ -168,7 +171,7 @@ class GemmaRMSNorm(CustomOp):
         if os.environ.get(
             "VLLM_XPU_QWEN_GEMMA_RMSNORM_BATCH_INVARIANT", "0"
         ).strip().lower() in ("1", "true", "yes", "on"):
-            out = rms_norm_batch_invariant(
+            out = qwen_gemma_rms_norm_batch_invariant(
                 x,
                 weight,
                 self.variance_epsilon,
