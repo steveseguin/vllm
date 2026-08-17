@@ -84,6 +84,18 @@ class GDNAttentionBackend(AttentionBackend):
     def get_name() -> str:
         return "GDN_ATTN"
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # The production-shaped exact-native guard verifies every packed GDN
+        # row and restart count against ordered one-token execution. Keep the
+        # broad batch-invariance contract fail-closed for every other GDN path.
+        return (
+            os.environ.get(
+                "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT", "0"
+            ).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+
     @staticmethod
     def get_builder_cls() -> type["GDNAttentionMetadataBuilder"]:
         return GDNAttentionMetadataBuilder
