@@ -2472,7 +2472,7 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
             serial_ba_m1 = (
                 os.environ.get("VLLM_XPU_GDN_BA_SERIAL_M1", "0") == "1"
-                and hidden_states.shape[0] > 1
+                and hidden_states.shape[0] == 4
             )
             if serial_ba_m1:
                 projected_ba_rows = []

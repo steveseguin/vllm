@@ -375,7 +375,7 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             flat_x = x_contiguous.reshape(-1, x_contiguous.shape[-1])
             serial_m1 = (
                 self._env_enabled("VLLM_XPU_LM_HEAD_INT8_SERIAL_M1")
-                and flat_x.shape[0] > 1
+                and flat_x.shape[0] == 4
             )
             if serial_m1:
                 logits_rows = []
