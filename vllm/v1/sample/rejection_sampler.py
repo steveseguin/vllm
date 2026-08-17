@@ -87,6 +87,14 @@ def _xpu_spec_decode_draft_only_accept_min_margin() -> float:
     )
 
 
+def _xpu_spec_decode_accept_min_margin() -> float:
+    """Minimum margin for accepting a packed verifier draft row."""
+    return max(
+        0.0,
+        _xpu_float_env("VLLM_XPU_SPEC_DECODE_ACCEPT_MIN_MARGIN", 0.0),
+    )
+
+
 def _xpu_spec_verify_trace_topk() -> int:
     """Return the bounded verifier-logit trace width.
 
@@ -494,6 +502,21 @@ class RejectionSampler(nn.Module):
             synthetic_conditional_rates=self.synthetic_conditional_rates,
         )
         _xpu_rejection_sync_debug_stage("after_rejection_sample")
+        accept_min_margin = _xpu_spec_decode_accept_min_margin()
+        if sampling_metadata.all_greedy and accept_min_margin > 0.0:
+            output_token_ids, accept_margin_mask = (
+                self._xpu_spec_decode_accept_margin_rewrite(
+                    metadata=metadata,
+                    target_logits=target_logits,
+                    output_token_ids=output_token_ids,
+                    min_margin=accept_min_margin,
+                )
+            )
+            xpu_suppressed_replacement_mask = (
+                accept_margin_mask
+                if xpu_suppressed_replacement_mask is None
+                else xpu_suppressed_replacement_mask | accept_margin_mask
+            )
         self._trace_xpu_spec_verify_tokens(
             stage="dense",
             metadata=metadata,
@@ -793,6 +816,75 @@ class RejectionSampler(nn.Module):
             self.xpu_bonus_logit_trace_lines += 1
         except Exception:
             logger.exception("Failed to write XPU bonus logit trace")
+
+    @staticmethod
+    def _xpu_spec_decode_accept_margin_rewrite(
+        *,
+        metadata: SpecDecodeMetadata,
+        target_logits: torch.Tensor,
+        output_token_ids: torch.Tensor,
+        min_margin: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Turn a low-margin accepted draft into a recoverable rejection.
+
+        Keep the target argmax at the low-margin position as the nominal
+        replacement token, truncate every later packed output, and mark the
+        request for the existing suppressed-replacement recovery path.  The
+        scheduler then discards the packed row and recomputes it with ordinary
+        one-token target steps.  Rows that naturally reject before the first
+        low-margin accepted draft are left unchanged.
+        """
+        top2 = torch.topk(target_logits.to(torch.float32), k=2, dim=-1)
+        target_argmax = top2.indices[:, 0].to(metadata.draft_token_ids.dtype)
+        target_margin = top2.values[:, 0] - top2.values[:, 1]
+        draft_ids = metadata.draft_token_ids.reshape(-1)
+        output_positions = torch.arange(
+            output_token_ids.shape[1], device=output_token_ids.device
+        )
+        rewritten_rows: list[torch.Tensor] = []
+        suppressed_rows: list[torch.Tensor] = []
+        start = 0
+        for row, num_draft_tokens in enumerate(metadata.num_draft_tokens):
+            num = int(num_draft_tokens)
+            end = start + num
+            if num <= 0 or end > draft_ids.numel():
+                rewritten_rows.append(output_token_ids[row])
+                suppressed_rows.append(
+                    torch.tensor(False, device=output_token_ids.device)
+                )
+                start = end
+                continue
+
+            matches = target_argmax[start:end] == draft_ids[start:end]
+            matching_prefix = torch.cumprod(matches.to(torch.int32), dim=0).bool()
+            low_margin_accept = matching_prefix & (
+                target_margin[start:end] < min_margin
+            )
+            suppress = torch.any(low_margin_accept)
+            first_low_margin = torch.argmax(low_margin_accept.to(torch.int32))
+            cutoff = torch.where(
+                suppress,
+                first_low_margin,
+                torch.tensor(
+                    output_token_ids.shape[1] - 1,
+                    device=output_token_ids.device,
+                    dtype=first_low_margin.dtype,
+                ),
+            )
+            rewritten_rows.append(
+                torch.where(
+                    output_positions <= cutoff,
+                    output_token_ids[row],
+                    PLACEHOLDER_TOKEN_ID,
+                )
+            )
+            suppressed_rows.append(suppress)
+            start = end
+
+        return (
+            torch.stack(rewritten_rows),
+            torch.stack(suppressed_rows).to(dtype=torch.bool),
+        )
 
     @staticmethod
     def _xpu_spec_decode_replacement_mask(

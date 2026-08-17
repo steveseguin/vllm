@@ -8442,6 +8442,12 @@ class GPUModelRunner(
             "0.0",
         ):
             return disabled("margin gating needs logits")
+        if os.environ.get("VLLM_XPU_SPEC_DECODE_ACCEPT_MIN_MARGIN", "0") not in (
+            "",
+            "0",
+            "0.0",
+        ):
+            return disabled("accepted-draft margin gating needs logits")
         sampling_metadata = self.input_batch.sampling_metadata
         if not sampling_metadata.all_greedy:
             return disabled("not all requests are greedy")
