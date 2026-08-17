@@ -325,6 +325,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         .strip()
                         .lower()
                         in ("1", "true", "yes", "on")
+                        or os.environ.get(
+                            "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT",
+                            "",
+                        )
+                        .strip()
+                        .lower()
+                        in ("1", "true", "yes", "on")
                     ):
                         # A scheduled spec row must stay on the spec path even
                         # when the sampler emits only one token (zero accepted
@@ -332,7 +339,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         # accepted_count == 1 rows to the non-spec path lets
                         # GDN advance through the rejected verifier tail,
                         # corrupting state for arbitrary drafter patterns.
-                        # ReplaySSM needs this for its verify-row transaction.
+                        # ReplaySSM and the exact native recurrent path both
+                        # need this for their verify-row transaction.
                         spec_sequence_masks = spec_sequence_masks_cpu.to(
                             query_start_loc.device, non_blocking=True)
                     else:
