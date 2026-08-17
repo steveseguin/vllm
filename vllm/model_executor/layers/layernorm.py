@@ -124,6 +124,19 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            os.environ.get("VLLM_XPU_RMSNORM_BATCH_INVARIANT", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+            and residual is None
+            and self.variance_size_override is None
+        ):
+            return rms_norm_batch_invariant(
+                x,
+                self.weight.data,
+                self.variance_epsilon,
+            )
         return self.forward_cuda(x, residual)
 
     def extra_repr(self) -> str:
