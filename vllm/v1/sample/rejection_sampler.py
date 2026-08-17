@@ -70,6 +70,23 @@ def _xpu_spec_decode_draft_only_enabled() -> bool:
     )
 
 
+def _xpu_spec_decode_draft_only_accept_min_margin() -> float:
+    """Return the minimum packed-verifier margin for trusting a draft.
+
+    A packed verifier row can choose a different argmax than the ordinary
+    one-token target at a near tie.  Draft-only mode has a safe recovery path:
+    reject that row without emitting a packed target replacement, then let the
+    scheduler run the ordinary target step.  Keep the gate opt-in so existing
+    behavior and performance remain unchanged by default.
+    """
+    return max(
+        0.0,
+        _xpu_float_env(
+            "VLLM_XPU_SPEC_DECODE_DRAFT_ONLY_ACCEPT_MIN_MARGIN", 0.0
+        ),
+    )
+
+
 def _xpu_spec_verify_trace_topk() -> int:
     """Return the bounded verifier-logit trace width.
 
@@ -1319,14 +1336,27 @@ def draft_only_greedy_sample(
     if num_tokens == 0:
         return output_token_ids
 
-    target_argmax = target_logits.argmax(dim=-1)
+    accept_min_margin = _xpu_spec_decode_draft_only_accept_min_margin()
+    use_accept_min_margin = accept_min_margin > 0.0
+    if use_accept_min_margin:
+        top_values, top_indices = target_logits.topk(k=2, dim=-1)
+        target_argmax = top_indices[:, 0]
+        target_margin = top_values[:, 0] - top_values[:, 1]
+    else:
+        target_argmax = target_logits.argmax(dim=-1)
+        # A valid device pointer keeps the Triton call signature uniform.  The
+        # constexpr guard removes every margin load in the default path.
+        target_margin = target_logits
     _xpu_rejection_sync_debug_stage("after_draft_only_target_argmax")
     draft_only_greedy_sample_kernel[(batch_size,)](
         output_token_ids,
         cu_num_draft_tokens,
         draft_token_ids,
         target_argmax,
+        target_margin,
+        accept_min_margin,
         max_spec_len,
+        USE_ACCEPT_MIN_MARGIN=use_accept_min_margin,
     )
     _xpu_rejection_sync_debug_stage("after_draft_only_kernel")
     return output_token_ids
@@ -1670,7 +1700,10 @@ def draft_only_greedy_sample_kernel(
     cu_num_draft_tokens_ptr,  # [batch_size]
     draft_token_ids_ptr,  # [num_tokens]
     target_argmax_ptr,  # [num_tokens]
+    target_margin_ptr,  # [num_tokens] when USE_ACCEPT_MIN_MARGIN
+    accept_min_margin,
     max_spec_len,
+    USE_ACCEPT_MIN_MARGIN: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     start_idx = 0 if req_idx == 0 else tl.load(cu_num_draft_tokens_ptr + req_idx - 1)
@@ -1683,6 +1716,9 @@ def draft_only_greedy_sample_kernel(
             draft_token_id = tl.load(draft_token_ids_ptr + start_idx + pos)
             target_argmax_id = tl.load(target_argmax_ptr + start_idx + pos).to(tl.int32)
             accepted = draft_token_id == target_argmax_id
+            if USE_ACCEPT_MIN_MARGIN:
+                margin = tl.load(target_margin_ptr + start_idx + pos)
+                accepted = accepted & (margin >= accept_min_margin)
             if accepted:
                 tl.store(
                     output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
