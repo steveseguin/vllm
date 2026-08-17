@@ -1974,6 +1974,14 @@ class GPUModelRunner(
         self.xpu_spec_decode_state_snapshots: dict[
             str, list[tuple[torch.Tensor, int, torch.Tensor]]
         ] = {}
+        # Reusing fixed snapshot storage is essential for selective verifier
+        # replay.  Allocating one clone for every recurrent cache tensor on
+        # every packed step overwhelms the M=1 recovery it is meant to make
+        # cheap.  The batch slot is part of the key so concurrent requests do
+        # not overwrite one another's pre-verifier state.
+        self.xpu_spec_decode_state_snapshot_buffers: dict[
+            tuple[int, int], torch.Tensor
+        ] = {}
 
         self.mm_budget = (
             MultiModalBudget(self.vllm_config, self.mm_registry)
@@ -2965,7 +2973,26 @@ class GPUModelRunner(
                     for layer_name in layer_names:
                         attention = forward_context[layer_name]
                         for state in attention.kv_cache:
-                            snapshots.append((state, block_id, state[block_id].clone()))
+                            state_row = state[block_id]
+                            buffer_key = (id(state), int(req_index))
+                            saved = self.xpu_spec_decode_state_snapshot_buffers.get(
+                                buffer_key
+                            )
+                            if (
+                                saved is None
+                                or saved.shape != state_row.shape
+                                or saved.dtype != state_row.dtype
+                                or saved.device != state_row.device
+                                or saved.stride() != state_row.stride()
+                            ):
+                                saved = torch.empty_like(
+                                    state_row, memory_format=torch.preserve_format
+                                )
+                                self.xpu_spec_decode_state_snapshot_buffers[
+                                    buffer_key
+                                ] = saved
+                            saved.copy_(state_row)
+                            snapshots.append((state, block_id, saved))
                 if snapshots:
                     self.xpu_spec_decode_state_snapshots[req_id_str] = snapshots
                     if self._xpu_cow_worker_trace_enabled():
