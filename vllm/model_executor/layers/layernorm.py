@@ -195,14 +195,16 @@ class GemmaRMSNorm(CustomOp):
                 "VLLM_XPU_QWEN_GEMMA_RMSNORM_SERIAL_M4", "0"
             ).strip().lower()
             in ("1", "true", "yes", "on")
-            and x.dim() == 2
+            and x.dim() >= 2
             and x.shape[0] == 4
         ):
             # A committed speculative token may occupy any of the four target
             # rows, while the zero-accept reference always uses row zero. Use
             # the ordinary one-row RMS op for every row so all four execute the
-            # same reduction geometry and rounding as the reference. This is
-            # deliberately limited to the fixed-width verifier; prefill and
+            # same reduction geometry and rounding as the reference. The
+            # leading dimension is the verifier-token dimension for both the
+            # decoder RMS norms (2-D) and full-attention Q/K norms (3-D).
+            # This remains limited to the fixed-width verifier; prefill and
             # every other width retain the incumbent graph-safe path.
             out = torch.cat(
                 [
