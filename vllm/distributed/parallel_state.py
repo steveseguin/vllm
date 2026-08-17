@@ -139,6 +139,18 @@ def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return torch.empty_like(tensor)
 
 
+def all_reduce_inplace(tensor: torch.Tensor, group_name: str) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    group._all_reduce_inplace(tensor)
+
+
+def all_reduce_inplace_fake(tensor: torch.Tensor, group_name: str) -> None:
+    return None
+
+
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
@@ -263,6 +275,13 @@ direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,
     fake_impl=all_reduce_fake,
+)
+
+direct_register_custom_op(
+    op_name="all_reduce_inplace",
+    op_func=all_reduce_inplace,
+    fake_impl=all_reduce_inplace_fake,
+    mutates_args=["tensor"],
 )
 
 direct_register_custom_op(
@@ -539,6 +558,11 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_reduce(input_)
+
+    def _all_reduce_inplace(self, input_: torch.Tensor) -> None:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        self.device_communicator.all_reduce_inplace(input_)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size

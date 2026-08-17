@@ -113,6 +113,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
                 dist.all_reduce(output, group=self.device_group)
         return output
 
+    def all_reduce_inplace(self, input_: torch.Tensor) -> None:
+        dist.all_reduce(input_, group=self.device_group)
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
 
