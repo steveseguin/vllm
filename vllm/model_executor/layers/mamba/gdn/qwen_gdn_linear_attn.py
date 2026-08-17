@@ -2470,8 +2470,20 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         else:
             with timed_region("qwen3_next.gdn.qkvz_proj"):
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            with timed_region("qwen3_next.gdn.ba_proj"):
-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+            serial_ba_m1 = (
+                os.environ.get("VLLM_XPU_GDN_BA_SERIAL_M1", "0") == "1"
+                and hidden_states.shape[0] > 1
+            )
+            if serial_ba_m1:
+                projected_ba_rows = []
+                for row in hidden_states.split(1, dim=0):
+                    with timed_region("qwen3_next.gdn.ba_proj"):
+                        projected_row, _ = self.in_proj_ba(row)
+                    projected_ba_rows.append(projected_row)
+                projected_states_ba = torch.cat(projected_ba_rows, dim=0)
+            else:
+                with timed_region("qwen3_next.gdn.ba_proj"):
+                    projected_states_ba, _ = self.in_proj_ba(hidden_states)
 
         trace_enabled = False
         trace_context = {}
