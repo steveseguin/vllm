@@ -106,6 +106,30 @@ if hasattr(torch.ops._xpu_C, "int4_gemm_w4a16"):
         return torch.empty((M, N), dtype=input.dtype, device=input.device)
 
 
+if hasattr(torch.ops._xpu_C, "qwen_gemma_rms_norm_f32_weight_out"):
+
+    @register_fake("_xpu_C::qwen_gemma_rms_norm_f32_weight_out")
+    def _qwen_gemma_rms_norm_f32_weight_out_fake(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        output: torch.Tensor,
+        epsilon: float,
+    ) -> torch.Tensor:
+        del input, weight, epsilon
+        return output
+
+
+def qwen_gemma_rms_norm_f32_weight_out(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    epsilon: float,
+) -> torch.Tensor:
+    return torch.ops._xpu_C.qwen_gemma_rms_norm_f32_weight_out(
+        input, weight, output, epsilon
+    )
+
+
 def _xpu_gdn_trace_int_env(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, str(default)) or default)
@@ -1117,6 +1141,73 @@ def _gdn_attention_core_xpu_impl(
                 attn_metadata, "num_accepted_tokens", None)
             if num_accepted_tokens is not None:
                 num_accepted_tokens = num_accepted_tokens.contiguous()
+            from vllm.model_executor import xpu_m4_m1_oracle
+
+            gdn_oracle = (
+                xpu_m4_m1_oracle.component_enabled("gdn")
+                and num_spec_decodes == 1
+                and int(spec_token_indx.numel()) == 4
+                and int(spec_state_indices_tensor.size(1)) == 4
+            )
+            shadow_conv_state = None
+            shadow_ssm_state = None
+            shadow_state_index = None
+            shadow_query_start = None
+            if gdn_oracle:
+                active_state_table = spec_state_indices_tensor.narrow(0, 0, 1)
+                if num_accepted_tokens is None:
+                    accepted_col = torch.zeros(
+                        (1, 1),
+                        dtype=torch.long,
+                        device=active_state_table.device,
+                    )
+                else:
+                    accepted_col = (
+                        num_accepted_tokens[:1]
+                        .to(torch.long)
+                        .sub(1)
+                        .clamp(0, 3)
+                        .reshape(1, 1)
+                    )
+                accepted_state_index = active_state_table.gather(
+                    1, accepted_col
+                ).reshape(1).to(torch.long)
+                # Snapshot exactly the live state consumed by verifier row 0.
+                # These are ordered device copies; there is no host wait.
+                shadow_conv_state = conv_state.index_select(
+                    0, accepted_state_index
+                ).clone()
+                shadow_ssm_state = ssm_state.index_select(
+                    0, accepted_state_index
+                ).clone()
+                shadow_state_index = torch.zeros(
+                    (1,),
+                    dtype=torch.int32,
+                    device=projected_states_qkvz.device,
+                )
+                shadow_query_start = torch.tensor(
+                    [0, 1],
+                    dtype=torch.int32,
+                    device=projected_states_qkvz.device,
+                )
+            if _xpu_gdn_truthy_env(
+                "VLLM_XPU_GDN_NATIVE_SPEC_METADATA_SNAPSHOT"
+            ):
+                # Diagnostic isolation for endpoint-only state corruption.
+                # A contiguous one-request metadata view may still alias a
+                # live builder buffer.  Clone every device input and drain the
+                # current stream before handing it to the raw SYCL op so this
+                # arm cannot observe later metadata reuse or an incomplete
+                # asynchronous producer.
+                spec_query_start_loc = spec_query_start_loc.clone()
+                spec_state_indices_tensor = spec_state_indices_tensor.clone()
+                spec_token_indx = spec_token_indx.clone()
+                if num_accepted_tokens is not None:
+                    num_accepted_tokens = num_accepted_tokens.clone()
+                torch.xpu.synchronize()
+                logger.warning_once(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_METADATA_SNAPSHOT reached"
+                )
             torch.ops._xpu_C.gdn_attention_spec_decode(
                 core_attn_out,
                 z,
@@ -1142,6 +1233,92 @@ def _gdn_attention_core_xpu_impl(
                 tp_size=self.tp_size,
                 reorder_input=not self.gqa_interleaved_layout,
             )
+            if gdn_oracle:
+                assert shadow_conv_state is not None
+                assert shadow_ssm_state is not None
+                assert shadow_state_index is not None
+                assert shadow_query_start is not None
+                shadow_core_rows = []
+                shadow_z_rows = []
+                shadow_conv_rows = []
+                shadow_ssm_rows = []
+                for spec_pos in range(4):
+                    token_index = spec_token_indx.narrow(0, spec_pos, 1).to(
+                        torch.long
+                    )
+                    row_qkvz = projected_states_qkvz.index_select(
+                        0, token_index
+                    ).contiguous()
+                    row_ba = projected_states_ba.index_select(
+                        0, token_index
+                    ).contiguous()
+                    row_core = torch.empty(
+                        (1, core_attn_out.size(1), core_attn_out.size(2)),
+                        dtype=core_attn_out.dtype,
+                        device=core_attn_out.device,
+                    )
+                    row_z = torch.empty_like(row_core)
+                    torch.ops._xpu_C.gdn_attention(
+                        row_core,
+                        row_z,
+                        row_qkvz,
+                        row_ba,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.head_k_dim,
+                        self.head_v_dim,
+                        conv_state=shadow_conv_state,
+                        ssm_state=shadow_ssm_state,
+                        conv_weights=conv_weights,
+                        conv_bias=self.conv1d.bias,
+                        activation=self.activation,
+                        A_log=self.A_log,
+                        dt_bias=self.dt_bias,
+                        num_prefills=0,
+                        num_decodes=1,
+                        has_initial_state=None,
+                        non_spec_query_start_loc=shadow_query_start,
+                        non_spec_state_indices_tensor=shadow_state_index,
+                        num_actual_tokens=1,
+                        tp_size=self.tp_size,
+                        reorder_input=not self.gqa_interleaved_layout,
+                    )
+                    shadow_core_rows.append(row_core)
+                    shadow_z_rows.append(row_z)
+                    shadow_conv_rows.append(
+                        shadow_conv_state[
+                            :, : conv_weights.size(1) - 1
+                        ].clone()
+                    )
+                    shadow_ssm_rows.append(shadow_ssm_state.clone())
+
+                active_tokens = spec_token_indx.to(torch.long)
+                active_state_indices = spec_state_indices_tensor.narrow(
+                    0, 0, 1
+                ).reshape(-1).to(torch.long)
+                prefix = f"{self.prefix}.gdn_live"
+                xpu_m4_m1_oracle.record(
+                    f"{prefix}.core",
+                    core_attn_out.index_select(0, active_tokens),
+                    torch.cat(shadow_core_rows, dim=0),
+                )
+                xpu_m4_m1_oracle.record(
+                    f"{prefix}.z",
+                    z.index_select(0, active_tokens),
+                    torch.cat(shadow_z_rows, dim=0),
+                )
+                xpu_m4_m1_oracle.record(
+                    f"{prefix}.conv_history",
+                    conv_state.index_select(0, active_state_indices)[
+                        :, : conv_weights.size(1) - 1
+                    ],
+                    torch.cat(shadow_conv_rows, dim=0),
+                )
+                xpu_m4_m1_oracle.record(
+                    f"{prefix}.ssm_state",
+                    ssm_state.index_select(0, active_state_indices),
+                    torch.cat(shadow_ssm_rows, dim=0),
+                )
             if (
                 _xpu_gdn_truthy_env(
                     "VLLM_XPU_GDN_SYNC_AFTER_NATIVE_SPEC_DECODE")
@@ -2489,9 +2666,40 @@ class xpu_ops:
                 fake_impl=_xpu_fp8_paged_mqa_logits_fake,
             )
 
+            capture_native_spec_gdn = (
+                os.environ.get("VLLM_XPU_GDN_CAPTURE_NATIVE_SPEC", "0")
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
+            native_spec_recurrent_serial_exact = (
+                os.environ.get(
+                    "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT", "0"
+                )
+                .strip()
+                .lower()
+                in ("1", "true", "yes", "on")
+            )
+            if capture_native_spec_gdn and native_spec_recurrent_serial_exact:
+                logger.warning(
+                    "Ignoring VLLM_XPU_GDN_CAPTURE_NATIVE_SPEC for exact "
+                    "recurrent mode; exact GDN must remain an eager graph "
+                    "break with authoritative dynamic metadata"
+                )
+                capture_native_spec_gdn = False
+            if capture_native_spec_gdn:
+                logger.warning(
+                    "VLLM_XPU_GDN_CAPTURE_NATIVE_SPEC enabled: registering "
+                    "gdn_attention_core_xpu without the eager graph break"
+                )
+
             direct_register_custom_op(
                 op_name="gdn_attention_core_xpu",
-                op_func=eager_break_during_capture(_gdn_attention_core_xpu_impl),
+                op_func=(
+                    _gdn_attention_core_xpu_impl
+                    if capture_native_spec_gdn
+                    else eager_break_during_capture(_gdn_attention_core_xpu_impl)
+                ),
                 mutates_args=["core_attn_out", "z"],
                 fake_impl=_gdn_attention_core_xpu_fake,
             )

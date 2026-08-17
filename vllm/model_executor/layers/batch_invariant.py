@@ -822,6 +822,49 @@ def _rms_norm_kernel(
         tl.store(output_row_start_ptr + col_idx, output, mask=mask)
 
 
+def rms_norm_out(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float = 1e-6,
+) -> None:
+    """Write the fixed-reduction RMS result into a caller-owned tensor.
+
+    The caller-owned form matters for XPU command-graph capture: allocation is
+    visible to torch.compile, while the opaque custom op owns only the Triton
+    submission that mutates the stable output buffer.
+    """
+    assert weight.dim() == 1, "Weight must be 1-dimensional"
+    assert input.shape[-1] == weight.shape[0], (
+        f"Input last dimension ({input.shape[-1]}) must match "
+        f"weight dimension ({weight.shape[0]})"
+    )
+    assert output.shape == input.shape
+    assert output.dtype == input.dtype
+    assert output.device == input.device
+    assert input.is_contiguous()
+    assert weight.is_contiguous()
+    assert output.is_contiguous()
+
+    n_cols = input.shape[-1]
+    input_2d = input.view(-1, n_cols)
+    output_2d = output.view(-1, n_cols)
+    n_rows = input_2d.shape[0]
+
+    BLOCK_SIZE = 1024
+    grid = (n_rows,)
+    _rms_norm_kernel[grid](
+        input_2d,
+        weight,
+        output_2d,
+        input_2d.stride(0),
+        output_2d.stride(0),
+        n_cols,
+        eps,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+
+
 def rms_norm(
     input: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
@@ -845,57 +888,55 @@ def rms_norm(
         f"weight dimension ({weight.shape[0]})"
     )
 
-    # Flatten all dimensions except the last one
-    original_shape = input.shape
-    input_2d = input.reshape(-1, input.shape[-1])
-    input_2d = input_2d.contiguous()
+    input = input.contiguous()
     weight = weight.contiguous()
-
-    n_rows, n_cols = input_2d.shape
-
-    output = torch.empty_like(input_2d)
-    BLOCK_SIZE = 1024
-    grid = (n_rows,)
-    _rms_norm_kernel[grid](
-        input_2d,
-        weight,
-        output,
-        input_2d.stride(0),
-        output.stride(0),
-        n_cols,
-        eps,
-        BLOCK_SIZE=BLOCK_SIZE,
-    )
-    return output.reshape(original_shape)
+    output = torch.empty_like(input)
+    rms_norm_out(input, weight, output, eps=eps)
+    return output
 
 
 def _qwen_gemma_rms_norm_batch_invariant_impl(
-    input: torch.Tensor, weight: torch.Tensor, eps: float
-) -> torch.Tensor:
-    return rms_norm(input, weight, eps=eps)
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+) -> None:
+    rms_norm_out(input, weight, output, eps=eps)
 
 
 def _qwen_gemma_rms_norm_batch_invariant_fake(
-    input: torch.Tensor, weight: torch.Tensor, eps: float
-) -> torch.Tensor:
-    del weight, eps
-    return torch.empty_like(input)
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+) -> None:
+    del input, weight, output, eps
 
 
-# Keep the Triton kernel opaque to torch.compile.  Directly tracing a Triton
+# Keep the Triton kernel opaque to torch.compile. Directly tracing a Triton
 # launch currently makes mutation analysis fail on XPU and can stall PIECEWISE
-# graph capture.  The custom op has no mutations and returns a fresh tensor.
+# graph capture. The custom op has no mutations and returns a fresh tensor.
 direct_register_custom_op(
     op_name="qwen_gemma_rms_norm_batch_invariant",
     op_func=_qwen_gemma_rms_norm_batch_invariant_impl,
     fake_impl=_qwen_gemma_rms_norm_batch_invariant_fake,
+    mutates_args=["output"],
 )
 
 
 def qwen_gemma_rms_norm_batch_invariant(
     input: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> torch.Tensor:
-    return torch.ops.vllm.qwen_gemma_rms_norm_batch_invariant(input, weight, eps)
+    # Some Q/K normalization inputs are strided views. Keep their materialized
+    # copy visible to torch.compile rather than allocating it from inside the
+    # opaque custom op during command-graph capture.
+    input = input.contiguous()
+    weight = weight.contiguous()
+    output = torch.empty_like(input)
+    torch.ops.vllm.qwen_gemma_rms_norm_batch_invariant(
+        input, weight, output, eps
+    )
+    return output
 
 
 def rms_norm_batch_invariant(

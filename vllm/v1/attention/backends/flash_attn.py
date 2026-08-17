@@ -934,6 +934,22 @@ class FlashAttentionImpl(AttentionImpl):
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
                 )
+                if (
+                    current_platform.is_xpu()
+                    and max_seqlen_q > 1
+                    and os.environ.get(
+                        "VLLM_XPU_FA_SYNC_AFTER_PACKED", "0"
+                    ).strip().lower()
+                    in ("1", "true", "yes", "on")
+                ):
+                    # Diagnostic only: isolate whether the packed
+                    # FlashAttention producer is visible to the immediately
+                    # following projection/collective.  A permanent repair
+                    # must preserve asynchronous execution.
+                    torch.xpu.current_stream(query.device).synchronize()
+                    logger.warning_once(
+                        "VLLM_XPU_FA_SYNC_AFTER_PACKED reached"
+                    )
                 return output
 
         # Cascade attention (rare case).

@@ -567,6 +567,19 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             .lower()
             in ("1", "true", "yes", "on")
         )
+        native_spec_recurrent_serial_exact = (
+            os.environ.get(
+                "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT", "")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        # The exact recurrent op is intentionally an eager graph break.  The
+        # global PIECEWISE mode does not make its metadata graph-captured, so
+        # staging into one reusable builder buffer introduces an unsafe second
+        # asynchronous publication path across requests.  Consume the model
+        # runner's authoritative block/accept/query buffers directly instead.
+        disable_spec_static_graph_metadata |= native_spec_recurrent_serial_exact
 
         use_static_spec_graph_metadata = (
             self.use_full_cuda_graph

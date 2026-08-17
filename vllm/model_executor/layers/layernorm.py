@@ -169,6 +169,58 @@ class GemmaRMSNorm(CustomOp):
             )
             residual = x
         if os.environ.get(
+            "VLLM_XPU_QWEN_GEMMA_RMSNORM_SYCL", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            from vllm._xpu_ops import qwen_gemma_rms_norm_f32_weight_out
+
+            # Keep all allocations and any required materialization visible to
+            # torch.compile. The XPU custom op only mutates the stable output
+            # and publishes its SYCL completion on the current stream.
+            x_contiguous = x.contiguous()
+            weight_contiguous = weight.contiguous()
+            out = torch.empty_like(x_contiguous)
+            qwen_gemma_rms_norm_f32_weight_out(
+                x_contiguous,
+                weight_contiguous,
+                out,
+                self.variance_epsilon,
+            )
+            return (
+                out.to(orig_dtype)
+                if residual is None
+                else (out.to(orig_dtype), residual)
+            )
+        if (
+            os.environ.get(
+                "VLLM_XPU_QWEN_GEMMA_RMSNORM_SERIAL_M4", "0"
+            ).strip().lower()
+            in ("1", "true", "yes", "on")
+            and x.dim() == 2
+            and x.shape[0] == 4
+        ):
+            # A committed speculative token may occupy any of the four target
+            # rows, while the zero-accept reference always uses row zero. Use
+            # the ordinary one-row RMS op for every row so all four execute the
+            # same reduction geometry and rounding as the reference. This is
+            # deliberately limited to the fixed-width verifier; prefill and
+            # every other width retain the incumbent graph-safe path.
+            out = torch.cat(
+                [
+                    ir.ops.rms_norm(
+                        x[row : row + 1],
+                        weight,
+                        self.variance_epsilon,
+                    )
+                    for row in range(4)
+                ],
+                dim=0,
+            )
+            return (
+                out.to(orig_dtype)
+                if residual is None
+                else (out.to(orig_dtype), residual)
+            )
+        if os.environ.get(
             "VLLM_XPU_QWEN_GEMMA_RMSNORM_BATCH_INVARIANT", "0"
         ).strip().lower() in ("1", "true", "yes", "on"):
             out = qwen_gemma_rms_norm_batch_invariant(

@@ -13524,6 +13524,15 @@ class GPUModelRunner(
                 profile_seq_lens=profile_seq_lens,
                 xpu_static_dummy_metadata=xpu_static_dummy_metadata,
             )
+        if os.environ.get("VLLM_XPU_SYNC_AFTER_CUDAGRAPH_WARMUP", "0") == "1":
+            # XPU partition boundaries may enqueue raw SYCL work which is not
+            # represented by the following command graph. Finish that
+            # startup-only warmup work before beginning capture.
+            torch.accelerator.synchronize()
+            logger.info_once(
+                "VLLM_XPU_SYNC_AFTER_CUDAGRAPH_WARMUP reached before graph "
+                "capture"
+            )
         self._dummy_run(
             desc.num_tokens,
             cudagraph_runtime_mode=cudagraph_runtime_mode,

@@ -437,6 +437,7 @@ class Qwen3NextAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.layer_idx = extract_layer_index(prefix)
         self.hidden_size = config.hidden_size
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = config.num_attention_heads
@@ -547,6 +548,20 @@ class Qwen3NextAttention(nn.Module):
 
         with timed_region("qwen3_next.full_attention.o_proj"):
             output[:], _ = self.o_proj(attn_output)
+        if os.environ.get(
+            "VLLM_XPU_QWEN_SYNC_AFTER_FULL_ATTN_O_PROJ", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            layer_filter = os.environ.get(
+                "VLLM_XPU_QWEN_SYNC_AFTER_FULL_ATTN_O_PROJ_LAYERS", ""
+            )
+            wanted_layers = {
+                item.strip() for item in layer_filter.split(",") if item.strip()
+            }
+            if not wanted_layers or str(self.layer_idx) in wanted_layers:
+                torch.xpu.current_stream(output.device).synchronize()
+                logger.warning_once(
+                    "VLLM_XPU_QWEN_SYNC_AFTER_FULL_ATTN_O_PROJ reached"
+                )
 
 
 class Qwen3NextDecoderLayer(nn.Module):
@@ -797,6 +812,11 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
+        if not torch.compiler.is_compiling():
+            from vllm.model_executor.xpu_m4_m1_oracle import begin
+
+            begin(int(hidden_states.shape[0]))
+
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         _trace_qwen3_next_layer(
             stage="embed",
@@ -845,6 +865,10 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             hidden_states=hidden_states,
             residual=None,
         )
+        if not torch.compiler.is_compiling():
+            from vllm.model_executor.xpu_m4_m1_oracle import finish
+
+            finish()
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states

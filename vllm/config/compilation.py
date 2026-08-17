@@ -1207,6 +1207,27 @@ class CompilationConfig:
 
             if (
                 os.environ.get(
+                    "VLLM_XPU_SPLIT_QWEN_GEMMA_RMSNORM_SYCL", "0"
+                )
+                == "1"
+                and self.splitting_ops is not None
+            ):
+                # The experimental row-independent Qwen Gemma RMSNorm uses a
+                # raw SYCL submission. Mixed PIECEWISE capture accepts it, but
+                # decode capture can stall when the submission is recorded
+                # inside an Inductor segment. Keep the custom op as an eager
+                # partition boundary while retaining command graphs for the
+                # surrounding target computation.
+                op = "_xpu_C::qwen_gemma_rms_norm_f32_weight_out"
+                if op not in self.splitting_ops:
+                    self.splitting_ops.append(op)
+                logger.warning_once(
+                    "Keeping Qwen Gemma SYCL RMSNorm outside XPU command "
+                    "graphs under VLLM_XPU_SPLIT_QWEN_GEMMA_RMSNORM_SYCL=1."
+                )
+
+            if (
+                os.environ.get(
                     "VLLM_XPU_COMPILE_ALLREDUCE_STATIC_INPLACE", "0"
                 )
                 == "1"

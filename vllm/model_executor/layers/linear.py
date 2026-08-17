@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from abc import abstractmethod
 
 import torch
@@ -278,6 +279,7 @@ class LinearBase(PluggableLayer):
         self.return_bias = return_bias
         self.disable_tp = disable_tp
         self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        self.prefix = prefix
         self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
 
     def update_param_tp_status(self):
@@ -1554,6 +1556,16 @@ class RowParallelLinear(LinearBase):
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         output_parallel = self.quant_method.apply(self, input_parallel, bias_)
+
+        sync_prefix = os.environ.get(
+            "VLLM_XPU_SYNC_ROW_PARALLEL_AFTER_GEMM_PREFIX", ""
+        )
+        if sync_prefix and sync_prefix in self.prefix:
+            torch.xpu.current_stream(output_parallel.device).synchronize()
+            logger.warning_once(
+                "VLLM_XPU_SYNC_ROW_PARALLEL_AFTER_GEMM_PREFIX reached: %s",
+                self.prefix,
+            )
 
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)

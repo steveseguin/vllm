@@ -690,6 +690,31 @@ class INCXPULinearMethod(INCXPULinearBase):
             self.group_size,
             None,  # g_idx not needed: desc_act is always False for INC models
         )
+        if not torch.compiler.is_compiling():
+            from vllm.model_executor.xpu_m4_m1_oracle import (
+                component_enabled,
+                record,
+            )
+
+            if component_enabled("int4") and reshaped_x.shape[0] == 4:
+                serial = torch.cat(
+                    [
+                        torch.ops._xpu_C.int4_gemm_w4a16(
+                            reshaped_x[row : row + 1],
+                            layer.qweight,
+                            bias,
+                            layer.scales,
+                            layer.qzeros,
+                            self.group_size,
+                            None,
+                        )
+                        for row in range(4)
+                    ],
+                    dim=0,
+                )
+                record(
+                    str(getattr(layer, "_vllm_prefix", "<unknown>")), out, serial
+                )
         return out.reshape(out_shape)
 
 
