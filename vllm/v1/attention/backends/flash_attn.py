@@ -68,6 +68,14 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 logger = init_logger(__name__)
 
 
+def _batch_invariant_enabled() -> bool:
+    return envs.VLLM_BATCH_INVARIANT or (
+        current_platform.is_xpu()
+        and os.environ.get("VLLM_XPU_FA_BATCH_INVARIANT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+
+
 class FlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -411,7 +419,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         # Disable AOT schedule for spec-decode proposer (not worth the overhead)
         # and for batch invariance (schedule varies with max_seqlen_q/k).
         aot_schedule = (
-            self.aot_schedule and not fast_build and not envs.VLLM_BATCH_INVARIANT
+            self.aot_schedule and not fast_build and not _batch_invariant_enabled()
         )
 
         if self.aot_sliding_window is None:
@@ -442,7 +450,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # we only set num_splits when using cuda graphs.
             max_num_splits = self.max_num_splits
 
-        if envs.VLLM_BATCH_INVARIANT:
+        if _batch_invariant_enabled():
             max_num_splits = 1
 
         def schedule(
@@ -641,7 +649,7 @@ class FlashAttentionImpl(AttentionImpl):
             self.vllm_flash_attn_version,
         )
         # Cache the batch invariant result for use in forward passes
-        self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
+        self.batch_invariant_enabled = _batch_invariant_enabled()
 
         self.sinks = sinks
         if self.sinks is not None:
@@ -1325,7 +1333,7 @@ def cascade_attention(
         # s_aux is incorporated into prefix_lse inside the GPU kernel,
         # enabling its effect during the final attention merge.
         s_aux=s_aux,
-        num_splits=1 if envs.VLLM_BATCH_INVARIANT else max_num_splits,
+        num_splits=1 if _batch_invariant_enabled() else max_num_splits,
     )
 
     descale_shape = (cu_query_lens.shape[0] - 1, key_cache.shape[-2])
@@ -1350,7 +1358,7 @@ def cascade_attention(
         q_descale=q_descale.expand(descale_shape) if q_descale is not None else None,
         k_descale=k_descale.expand(descale_shape) if k_descale is not None else None,
         v_descale=v_descale.expand(descale_shape) if v_descale is not None else None,
-        num_splits=1 if envs.VLLM_BATCH_INVARIANT else max_num_splits,
+        num_splits=1 if _batch_invariant_enabled() else max_num_splits,
     )
 
     # Merge prefix and suffix outputs, and store the result in output.
