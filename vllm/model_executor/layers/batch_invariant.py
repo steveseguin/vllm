@@ -1052,6 +1052,12 @@ def override_envs_for_invariance():
 def init_batch_invariance():
     # this will hit all the csrc overrides as well
     if envs.VLLM_BATCH_INVARIANT:
+        if current_platform.is_xpu():
+            # XPU layers and attention backends route to their invariant
+            # implementations explicitly. The dispatcher setup below is
+            # CUDA-only and ends by selecting cuBLASLt, which is unavailable
+            # in an XPU PyTorch build.
+            return
         override_envs_for_invariance()
         enable_batch_invariant_mode()
 
