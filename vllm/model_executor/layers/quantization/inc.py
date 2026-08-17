@@ -3,6 +3,7 @@
 
 from fractions import Fraction
 from functools import lru_cache
+import os
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -681,6 +682,32 @@ class INCXPULinearMethod(INCXPULinearBase):
         # from process_weights_after_loading — pass directly to kernel.
         out_shape = x.shape[:-1] + (layer.qweight.shape[1],)
         reshaped_x = x.reshape(-1, x.shape[-1])
+        layer_prefix = str(getattr(layer, "prefix", ""))
+        dependency_scope = os.environ.get(
+            "VLLM_XPU_ONEDNN_INT4_INPUT_DEPENDENCY_SCOPE", "layer0_gdn_in"
+        )
+        if dependency_scope in ("all_inc", "all_int4"):
+            dependency_scope_match = True
+        elif dependency_scope == "all_gdn_in":
+            dependency_scope_match = layer_prefix.endswith(
+                "linear_attn.in_proj_qkvz"
+            )
+        elif dependency_scope == "all_target":
+            dependency_scope_match = layer_prefix.startswith(
+                "language_model.model.layers."
+            )
+        elif dependency_scope == "layer0_mlp":
+            dependency_scope_match = layer_prefix.endswith(
+                "model.layers.0.mlp.gate_up_proj"
+            ) or layer_prefix.endswith("model.layers.0.mlp.down_proj")
+        else:
+            dependency_scope_match = layer_prefix.endswith(
+                "model.layers.0.linear_attn.in_proj_qkvz"
+            )
+        input_dependency = (
+            os.environ.get("VLLM_XPU_ONEDNN_INT4_INPUT_DEPENDENCY") == "1"
+            and dependency_scope_match
+        )
         out = torch.ops._xpu_C.int4_gemm_w4a16(
             reshaped_x,
             layer.qweight,
@@ -689,6 +716,7 @@ class INCXPULinearMethod(INCXPULinearBase):
             layer.qzeros,
             self.group_size,
             None,  # g_idx not needed: desc_act is always False for INC models
+            input_dependency,
         )
         if not torch.compiler.is_compiling():
             from vllm.model_executor.xpu_m4_m1_oracle import (

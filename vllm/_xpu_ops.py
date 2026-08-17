@@ -99,6 +99,7 @@ if hasattr(torch.ops._xpu_C, "int4_gemm_w4a16"):
         qzeros: torch.Tensor,
         group_size: int,
         group_idx: torch.Tensor | None = None,
+        input_dependency: bool = False,
     ) -> torch.Tensor:
         input_2d = input.view(-1, input.shape[-1])
         M = input_2d.size(0)
