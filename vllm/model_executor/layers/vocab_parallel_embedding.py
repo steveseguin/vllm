@@ -372,6 +372,33 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             and hasattr(layer, "_xpu_lm_head_int8_scale")
         ):
             x_contiguous = x if x.is_contiguous() else x.contiguous()
+            flat_x = x_contiguous.reshape(-1, x_contiguous.shape[-1])
+            serial_m1 = (
+                self._env_enabled("VLLM_XPU_LM_HEAD_INT8_SERIAL_M1")
+                and flat_x.shape[0] > 1
+            )
+            if serial_m1:
+                logits_rows = []
+                for row in flat_x.split(1, dim=0):
+                    with timed_region("lm_head_int8.per_token_quant"):
+                        row_q, row_scale = (
+                            torch.ops._xpu_C.per_token_quant_int8_xpu(row)
+                        )
+                    with timed_region("lm_head_int8.gemm_w8a8"):
+                        logits_rows.append(
+                            torch.ops._xpu_C.int8_gemm_w8a8(
+                                row_q,
+                                row_scale,
+                                layer._xpu_lm_head_int8_weight_t,
+                                layer._xpu_lm_head_int8_scale,
+                                layer.weight.dtype,
+                                None,
+                            )
+                        )
+                logits = torch.cat(logits_rows, dim=0)
+                return logits.reshape(
+                    x_contiguous.shape[:-1] + (logits.shape[-1],)
+                )
             with timed_region("lm_head_int8.per_token_quant"):
                 x_q, x_scale = torch.ops._xpu_C.per_token_quant_int8_xpu(
                     x_contiguous)
