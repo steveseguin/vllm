@@ -224,7 +224,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda_alike():
+        xpu_batch_invariant = (
+            current_platform.is_xpu()
+            and os.environ.get("VLLM_XPU_LINEAR_BATCH_INVARIANT", "0")
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        if (
+            envs.VLLM_BATCH_INVARIANT or xpu_batch_invariant
+        ) and current_platform.is_cuda_alike():
             return linear_batch_invariant(x, layer.weight, bias)
         return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
 
