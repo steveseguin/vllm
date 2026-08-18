@@ -397,6 +397,25 @@ class RMSNormGated(CustomOp):
     def forward_xpu(
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if (
+            os.environ.get(
+                "VLLM_XPU_GDN_RMSNORM_GATED_SERIAL_M4", "0"
+            ).strip().lower()
+            in ("1", "true", "yes", "on")
+            and x.dim() >= 2
+            and x.shape[0] == 4
+        ):
+            # Exactness diagnostic for the fixed-width MTP verifier. Execute
+            # each row with the ordinary one-row Triton reduction geometry so
+            # a committed speculative row sees the same gated RMSNorm math as
+            # target-only decode. Keep the incumbent batched path everywhere
+            # else; this is intentionally opt-in until endpoint parity and
+            # performance are established.
+            rows = []
+            for row in range(4):
+                z_row = None if z is None else z[row : row + 1]
+                rows.append(self.forward_cuda(x[row : row + 1], z_row))
+            return torch.cat(rows, dim=0)
         return self.forward_cuda(x, z)
 
 
