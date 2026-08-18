@@ -31,6 +31,27 @@ _XPU_GREEDY_TOPK_PER_ROW_CACHE: dict[tuple[str, int, int], tuple[
 _XPU_LOGIT_MARGIN_TRACE_LINES = 0
 
 
+def _xpu_deterministic_greedy_margin() -> float:
+    try:
+        return max(
+            0.0,
+            float(os.environ.get("VLLM_XPU_DETERMINISTIC_GREEDY_MARGIN", "0")),
+        )
+    except ValueError:
+        return 0.0
+
+
+def _xpu_deterministic_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
+    """Use a stable token-id tie break for explicitly bounded near ties."""
+    margin = _xpu_deterministic_greedy_margin()
+    if margin <= 0.0 or logits.shape[-1] < 2:
+        return logits.argmax(dim=-1).view(-1)
+    top2 = torch.topk(logits.to(torch.float32), k=2, dim=-1)
+    near_tie = (top2.values[:, 0] - top2.values[:, 1]) <= margin
+    stable_tie = torch.minimum(top2.indices[:, 0], top2.indices[:, 1])
+    return torch.where(near_tie, stable_tie, top2.indices[:, 0]).view(-1)
+
+
 def _xpu_logit_margin_trace_int_env(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, str(default)) or str(default))
@@ -305,7 +326,11 @@ class Sampler(nn.Module):
             if sampler_timeline is not None:
                 sampler_timeline["sampler_topk_fastpath"] = str(logits.dtype)
             _xpu_sampler_mark(sampler_timeline, "sampler_greedy_start_event")
-            sampled = torch.topk(logits, k=1, dim=-1).indices.view(-1)
+            sampled = (
+                _xpu_deterministic_greedy_sample(logits)
+                if _xpu_deterministic_greedy_margin() > 0.0
+                else torch.topk(logits, k=1, dim=-1).indices.view(-1)
+            )
             _xpu_sampler_mark(sampler_timeline, "sampler_greedy_end_event")
             sampled = sampled.long()
             _xpu_sampler_mark(sampler_timeline, "sampler_long_end_event")
@@ -505,6 +530,8 @@ class Sampler(nn.Module):
     @staticmethod
     def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
         if logits.device.type == "xpu":
+            if _xpu_deterministic_greedy_margin() > 0.0:
+                return _xpu_deterministic_greedy_sample(logits)
             fallback = os.environ.get(
                 "VLLM_XPU_GREEDY_SAMPLE_XPU_FALLBACK", ""
             ).strip().lower()

@@ -8379,6 +8379,12 @@ class GPUModelRunner(
 
         if os.environ.get("VLLM_XPU_LOCAL_ARGMAX_DECODE", "0") != "1":
             return disabled("env flag is not enabled")
+        if os.environ.get("VLLM_XPU_DETERMINISTIC_GREEDY_MARGIN", "0") not in (
+            "",
+            "0",
+            "0.0",
+        ):
+            return disabled("deterministic greedy margin needs dense logits")
         if (
             spec_decode_metadata is None
             and os.environ.get("VLLM_XPU_LOCAL_ARGMAX_SPEC_ONLY", "0") == "1"
@@ -8442,6 +8448,12 @@ class GPUModelRunner(
 
         if os.environ.get("VLLM_XPU_SPEC_GREEDY_TOP_IDS", "0") != "1":
             return disabled("env flag is not enabled")
+        if os.environ.get("VLLM_XPU_DETERMINISTIC_GREEDY_MARGIN", "0") not in (
+            "",
+            "0",
+            "0.0",
+        ):
+            return disabled("deterministic greedy margin needs dense logits")
         try:
             verify_trace_topk = int(
                 os.environ.get(

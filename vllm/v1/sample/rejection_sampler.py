@@ -21,7 +21,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.bad_words import apply_bad_words_with_drafts
 from vllm.v1.sample.ops.penalties import apply_all_penalties
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
-from vllm.v1.sample.sampler import Sampler
+from vllm.v1.sample.sampler import Sampler, _xpu_deterministic_greedy_sample
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
@@ -646,7 +646,9 @@ class RejectionSampler(nn.Module):
             if target_argmax is None:
                 if target_logits is None:
                     return
-                target_argmax = target_logits.argmax(dim=-1).to(torch.int32)
+                target_argmax = _xpu_deterministic_greedy_sample(
+                    target_logits
+                ).to(torch.int32)
 
             target_top_token_ids: list[list[int]] = []
             target_top_values: list[list[float]] = []
@@ -1243,7 +1245,7 @@ def rejection_sample(
 
     if not sampling_metadata.all_random:
         # Rejection sampling for greedy sampling requests.
-        target_argmax = target_logits.argmax(dim=-1)
+        target_argmax = _xpu_deterministic_greedy_sample(target_logits)
         _xpu_rejection_sync_debug_stage("after_rejection_target_argmax")
         rejection_greedy_sample_kernel[(batch_size,)](
             output_token_ids,
@@ -1435,7 +1437,7 @@ def draft_only_greedy_sample(
         target_argmax = top_indices[:, 0]
         target_margin = top_values[:, 0] - top_values[:, 1]
     else:
-        target_argmax = target_logits.argmax(dim=-1)
+        target_argmax = _xpu_deterministic_greedy_sample(target_logits)
         # A valid device pointer keeps the Triton call signature uniform.  The
         # constexpr guard removes every margin load in the default path.
         target_margin = target_logits
