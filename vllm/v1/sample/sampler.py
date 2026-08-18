@@ -46,8 +46,12 @@ def _xpu_deterministic_greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     margin = _xpu_deterministic_greedy_margin()
     if margin <= 0.0 or logits.shape[-1] < 2:
         return logits.argmax(dim=-1).view(-1)
-    top2 = torch.topk(logits.to(torch.float32), k=2, dim=-1)
-    near_tie = (top2.values[:, 0] - top2.values[:, 1]) <= margin
+    top2 = torch.topk(logits, k=2, dim=-1)
+    # The gap must be differenced in fp32 so the margin test is not itself
+    # subject to the logit dtype's rounding; only the two surviving values
+    # need the wider type, not the whole vocabulary.
+    top2_values = top2.values.to(torch.float32)
+    near_tie = (top2_values[:, 0] - top2_values[:, 1]) <= margin
     stable_tie = torch.minimum(top2.indices[:, 0], top2.indices[:, 1])
     return torch.where(near_tie, stable_tie, top2.indices[:, 0]).view(-1)
 
